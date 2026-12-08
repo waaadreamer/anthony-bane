@@ -6,7 +6,11 @@ import contextlib
 import copy
 import json
 import math
+import os
+import queue
+import shutil
 import sys
+import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
@@ -453,6 +457,10 @@ def main() -> None:
     eff_aux_hp_coef = float(args.aux_hp_coef) if cfg.use_aux_hp else 0.0
     emit_priv_train = bool(cfg.use_priv_critic)
 
+    MIXED_ALL_CHARS = ("defect", "ironclad", "silent", "regent", "necrobinder", "fool")
+    per_rank_6char = bool(args.character == "mixed_all" and world >= len(MIXED_ALL_CHARS))
+    rank_char = MIXED_ALL_CHARS[rank % len(MIXED_ALL_CHARS)] if per_rank_6char else args.character
+
     use_async_rollout = bool(args.async_rollout and args.n_envs >= 64 and (args.n_envs % 2 == 0))
     if use_async_rollout:
         half_n = args.n_envs // 2
@@ -463,7 +471,7 @@ def main() -> None:
             auto_reset=True,
             emit_priv=emit_priv_train,
             pin_memory=(device.type == "cuda"),
-            character=args.character,
+            character=rank_char,
         )
         env_1 = E2Ev3VectorEnv(
             n_envs=half_n,
@@ -473,7 +481,7 @@ def main() -> None:
             emit_priv=emit_priv_train,
             pin_memory=(device.type == "cuda"),
             lib=env_0.lib,
-            character=args.character,
+            character=rank_char,
         )
         env_halves = [env_0, env_1]
         env_slices = [(0, half_n), (half_n, args.n_envs)]
@@ -487,7 +495,7 @@ def main() -> None:
             auto_reset=True,
             emit_priv=emit_priv_train,
             pin_memory=(device.type == "cuda"),
-            character=args.character,
+            character=rank_char,
         )
         env_halves = [env]
         env_slices = [(0, args.n_envs)]
@@ -504,7 +512,7 @@ def main() -> None:
             emit_priv=False,
             pin_memory=(device.type == "cuda"),
             lib=env.lib,
-            character=args.character,
+            character=rank_char,
         )
         eval_env.set_curriculum(0.0, 0.0, args.ascension)
         if args.map_dag_v32:
@@ -551,9 +559,13 @@ def main() -> None:
     lr_stages = _parse_float_list(args.lr_stages)
     lr_milestones = _parse_int_list(args.lr_milestones)
     if args.schedule_mode == "adaptive":
+        dwell_s = max(10_000_000, int(args.plateau_min_steps))
         p_cfg = PhaseConfig(
             patience=args.plateau_patience,
             min_delta_wr=args.plateau_min_delta,
+            min_dwell_steps=dwell_s,
+            consolidate_min_dwell_steps=int(dwell_s * 1.25),
+            polish_min_dwell_steps=dwell_s,
             batch_stages=tuple(batch_stages),
             explore_lrs=tuple(lr_stages),
             lr_warmup_updates=args.lr_warmup_updates,
@@ -683,6 +695,9 @@ def main() -> None:
     if args.compile and device.type == "cuda":
         torch._dynamo.config.optimize_ddp = False
         model = torch.compile(model)
+        ema_eval_model: nn.Module = torch.compile(ema_model)
+    else:
+        ema_eval_model = ema_model
     if world > 1 and device.type == "cuda":
         ddp_model: nn.Module = DDP(
             model,
@@ -1146,20 +1161,126 @@ def main() -> None:
         else (0.10 if args.dense_reward_shaping else 0.0)
     )
 
-    if eval_env is not None and start_update == 0 and args.init_ckpt:
-        ev0_m = ema_model if args.eval_ema else raw_model
-        ev0 = run_deterministic_eval_v3(
-            model=ev0_m,
+    # Helper: run deterministic eval (supports per-rank 6-character parallel eval when mixed_all + world>=6!)
+    def _run_eval(eval_mod: nn.Module) -> dict[str, Any]:
+        assert eval_env is not None
+        if not per_rank_6char:
+            return run_deterministic_eval_v3(
+                model=eval_mod,
+                mile_support=mile_support,
+                combat_support=combat_support,
+                eval_env=eval_env,
+                target_episodes_global=args.eval_episodes,
+                eval_seed=args.eval_seed,
+                rank=rank,
+                world=world,
+                device=device,
+                amp_dtype=amp_dtype,
+            )
+        t_ev0 = time.perf_counter()
+        eps_per_rank = max(1, (args.eval_episodes + world - 1) // world)
+        m = run_deterministic_eval_v3(
+            model=eval_mod,
             mile_support=mile_support,
             combat_support=combat_support,
             eval_env=eval_env,
-            target_episodes_global=args.eval_episodes,
-            eval_seed=args.eval_seed,
-            rank=rank,
-            world=world,
+            target_episodes_global=eps_per_rank,
+            eval_seed=args.eval_seed + (rank // len(MIXED_ALL_CHARS)) * 100_000,
+            rank=0,
+            world=1,
             device=device,
             amp_dtype=amp_dtype,
         )
+        c_idx = MIXED_ALL_CHARS.index(rank_char)
+        pack = torch.zeros((len(MIXED_ALL_CHARS), 6), dtype=torch.float64, device=device)
+        en = float(m.get("eval_episodes", eps_per_rank))
+        pack[c_idx, 0] = float(m["eval_wr"]) * en
+        pack[c_idx, 1] = float(m["eval_avg_floor"]) * en
+        pack[c_idx, 2] = float(m["eval_act1_pass"]) * en
+        pack[c_idx, 3] = float(m["eval_act2_pass"]) * en
+        pack[c_idx, 4] = float(m["eval_act3_pass"]) * en
+        pack[c_idx, 5] = en
+        if world > 1 and dist.is_initialized():
+            dist.all_reduce(pack, op=dist.ReduceOp.SUM)
+        pack_cpu = pack.cpu().tolist()
+        per_char: dict[str, Any] = {}
+        wrs, fls, a1s, a2s, a3s = [], [], [], [], []
+        tot_eps = 0
+        flat_extra: dict[str, float] = {}
+        for i, ch in enumerate(MIXED_ALL_CHARS):
+            cnt = max(1.0, float(pack_cpu[i][5]))
+            wr = float(pack_cpu[i][0]) / cnt
+            fl = float(pack_cpu[i][1]) / cnt
+            a1 = float(pack_cpu[i][2]) / cnt
+            a2 = float(pack_cpu[i][3]) / cnt
+            a3 = float(pack_cpu[i][4]) / cnt
+            wrs.append(wr); fls.append(fl); a1s.append(a1); a2s.append(a2); a3s.append(a3)
+            tot_eps += int(round(pack_cpu[i][5]))
+            per_char[ch] = {"wr": round(wr, 5), "floor": round(fl, 3), "a1": round(a1, 4), "a2": round(a2, 4), "eps": int(round(pack_cpu[i][5]))}
+            flat_extra[f"eval_wr_{ch}"] = round(wr, 5)
+        n_c = float(len(MIXED_ALL_CHARS))
+        out_d: dict[str, Any] = {
+            "eval_episodes": tot_eps,
+            "eval_wr": sum(wrs) / n_c,
+            "eval_avg_floor": sum(fls) / n_c,
+            "eval_act1_pass": sum(a1s) / n_c,
+            "eval_act2_pass": sum(a2s) / n_c,
+            "eval_act3_pass": sum(a3s) / n_c,
+            "eval_sec": time.perf_counter() - t_ev0,
+            "per_char": per_char,
+            **flat_extra,
+        }
+        return out_d
+
+    # Background async checkpoint writer on rank 0 so VEPFS writes never stall 32 GPUs!
+    _ppo_save_q: queue.Queue[tuple[Path, Path | None, dict[str, Any]] | None] | None = None
+    _ppo_save_thread: threading.Thread | None = None
+    if rank == 0:
+        _ppo_save_q = queue.Queue(maxsize=2)
+        def _ppo_ckpt_loop() -> None:
+            assert _ppo_save_q is not None
+            while True:
+                item = _ppo_save_q.get()
+                if item is None:
+                    _ppo_save_q.task_done()
+                    break
+                dst_p, alias_p, obj_cpu = item
+                try:
+                    atomic_torch_save(obj_cpu, dst_p)
+                    if alias_p is not None:
+                        tmp_al = alias_p.with_suffix(alias_p.suffix + ".tmp")
+                        if tmp_al.exists():
+                            tmp_al.unlink()
+                        try:
+                            os.link(dst_p, tmp_al)
+                        except OSError:
+                            shutil.copy2(dst_p, tmp_al)
+                        os.replace(tmp_al, alias_p)
+                except Exception as exc:
+                    print(f"[PPO WARN] Async checkpoint save failed for {dst_p}: {exc}", flush=True)
+                finally:
+                    _ppo_save_q.task_done()
+        _ppo_save_thread = threading.Thread(target=_ppo_ckpt_loop, daemon=True)
+        _ppo_save_thread.start()
+
+    def _to_cpu_snap(obj: Any) -> Any:
+        if isinstance(obj, torch.Tensor):
+            return obj.detach().to("cpu", non_blocking=False)
+        if isinstance(obj, dict):
+            return {k: _to_cpu_snap(v) for k, v in obj.items()}
+        if isinstance(obj, list):
+            return [_to_cpu_snap(v) for v in obj]
+        if isinstance(obj, tuple):
+            return tuple(_to_cpu_snap(v) for v in obj)
+        return obj
+
+    def _enqueue_ppo_save(dst_p: Path, alias_p: Path | None, payload: dict[str, Any]) -> None:
+        assert _ppo_save_q is not None
+        _ppo_save_q.put((dst_p, alias_p, _to_cpu_snap(payload)))
+
+    if eval_env is not None and start_update == 0 and args.init_ckpt:
+        ev0_m = ema_eval_model if args.eval_ema else raw_model
+        ev0 = _run_eval(ev0_m)
         best_eval_wr = float(ev0["eval_wr"])
         last_eval_wr = best_eval_wr
         if args.dense_reward_shaping and dense_unlock_upd < 0 and last_eval_wr >= args.dense_reward_unlock_wr:
@@ -1169,11 +1290,16 @@ def main() -> None:
         if args.mcts_rollout and (not mcts_rollout_unlocked) and last_eval_wr >= args.mcts_rollout_unlock_wr:
             mcts_rollout_unlocked = True
         if rank == 0:
+            per_c0 = ""
+            if isinstance(ev0.get("per_char"), dict):
+                per_c0 = " | " + " ".join(
+                    f"{ch[:3]}={ev0['per_char'][ch]['wr']*100:.1f}%" for ch in MIXED_ALL_CHARS if ch in ev0["per_char"]
+                )
             print(
                 f"[v3 EVAL A{args.ascension} Upd     0] ({'EMA' if args.eval_ema else 'RAW'} baseline) "
                 f"eps={ev0['eval_episodes']} WR={ev0['eval_wr']*100:.2f}% | "
                 f"Act1={ev0['eval_act1_pass']*100:.1f}% Act2={ev0['eval_act2_pass']*100:.1f}% "
-                f"Act3={ev0['eval_act3_pass']*100:.1f}% | floor={ev0['eval_avg_floor']:.2f} ({ev0['eval_sec']:.2f}s)",
+                f"Act3={ev0['eval_act3_pass']*100:.1f}% | floor={ev0['eval_avg_floor']:.2f} ({ev0['eval_sec']:.2f}s){per_c0}",
                 flush=True,
             )
             append_jsonl(
@@ -1458,9 +1584,12 @@ def main() -> None:
                     ep_acts_window = ep_acts_window[-1000:]
 
             # Single coalesced 14-f64 all_reduce for pool_wr + norm_adv_full + norm_adv_prac!
+            # Under per_rank_6char, snapshot local per-character advantage stats BEFORE global all_reduce
+            # so every character gets exact unit-variance advantages (no Fool-vs-Defect variance skew)!
             p_ep_cat_cpu_np[:4] = pool_ep_wins
             p_ep_cat_cpu_np[4:] = pool_ep_cnts
             reduce_stats_gpu[:8].copy_(p_ep_cat_cpu_pin, non_blocking=True)
+            local_adv6 = reduce_stats_gpu[8:14].cpu().tolist() if per_rank_6char else None
             if world > 1 and dist.is_initialized():
                 dist.all_reduce(reduce_stats_gpu, op=dist.ReduceOp.SUM)
             st14 = reduce_stats_gpu.cpu().tolist()
@@ -1469,12 +1598,13 @@ def main() -> None:
                     batch_wr = st14[pp] / st14[4 + pp]
                     pool_wr[pp] = 0.85 * pool_wr[pp] + 0.15 * batch_wr
 
-            s1_f, s2_f, cnt_f = st14[8], st14[9], st14[10]
+            adv6 = local_adv6 if local_adv6 is not None else st14[8:14]
+            s1_f, s2_f, cnt_f = adv6[0], adv6[1], adv6[2]
             valid_f = cnt_f > 1.0
             mean_f = (s1_f / cnt_f) if valid_f else 0.0
             inv_std_f = (1.0 / (math.sqrt(max(0.0, s2_f / cnt_f - mean_f * mean_f)) + 1e-8)) if valid_f else 0.0
 
-            s1_p, s2_p, cnt_p = st14[11], st14[12], st14[13]
+            s1_p, s2_p, cnt_p = adv6[3], adv6[4], adv6[5]
             valid_p = cnt_p > 1.0
             mean_p = (s1_p / cnt_p) if valid_p else 0.0
             inv_std_p = (1.0 / (math.sqrt(max(0.0, s2_p / cnt_p - mean_p * mean_p)) + 1e-8)) if valid_p else 0.0
@@ -2223,18 +2353,7 @@ def main() -> None:
         # 4. Periodic Deterministic A10 Evaluation (100% Strict No-S/L!)
         # ------------------------------------------------------------------
         if eval_env is not None and (upd % args.eval_every_updates == 0 or upd == total_updates):
-            ev = run_deterministic_eval_v3(
-                model=ema_model if args.eval_ema else raw_model,
-                mile_support=mile_support,
-                combat_support=combat_support,
-                eval_env=eval_env,
-                target_episodes_global=args.eval_episodes,
-                eval_seed=args.eval_seed,
-                rank=rank,
-                world=world,
-                device=device,
-                amp_dtype=amp_dtype,
-            )
+            ev = _run_eval(ema_eval_model if args.eval_ema else raw_model)
             last_eval_wr = float(ev["eval_wr"])
             if args.dense_reward_shaping and dense_unlock_upd < 0 and last_eval_wr >= args.dense_reward_unlock_wr:
                 dense_unlock_upd = upd
@@ -2270,12 +2389,17 @@ def main() -> None:
             if is_best:
                 best_eval_wr = ev["eval_wr"]
             if rank == 0:
+                per_c_str = ""
+                if isinstance(ev.get("per_char"), dict):
+                    per_c_str = " | " + " ".join(
+                        f"{ch[:3]}={ev['per_char'][ch]['wr']*100:.1f}%" for ch in MIXED_ALL_CHARS if ch in ev["per_char"]
+                    )
                 print(
                     f"[v3 EVAL A{args.ascension} Upd {upd:5d}] eps={ev['eval_episodes']} "
                     f"WR={ev['eval_wr']*100:.2f}% (best={best_eval_wr*100:.2f}%) | "
                     f"Act1={ev['eval_act1_pass']*100:.1f}% Act2={ev['eval_act2_pass']*100:.1f}% "
                     f"Act3={ev['eval_act3_pass']*100:.1f}% | floor={ev['eval_avg_floor']:.2f} "
-                    f"({ev['eval_sec']:.2f}s)"
+                    f"({ev['eval_sec']:.2f}s){per_c_str}"
                     + (f" | {sched_event}" if sched_event else ""),
                     flush=True,
                 )
@@ -2293,7 +2417,9 @@ def main() -> None:
                     },
                 )
                 if is_best:
-                    atomic_torch_save(
+                    _enqueue_ppo_save(
+                        save_dir / "best.pt",
+                        None,
                         {
                             "version": "e2e_v3",
                             "character": args.character,
@@ -2306,11 +2432,10 @@ def main() -> None:
                             "pool_wr": pool_wr.tolist(),
                             "eval": ev,
                         },
-                        save_dir / "best.pt",
                     )
 
         # ------------------------------------------------------------------
-        # 5. Crash-Safe Atomic Checkpointing
+        # 5. Crash-Safe Async Atomic Checkpointing
         # ------------------------------------------------------------------
         if rank == 0 and ((args.save_every_updates > 0 and upd % args.save_every_updates == 0) or upd == total_updates):
             payload = {
@@ -2331,9 +2456,14 @@ def main() -> None:
                 "pool_wr": pool_wr.tolist(),
                 "args": vars(args),
             }
-            atomic_torch_save(payload, save_dir / "latest.pt")
             if (args.save_every_updates > 0 and upd % (args.save_every_updates * 5) == 0) or upd == total_updates:
-                atomic_torch_save(payload, save_dir / f"ckpt_upd{upd:06d}.pt")
+                _enqueue_ppo_save(save_dir / f"ckpt_upd{upd:06d}.pt", save_dir / "latest.pt", payload)
+            else:
+                _enqueue_ppo_save(save_dir / "latest.pt", None, payload)
+
+    if _ppo_save_q is not None and _ppo_save_thread is not None:
+        _ppo_save_q.put(None)
+        _ppo_save_thread.join()
 
     if mcts_rollout_helper is not None:
         mcts_rollout_helper.close()
