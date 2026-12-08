@@ -459,7 +459,21 @@ def main() -> None:
 
     MIXED_ALL_CHARS = ("defect", "ironclad", "silent", "regent", "necrobinder", "fool")
     per_rank_6char = bool(args.character == "mixed_all" and world >= len(MIXED_ALL_CHARS))
-    rank_char = MIXED_ALL_CHARS[rank % len(MIXED_ALL_CHARS)] if per_rank_6char else args.character
+    if per_rank_6char:
+        # Exact 1/6 (16.67%) training balance for ANY world size (e.g. 32 = 5*6 + 2):
+        # First (world // 6) * 6 ranks get pure per-character envs; remainder ranks run uniform mixed_all!
+        n_balanced = (world // len(MIXED_ALL_CHARS)) * len(MIXED_ALL_CHARS)
+        rank_char = MIXED_ALL_CHARS[rank % len(MIXED_ALL_CHARS)] if rank < n_balanced else "mixed_all"
+        # For per-character parallel eval, assign remainder ranks to highest-variance chars (necrobinder/fool)
+        eval_rem_chars = ("necrobinder", "fool", "ironclad", "silent", "regent", "defect")
+        eval_char = (
+            MIXED_ALL_CHARS[rank % len(MIXED_ALL_CHARS)]
+            if rank < n_balanced
+            else eval_rem_chars[(rank - n_balanced) % len(eval_rem_chars)]
+        )
+    else:
+        rank_char = args.character
+        eval_char = args.character
 
     use_async_rollout = bool(args.async_rollout and args.n_envs >= 64 and (args.n_envs % 2 == 0))
     if use_async_rollout:
@@ -512,7 +526,7 @@ def main() -> None:
             emit_priv=False,
             pin_memory=(device.type == "cuda"),
             lib=env.lib,
-            character=rank_char,
+            character=eval_char,
         )
         eval_env.set_curriculum(0.0, 0.0, args.ascension)
         if args.map_dag_v32:
@@ -1191,7 +1205,7 @@ def main() -> None:
             device=device,
             amp_dtype=amp_dtype,
         )
-        c_idx = MIXED_ALL_CHARS.index(rank_char)
+        c_idx = MIXED_ALL_CHARS.index(eval_char)
         pack = torch.zeros((len(MIXED_ALL_CHARS), 6), dtype=torch.float64, device=device)
         en = float(m.get("eval_episodes", eps_per_rank))
         pack[c_idx, 0] = float(m["eval_wr"]) * en
