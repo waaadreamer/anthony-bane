@@ -17,19 +17,20 @@ NODE_RANK="${NODE_RANK:-0}"
 NPROC="${NPROC:-8}"
 MASTER_ADDR="${MASTER_ADDR:-10.107.2.228}"
 MASTER_PORT="${MASTER_PORT:-29640}"
-RUN_NAME="${RUN_NAME:-v40_stage1_135m_6char}"
+RUN_NAME="${RUN_NAME:-e2e_v40_stage1_135m_6char}"
 SAVE_DIR="${SAVE_DIR:-/mnt/vepfs/base2/wangzeyuan/sts2_sim/logs/${RUN_NAME}}"
 
 PRESET="${PRESET:-v4_135m}"
-TOTAL_STEPS="${TOTAL_STEPS:-400000000}"
+TOTAL_STEPS="${TOTAL_STEPS:-1000000000}"
 N_ENVS="${N_ENVS:-128}"
 ROLLOUT_STEPS="${ROLLOUT_STEPS:-64}"
 MICROBATCH="${MICROBATCH:-256}"
-GLOBAL_BATCH="${GLOBAL_BATCH:-131072}"
+GLOBAL_BATCH="${GLOBAL_BATCH:-65536}"
 LR="${LR:-3e-4}"
 MIN_LR="${MIN_LR:-3e-5}"
+WARMUP_STEPS="${WARMUP_STEPS:-10000000}"
 ALPHA_MC="${ALPHA_MC:-0.50}"
-EVAL_EVERY="${EVAL_EVERY:-50}"
+EVAL_EVERY="${EVAL_EVERY:-25}"
 SAVE_EVERY="${SAVE_EVERY:-100}"
 
 export PYTHONPATH="${REPO_DIR}/python"
@@ -60,7 +61,7 @@ exec "${TORCHRUN}" \
   --optimizer muon \
   --lr "${LR}" \
   --min-lr "${MIN_LR}" \
-  --lr-warmup-updates 30 \
+  --lr-warmup-steps "${WARMUP_STEPS}" \
   --alpha-mc "${ALPHA_MC}" \
   --priv-dropout 0.50 \
   --combat-practice-prob 0.25 \

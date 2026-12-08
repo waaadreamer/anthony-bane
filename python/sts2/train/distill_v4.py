@@ -74,7 +74,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--optimizer", default="muon", choices=["muon", "adamw"])
     p.add_argument("--lr", type=float, default=3e-4)
     p.add_argument("--min-lr", type=float, default=3e-5)
-    p.add_argument("--lr-warmup-updates", type=int, default=30)
+    p.add_argument("--lr-warmup-steps", type=int, default=10_000_000)
     p.add_argument("--muon-lr-mult", type=float, default=1.0)
     p.add_argument("--max-grad-norm", type=float, default=1.0)
     p.add_argument("--ema-decay", type=float, default=0.995)
@@ -444,30 +444,59 @@ def main() -> None:
             amp_dtype=amp_dtype,
         )
         c_idx = chars.index(my_char)
-        pack = torch.zeros((len(chars), 4), dtype=torch.float64, device=device)
+        pack = torch.zeros((len(chars), 5), dtype=torch.float64, device=device)
         eps_n = float(m.get("eval_episodes", args.eval_episodes_per_rank))
         pack[c_idx, 0] = float(m["eval_wr"]) * eps_n
         pack[c_idx, 1] = float(m["eval_avg_floor"]) * eps_n
         pack[c_idx, 2] = float(m["eval_act1_pass"]) * eps_n
-        pack[c_idx, 3] = eps_n
+        pack[c_idx, 3] = float(m.get("eval_act2_pass", 0.0)) * eps_n
+        pack[c_idx, 4] = eps_n
         if world > 1:
             dist.all_reduce(pack, op=dist.ReduceOp.SUM)
         mean_wr = 0.0
         if rank == 0:
             parts = []
-            wrs = []
-            rec: dict[str, Any] = {"type": "eval", "update": upd, "global_steps": global_steps, "ts": time.time(), "per_char": {}}
+            wrs, fls, a1s, a2s = [], [], [], []
+            rec: dict[str, Any] = {
+                "type": "eval",
+                "update": upd,
+                "global_steps": global_steps,
+                "ts": time.time(),
+                "per_char": {},
+            }
             for i, ch in enumerate(chars):
-                cnt = max(1.0, float(pack[i, 3]))
+                cnt = max(1.0, float(pack[i, 4]))
                 wr = float(pack[i, 0]) / cnt
                 fl = float(pack[i, 1]) / cnt
                 a1 = float(pack[i, 2]) / cnt
+                a2 = float(pack[i, 3]) / cnt
                 wrs.append(wr)
+                fls.append(fl)
+                a1s.append(a1)
+                a2s.append(a2)
                 parts.append(f"{ch[:3]}={wr*100:.1f}%")
-                rec["per_char"][ch] = {"wr": round(wr, 5), "floor": round(fl, 3), "a1": round(a1, 4), "eps": int(cnt)}
+                rec["per_char"][ch] = {
+                    "wr": round(wr, 5),
+                    "floor": round(fl, 3),
+                    "a1": round(a1, 4),
+                    "a2": round(a2, 4),
+                    "eps": int(cnt),
+                }
+                rec[f"eval_wr_{ch}"] = round(wr, 5)
             mean_wr = float(sum(wrs) / max(1, len(wrs)))
+            mean_fl = float(sum(fls) / max(1, len(fls)))
+            mean_a1 = float(sum(a1s) / max(1, len(a1s)))
+            mean_a2 = float(sum(a2s) / max(1, len(a2s)))
             rec["mean_wr"] = round(mean_wr, 5)
-            print(f"[v4 S1 EVAL Upd {upd:5d} | {global_steps/1e6:6.1f}M] meanWR={mean_wr*100:.2f}% | " + " ".join(parts), flush=True)
+            rec["eval_wr"] = round(mean_wr, 5)
+            rec["eval_avg_floor"] = round(mean_fl, 3)
+            rec["eval_act1_pass"] = round(mean_a1, 5)
+            rec["eval_act2_pass"] = round(mean_a2, 5)
+            print(
+                f"[v4 S1 EVAL Upd {upd:5d} | {global_steps/1e6:6.1f}M] "
+                f"meanWR={mean_wr*100:.2f}% F={mean_fl:.1f} | " + " ".join(parts),
+                flush=True,
+            )
             with (save_dir / "metrics.jsonl").open("a") as mf:
                 mf.write(json.dumps(rec) + "\n")
         if world > 1:
@@ -477,12 +506,17 @@ def main() -> None:
         return mean_wr
 
     t_start = time.perf_counter()
-    for upd in range(start_update + 1, total_updates + 1):
-        # Cosine LR with linear warmup
-        if upd <= args.lr_warmup_updates:
-            lr_now = args.lr * (0.1 + 0.9 * (upd / float(max(1, args.lr_warmup_updates))))
+    start_global_steps = global_steps
+    upd = start_update
+    while global_steps < args.total_steps:
+        upd += 1
+        # Step-based Cosine LR with linear warmup (world-size invariant on resume!)
+        warmup_s = max(1, int(args.lr_warmup_steps))
+        step_after = global_steps + steps_per_rollout_global
+        if step_after <= warmup_s:
+            lr_now = args.lr * (0.1 + 0.9 * (step_after / float(warmup_s)))
         else:
-            frac = min(1.0, (upd - args.lr_warmup_updates) / float(max(1, total_updates - args.lr_warmup_updates)))
+            frac = min(1.0, (step_after - warmup_s) / float(max(1, args.total_steps - warmup_s)))
             lr_now = args.min_lr + 0.5 * (args.lr - args.min_lr) * (1.0 + math.cos(math.pi * frac))
         for pg in optimizer.param_groups:
             pg["lr"] = lr_now
@@ -671,21 +705,39 @@ def main() -> None:
         t_opt = time.perf_counter() - t_o0
         global_steps += steps_per_rollout_global
 
-        if rank == 0 and (upd % args.log_every_updates == 0 or upd == 1 or upd == total_updates):
+        is_last = global_steps >= args.total_steps
+        if rank == 0 and (upd % args.log_every_updates == 0 or upd == start_update + 1 or is_last):
             inv_mb = 1.0 / max(1, n_mb_tot)
-            sps = global_steps / max(1e-6, time.perf_counter() - t_start)
+            sps = (global_steps - start_global_steps) / max(1e-6, time.perf_counter() - t_start)
             vram_gb = (torch.cuda.max_memory_allocated(device) / (1024**3)) if device.type == "cuda" else 0.0
             mcts_str = f" mcts=({mcts_searches}s/{mcts_flips}f)" if args.mcts_rollout else ""
             print(
-                f"[v4 S1 Upd {upd:5d}/{total_updates}] steps={global_steps:,} sps={sps:,.0f} "
+                f"[v4 S1 Upd {upd:5d}] steps={global_steps:,}/{args.total_steps:,} sps={sps:,.0f} "
                 f"(roll={t_roll:.2f}s opt={t_opt:.2f}s vram={vram_gb:.1f}G) | "
                 f"klC={stat_kl_c*inv_mb:.4f} klM={stat_kl_m*inv_mb:.4f} "
                 f"accC={stat_acc_c*inv_mb*100:.1f}% accM={stat_acc_m*inv_mb*100:.1f}% | "
                 f"vw={stat_vw*inv_mb:.4f} vm={stat_vm*inv_mb:.3f} vc={stat_vc*inv_mb:.3f}{mcts_str} lr={lr_now:.2e}",
                 flush=True,
             )
+            with (save_dir / "metrics.jsonl").open("a") as mf:
+                mf.write(json.dumps({
+                    "type": "train",
+                    "update": upd,
+                    "global_steps": global_steps,
+                    "ts": time.time(),
+                    "sps": round(sps, 1),
+                    "lr": lr_now,
+                    "eff_global_batch": args.global_batch_size,
+                    "kl_combat": round(stat_kl_c * inv_mb, 5),
+                    "kl_macro": round(stat_kl_m * inv_mb, 5),
+                    "acc_combat": round(stat_acc_c * inv_mb, 4),
+                    "acc_macro": round(stat_acc_m * inv_mb, 4),
+                    "v_win_loss": round(stat_vw * inv_mb, 5),
+                    "v_mile_loss": round(stat_vm * inv_mb, 5),
+                    "v_combat_loss": round(stat_vc * inv_mb, 5),
+                }) + "\n")
 
-        if args.eval_every_updates > 0 and (upd % args.eval_every_updates == 0 or upd == total_updates):
+        if args.eval_every_updates > 0 and (upd % args.eval_every_updates == 0 or is_last):
             mean_wr = _run_multi_char_eval(upd)
             if rank == 0 and mean_wr > best_mean_wr:
                 best_mean_wr = mean_wr
@@ -703,7 +755,7 @@ def main() -> None:
                     save_dir / "best.pt",
                 )
 
-        if rank == 0 and args.save_every_updates > 0 and (upd % args.save_every_updates == 0 or upd == total_updates):
+        if rank == 0 and args.save_every_updates > 0 and (upd % args.save_every_updates == 0 or is_last):
             payload = {
                 "model": orig_model.state_dict(),
                 "ema_model": ema_model.state_dict(),
