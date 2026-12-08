@@ -681,6 +681,7 @@ def main() -> None:
         else _ppo_v3_loss_with_stats
     )
     if args.compile and device.type == "cuda":
+        torch._dynamo.config.optimize_ddp = False
         model = torch.compile(model)
     if world > 1 and device.type == "cuda":
         ddp_model: nn.Module = DDP(

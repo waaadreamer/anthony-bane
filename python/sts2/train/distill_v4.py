@@ -286,6 +286,8 @@ def main() -> None:
 
     orig_model = model
     if args.compile and device.type == "cuda":
+        # Avoid PyTorch DDPOptimizer FX-bucket split crash ('int' has no attribute 'meta') on large (>100M) models
+        torch._dynamo.config.optimize_ddp = False
         model = torch.compile(model)
     ddp_model: nn.Module = (
         DDP(model, device_ids=[local_rank], gradient_as_bucket_view=True, broadcast_buffers=False, bucket_cap_mb=25)
