@@ -82,7 +82,11 @@ def split_muon_adamw_params(
         name = raw_name.replace("module.", "").replace("_orig_mod.", "")
         is_hidden_2d = (
             p.ndim == 2
-            and (name.startswith("blocks.") or name.startswith("mq_pool."))
+            and (
+                name.startswith("blocks.")
+                or name.startswith("mq_pool.")
+                or name.startswith("cand_decoder_blocks.")
+            )
         )
         if is_hidden_2d:
             muon_params.append(p)

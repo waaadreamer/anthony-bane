@@ -138,6 +138,8 @@ def run_autopsy(
     amp_dtype = torch.bfloat16 if device.type == "cuda" else None
 
     env = E2Ev3VectorEnv(n_envs=n_envs, seed=seeds[0], ascension=10, auto_reset=False, emit_priv=False, character=character)
+    if bool((ckpt.get("args") or {}).get("map_dag_v32", False)):
+        env.set_map_dag_v32(True)
     env.set_curriculum(0.0, 0.0, 10)
 
     total_eps = 0

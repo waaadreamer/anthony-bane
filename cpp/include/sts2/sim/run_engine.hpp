@@ -306,6 +306,8 @@ struct RunState {
     uint8_t   extra_rare_card_rewards = 0; // WhiteStar: extra Boss-pool Rare card reward after Elite
     uint8_t   card_reward_is_rare = 0;
     uint8_t   card_reward_is_colorless = 0; // LeadPaperweight: 2 Colorless choices
+    uint8_t   card_reward_char_override = 255; // 255=own character, 0..5=specific char pool, 254=random off-class
+    uint8_t   allow_cross_class = 0;           // v4.0 runtime toggle: unlock PrismaticGem/Kaleidoscope/SeaGlass/ColorfulPhilosophers/Splash
     uint8_t   card_reward_offer_count = 0;  // 0 = default (3, or 4 w/ LastingCandy)
     uint8_t   card_reward_odds_mode = 255;  // 255 = infer from current_room_type, else 0/1/2/4/5/6
     uint8_t   card_reward_picks_left = 1;   // Multi-pick CardSelectCmd (RoomFullOfCheese Gorge: pick 2 of 8 distinct Commons)
@@ -1663,9 +1665,14 @@ inline void run_obtain_relic(RunState& r, uint16_t cat_idx) noexcept {
     } else if (e.id == RelicId::ARCANE_SCROLL) {
         run_add_card(r, roll_class_card_by_rarity(r.reward_rng, 4, r.character), 0);
     } else if (e.id == RelicId::KALEIDOSCOPE) {
-        // Real sts2.dll Kaleidoscope offers 2 cross-class card rewards (diluted off-class choices)
+        // Real sts2.dll Kaleidoscope offers 2 cross-class card rewards
         r.pending_card_rewards = static_cast<uint8_t>(std::min<int>(6, r.pending_card_rewards + 2));
-        r.card_reward_is_colorless = 1;
+        if (r.allow_cross_class) {
+            r.card_reward_is_colorless = 0;
+            r.card_reward_char_override = 254; // random off-class per offer
+        } else {
+            r.card_reward_is_colorless = 1;
+        }
         r.card_reward_odds_mode = 0;
     } else if (e.id == RelicId::LEAD_PAPERWEIGHT) {
         // Exact sts2.dll LeadPaperweight.cs: cancelable CardSelectCmd (mode=6 -> select_mode=2, NO SilverCrucible/SilkenTress/Driftwood/PaelsWing!)
@@ -1937,13 +1944,22 @@ inline void run_obtain_relic(RunState& r, uint16_t cat_idx) noexcept {
         run_add_card(r, CardId::RELAX, 0);
         run_add_card(r, CardId::RELAX, 0);
     } else if (e.id == RelicId::SEA_GLASS) {
-        // Real sts2.dll SeaGlass offers 15 off-class cards; model the real off-synergy deck dilution (6 mixed cards)
-        // so the policy learns a grounded embedding instead of blindly picking SeaGlass over GlassEye/PrismaticGem!
-        for (int k = 0; k < 2; ++k) run_add_card(r, roll_colorless_card_by_rarity(r.reward_rng, 3), 0);
-        run_add_card(r, roll_colorless_card_by_rarity(r.reward_rng, 4), 0);
-        run_add_card(r, char_basic_strike(r.character), 0);
-        run_add_card(r, char_basic_defend(r.character), 0);
-        run_add_card(r, char_basic_strike(r.character), 0);
+        if (r.allow_cross_class) {
+            // Real sts2.dll SeaGlass: pick 1 random off-class character & offer 15 cards (3x5 picks) from that class!
+            uint8_t oc = static_cast<uint8_t>((static_cast<int>(r.character) + 1 + r.reward_rng.next_int(5)) % 6);
+            r.pending_card_rewards = static_cast<uint8_t>(std::min<int>(6, r.pending_card_rewards + 3));
+            r.card_reward_is_colorless = 0;
+            r.card_reward_char_override = oc;
+            r.card_reward_offer_count = 5;
+            r.card_reward_odds_mode = 0;
+        } else {
+            // Legacy single-class stub: model off-synergy dilution with colorless/basic cards
+            for (int k = 0; k < 2; ++k) run_add_card(r, roll_colorless_card_by_rarity(r.reward_rng, 3), 0);
+            run_add_card(r, roll_colorless_card_by_rarity(r.reward_rng, 4), 0);
+            run_add_card(r, char_basic_strike(r.character), 0);
+            run_add_card(r, char_basic_defend(r.character), 0);
+            run_add_card(r, char_basic_strike(r.character), 0);
+        }
     } else if (e.id == RelicId::TOY_BOX) {
         // Exact sts2.dll ToyBox: offers 5 Wax relics that melt 1 left-to-right every 3 combats!
         r.pending_toy_box_wax = static_cast<uint8_t>(std::min<int>(5, r.pending_toy_box_wax + 5));
@@ -2204,7 +2220,16 @@ inline void populate_card_reward(RunState& r, int odds_mode, bool force_rare = f
         CardId cid = CardId::NONE;
         for (int tries = 0; tries < 24; ++tries) {
             if (force_colorless) {
-                cid = roll_colorless_card_by_rarity(r.reward_rng, rar >= 4 ? 4 : 3);
+                if (r.allow_cross_class && rar == 3 && r.reward_rng.next_int(54) == 0) {
+                    cid = CardId::SPLASH;
+                } else {
+                    cid = roll_colorless_card_by_rarity(r.reward_rng, rar >= 4 ? 4 : 3);
+                }
+            } else if (r.card_reward_char_override < 6) {
+                cid = roll_class_card_by_rarity(r.reward_rng, rar, r.card_reward_char_override);
+            } else if (r.card_reward_char_override == 254) {
+                uint8_t oc = static_cast<uint8_t>((static_cast<int>(r.character) + 1 + r.reward_rng.next_int(5)) % 6);
+                cid = roll_class_card_by_rarity(r.reward_rng, rar, oc);
             } else if (i == 3 && lasting_candy_slot) {
                 // Exact sts2.dll LastingCandy: roll Power rarity via CardRarityOdds (Ironclad & Silent have no Common Powers -> Uncommon or Rare)!
                 uint8_t prar = (rar >= 4) ? 4 : 3;
@@ -2228,9 +2253,13 @@ inline void populate_card_reward(RunState& r, int odds_mode, bool force_rare = f
                                       : kIcPwrUncommon[r.reward_rng.next_int(kNum_kIcPwrUncommon)];
                 }
                 rar = prar;
-            } else if (prismatic_active && r.reward_rng.next_int(4) != 0) {
-                // Real sts2.dll PrismaticGem mixes all 5 character pools (~75% off-class dilution!)
-                cid = roll_colorless_card_by_rarity(r.reward_rng, rar >= 4 ? 4 : 3);
+            } else if (prismatic_active && r.reward_rng.next_int(6) != 0) {
+                // Real sts2.dll PrismaticGem mixes all 6 character pools!
+                if (r.allow_cross_class) {
+                    cid = roll_class_card_by_rarity(r.reward_rng, rar, static_cast<uint8_t>(r.reward_rng.next_int(6)));
+                } else {
+                    cid = roll_colorless_card_by_rarity(r.reward_rng, rar >= 4 ? 4 : 3);
+                }
             } else if (!is_select && (r.macro_relic_mask & MRF_DINGY_RUG) && rar >= 3 && r.reward_rng.next_int(100) < 47) {
                 // Exact sts2.dll DingyRug: merges Colorless pool into reward -> 0% on Common, ~47% on Uncommon/Rare!
                 cid = roll_colorless_card_by_rarity(r.reward_rng, rar >= 4 ? 4 : 3);
@@ -2688,6 +2717,9 @@ inline void enter_ancient_room(RunState& r) noexcept {
             if (chosen_curse == kCatIdx_NEOWS_SACRIFICE && (c == kCatIdx_PHIAL_HOLSTER || c == kCatIdx_LOST_COFFER)) continue;
             pos[np++] = c;
         }
+        if (r.allow_cross_class && !run_has_catalog_relic(r, kCatIdx_KALEIDOSCOPE) && np < 24) {
+            pos[np++] = kCatIdx_KALEIDOSCOPE;
+        }
         // 3 authentic coin-flip positive pairs (sts2.dll Neow::GenerateInitialOptions)
         if (chosen_curse != kCatIdx_LARGE_CAPSULE) {
             uint16_t p0 = (r.event_rng.next_int(2) == 0) ? kCatIdx_LAVA_ROCK : kCatIdx_SMALL_CAPSULE;
@@ -2712,8 +2744,15 @@ inline void enter_ancient_room(RunState& r) noexcept {
         // Exact sts2.dll RunState.cs:388-413: Darv has 12.5% chance in Act 2 (1/8), else uniform across Orobas/Pael/Tezcatara!
         int which = (r.event_rng.next_int(8) == 0) ? 3 : r.event_rng.next_int(3);
         if (which == 0) {
-            r.cur_event_id = 101; // Orobas (PrismaticGem & SeaGlass banned in Ironclad runs -> ElectricShrymp / GlassEye)
-            r.event_opts[0] = make_relic_opt(pick_unowned(kOrobasPool1, kNum_kOrobasPool1));
+            r.cur_event_id = 101; // Orobas
+            if (r.allow_cross_class) {
+                static constexpr uint16_t kOrobasPool1Full[4] = {
+                    215, 157, kCatIdx_PRISMATIC_GEM, kCatIdx_SEA_GLASS
+                };
+                r.event_opts[0] = make_relic_opt(pick_unowned(kOrobasPool1Full, 4));
+            } else {
+                r.event_opts[0] = make_relic_opt(pick_unowned(kOrobasPool1, kNum_kOrobasPool1));
+            }
             r.event_opts[1] = make_relic_opt(pick_unowned(kOrobasPool2, kNum_kOrobasPool2));
             uint16_t op3[2];
             int n3 = 0;
@@ -3322,6 +3361,9 @@ inline void enter_event_room(RunState& r) noexcept {
     push_if_unseen(54); // TheFutureOfPotions (Shared Act 1-3)
     push_if_unseen(56); // CrystalSphere (Shared Act 2-3)
     push_if_unseen(57); // FakeMerchant (Shared Act 2-3)
+    if (r.allow_cross_class) {
+        push_if_unseen(61); // ColorfulPhilosophers (Shared Act 1-3: pick 1 of 3 character card pools -> 3 card rewards!)
+    }
 
     // Exact sts2.dll LanternKey.ModifyNextEvent: in Act 3, holding LanternKey forces WarHistorianRepy (id=59)!
     uint8_t eid = (r.act == 3 && run_has_card(r, CardId::LANTERN_KEY))
@@ -3852,6 +3894,15 @@ inline void enter_event_room(RunState& r) noexcept {
             add_opt(2, {1, EVFX_GAIN_RELIC, -31, 0, 0, drink_cat, CardId::NONE, CardId::GUILTY, 0, 0, 0, 0});
             break;
         }
+        case 61: { // ColorfulPhilosophers (v4.0 cross-class event: choose 1 of 3 character pools -> 3 card rewards from that class!)
+            uint8_t chars[6] = {0, 1, 2, 3, 4, 5};
+            r.event_rng.unstable_shuffle(chars, 6);
+            r.num_event_opts = 3;
+            for (int i = 0; i < 3; ++i) {
+                add_opt(i, {1, EVFX_STAT_TRADE, 0, 0, 0, 0xFFFF, CardId::NONE, CardId::NONE, 0, 0, static_cast<uint8_t>(chars[i]), 11});
+            }
+            break;
+        }
         default: // Fallback: ThisOrThat (allowed all acts)
             r.num_event_opts = 2;
             add_opt(0, {1, EVFX_STAT_TRADE, -6, 0, 54, 0xFFFF, CardId::NONE, CardId::NONE, 0, 0, 0, 0});
@@ -4266,7 +4317,10 @@ inline void advance_after_rewards(RunState& r) noexcept {
             if (oc == 0) oc = 4;
         }
         r.card_reward_is_rare = 0;
-        if (r.pending_card_rewards == 0) r.card_reward_is_colorless = 0;
+        if (r.pending_card_rewards == 0) {
+            r.card_reward_is_colorless = 0;
+            r.card_reward_char_override = 255;
+        }
         r.card_reward_offer_count = 0;
         int mode = !is_combat_rew
             ? ((r.card_reward_odds_mode == 4 || r.card_reward_odds_mode == 6 || is_dream_catcher) ? 0 : static_cast<int>(r.card_reward_odds_mode))
@@ -4677,11 +4731,14 @@ inline void run_reset(
     uint64_t seed,
     uint8_t ascension = 10,
     float warmup_inject_prob = 0.0f,
-    uint8_t character = CHAR_IRONCLAD) noexcept
+    uint8_t character = CHAR_IRONCLAD,
+    bool allow_cross_class = false) noexcept
 {
     // Zero macro state prefix + tail counters without redundantly zeroing the ~6.8 KB embedded CombatState
     // (start_run_combat always zeroes r.combat cleanly on combat start!)
     std::memset(&r, 0, static_cast<size_t>(reinterpret_cast<const char*>(&r.combat) - reinterpret_cast<const char*>(&r)));
+    r.allow_cross_class = allow_cross_class ? 1 : 0;
+    r.card_reward_char_override = 255;
     r.total_steps = 0;
     r.macro_steps = 0;
     r.combat_steps = 0;
@@ -5409,6 +5466,14 @@ inline float run_step(RunState& r, int32_t action) noexcept {
                         } else {
                             advance_after_rewards(r);
                         }
+                    } else if (r.phase == PHASE_EVENT && r.cur_event_id == 61 && opt.sub_param == 11) {
+                        // ColorfulPhilosophers: open 3 card rewards from chosen character pool (opt.param in 0..5)
+                        uint8_t ch = static_cast<uint8_t>(std::max<int>(0, std::min<int>(5, static_cast<int>(opt.param))));
+                        r.pending_card_rewards = static_cast<uint8_t>(std::min<int>(6, r.pending_card_rewards + 3));
+                        r.card_reward_is_colorless = 0;
+                        r.card_reward_char_override = ch;
+                        r.card_reward_odds_mode = 0;
+                        advance_after_rewards(r);
                     } else {
                         advance_after_rewards(r);
                     }

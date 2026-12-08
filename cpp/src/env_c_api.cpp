@@ -227,6 +227,15 @@ STS2_API E2Ev3VectorEnv* e2e_v3_vec_create(
     v->combat_lethal_active.assign(n, 0);
     v->last_lethal_overridden.assign(n, 0);
     v->last_lethal_found.assign(n, 0);
+    v->env_z.assign(n, 0);
+    v->env_run_seed.assign(n, 0);
+    v->step_completed.resize(n);
+    v->step_has_completed.assign(n, 0);
+    v->step_failed_seed.assign(n, 0);
+    v->step_used_fail_idx.assign(n, -1);
+    v->step_offered_ids.assign(n * MAX_CARD_REWARD_OPTS, 0);
+    v->step_offered_cnt.assign(n, 0);
+    v->step_picked_id.assign(n, 0);
     v->seeds.resize(n);
     v->ascension = static_cast<uint8_t>(std::clamp(ascension, 0, 10));
     v->auto_reset = auto_reset ? 1 : 0;
@@ -238,7 +247,9 @@ STS2_API E2Ev3VectorEnv* e2e_v3_vec_create(
     get_e2e_v3_pool().parallel_for(n_envs, 64, [&](int s0, int e0) {
         for (int i = s0; i < e0; ++i) {
             const uint64_t rseed = Rng::splitmix64(v->seeds[i]);
-            run_reset(v->envs[i], rseed, v->ascension, v->warmup_inject_prob);
+            v->env_z[i] = 0;
+            v->env_run_seed[i] = rseed;
+            run_reset(v->envs[i], rseed, v->ascension, v->warmup_inject_prob, CHAR_IRONCLAD, v->enable_allow_cross_class != 0);
             v->practice_pool_id[i] = -1;
             v->practice_from_event[i] = 0;
             v->pre_combat_valid[i] = 0;
@@ -276,8 +287,11 @@ STS2_API void e2e_v3_vec_set_character(E2Ev3VectorEnv* v, int32_t character_mode
     get_e2e_v3_pool().parallel_for(n, 64, [&](int s0, int e0) {
         for (int i = s0; i < e0; ++i) {
             const uint64_t rseed = Rng::splitmix64(v->seeds[i]);
-            run_reset(v->envs[i], rseed, v->ascension, v->warmup_inject_prob, resolve_env_character(v->character_mode, rseed));
-            maybe_apply_card_bans(*v, v->envs[i], rseed);
+            const uint8_t z_new = sample_domino_z_v32(*v, rseed);
+            v->env_z[i] = z_new;
+            v->env_run_seed[i] = rseed;
+            run_reset(v->envs[i], rseed, v->ascension, v->warmup_inject_prob, resolve_env_character(v->character_mode, rseed), v->enable_allow_cross_class != 0);
+            maybe_apply_card_bans(*v, v->envs[i], rseed, z_new);
             v->practice_pool_id[i] = -1;
             v->practice_from_event[i] = 0;
             v->pre_combat_valid[i] = 0;
@@ -368,8 +382,11 @@ STS2_API void e2e_v3_vec_reset_all(E2Ev3VectorEnv* v, uint64_t base_seed) {
     get_e2e_v3_pool().parallel_for(n, 64, [&](int s0, int e0) {
         for (int i = s0; i < e0; ++i) {
             const uint64_t rseed = Rng::splitmix64(v->seeds[i]);
-            run_reset(v->envs[i], rseed, v->ascension, v->warmup_inject_prob, resolve_env_character(v->character_mode, rseed));
-            maybe_apply_card_bans(*v, v->envs[i], rseed);
+            const uint8_t z_new = sample_domino_z_v32(*v, rseed);
+            v->env_z[i] = z_new;
+            v->env_run_seed[i] = rseed;
+            run_reset(v->envs[i], rseed, v->ascension, v->warmup_inject_prob, resolve_env_character(v->character_mode, rseed), v->enable_allow_cross_class != 0);
+            maybe_apply_card_bans(*v, v->envs[i], rseed, z_new);
             v->practice_pool_id[i] = -1;
             v->practice_from_event[i] = 0;
             v->pre_combat_valid[i] = 0;
@@ -423,7 +440,8 @@ STS2_API void e2e_v3_vec_get_obs(
                 do_priv ? (priv_globals   + si * PRIV_GLOBAL_F) : nullptr,
                 do_priv ? (priv_tok_types + si * PRIV_MAX_TOKENS) : nullptr,
                 do_priv ? (priv_tok_eids  + si * PRIV_MAX_TOKENS) : nullptr,
-                do_priv ? (priv_tok_feats + si * PRIV_MAX_TOKENS * PRIV_TOK_F) : nullptr
+                do_priv ? (priv_tok_feats + si * PRIV_MAX_TOKENS * PRIV_TOK_F) : nullptr,
+                v->enable_map_dag_v32 != 0
             );
             std::memcpy(v->cur_cand_masks.data() + bc, cm_ptr, OBS_MAX_CANDS);
         }
@@ -458,11 +476,18 @@ STS2_API void e2e_v3_vec_step_batch(
         ? (static_cast<double>(v->combat_practice_prob) * std::min(1.0, active_w / 0.25))
         : 0.0;
 
+    const int n_fail_seeds = static_cast<int>(v->failed_seeds.size());
+
     get_e2e_v3_pool().parallel_for(n, 64, [&](int s0, int e0) {
         for (int i = s0; i < e0; ++i) {
             RunState& r = v->envs[i];
             v->harvest_pool[i] = -1;
             v->harvest_is_fail[i] = 0;
+            v->step_has_completed[i] = 0;
+            v->step_failed_seed[i] = 0;
+            v->step_used_fail_idx[i] = -1;
+            v->step_offered_cnt[i] = 0;
+            v->step_picked_id[i] = 0;
 
             int c = std::clamp(cand_indices[i], 0, OBS_MAX_CANDS - 1);
             const size_t si = static_cast<size_t>(i);
@@ -479,6 +504,25 @@ STS2_API void e2e_v3_vec_step_batch(
             const uint8_t prev_prac  = r.is_combat_practice;
             const uint8_t prev_room_type = r.current_room_type;
             const int8_t  cur_pool   = v->practice_pool_id[i];
+
+            // v3.2 Online Card Offer/Pick tracking on real Full-Run card rewards
+            if (!prev_prac && prev_phase == PHASE_CARD_REWARD && r.num_card_offers > 0 && !r.done) {
+                const uint8_t noff = std::min<uint8_t>(r.num_card_offers, static_cast<uint8_t>(MAX_CARD_REWARD_OPTS));
+                v->step_offered_cnt[i] = noff;
+                uint16_t* obuf = v->step_offered_ids.data() + si * MAX_CARD_REWARD_OPTS;
+                for (uint8_t oi = 0; oi < noff; ++oi) {
+                    obuf[oi] = static_cast<uint16_t>(r.card_offers[oi].id);
+                }
+                int pick_idx = -1;
+                if (env_act >= E2E_ACT_OPT_START && env_act < E2E_ACT_OPT_START + static_cast<int>(noff) && env_act != E2E_ACT_OPT_START + 4) {
+                    pick_idx = env_act - E2E_ACT_OPT_START;
+                } else if (env_act >= ACT_EXT_CARD_TAKE_START && env_act < ACT_EXT_CARD_TAKE_START + static_cast<int>(noff)) {
+                    pick_idx = env_act - ACT_EXT_CARD_TAKE_START;
+                }
+                if (pick_idx >= 0 && pick_idx < static_cast<int>(noff)) {
+                    v->step_picked_id[i] = static_cast<uint16_t>(r.card_offers[pick_idx].id);
+                }
+            }
 
             uint8_t l_found = 0;
             uint8_t l_ovr   = 0;
@@ -646,6 +690,25 @@ STS2_API void e2e_v3_vec_step_batch(
                 }
             }
 
+            // v3.2 Stage completed real Full-Run deck (for DOMiNO) and failed seed (for Hard-Seed Replay)
+            if (r.done && !prev_prac) {
+                auto& rec = v->step_completed[i];
+                rec.env_idx = i;
+                rec.z = v->env_z[i];
+                rec.won = r.won;
+                uint8_t dlen = 0;
+                for (int di = 0; di < r.deck_count && dlen < 64; ++di) {
+                    if (is_draftable_deck_card_v32(r.deck[di])) {
+                        rec.cards[dlen++] = static_cast<uint16_t>(r.deck[di].id);
+                    }
+                }
+                rec.deck_len = dlen;
+                v->step_has_completed[i] = 1;
+                if (!r.won && v->env_run_seed[i] != 0) {
+                    v->step_failed_seed[i] = v->env_run_seed[i];
+                }
+            }
+
             if (r.done && v->auto_reset) {
                 uint64_t sd = Rng::splitmix64(v->seeds[i]);
                 bool spawn_prac = false;
@@ -666,8 +729,23 @@ STS2_API void e2e_v3_vec_step_batch(
                     }
                     spawn_from_pool_v3(*v, i, chosen_p, sd);
                 } else {
-                    run_reset(r, sd, v->ascension, v->warmup_inject_prob, resolve_env_character(v->character_mode, sd));
-                    maybe_apply_card_bans(*v, r, sd);
+                    uint64_t run_sd = sd;
+                    if (v->hard_seed_prob > 0.0f && n_fail_seeds > 0) {
+                        uint64_t hs_tmp = sd ^ 0x3C6EF372FE94F82BULL;
+                        const double uhs = static_cast<double>(Rng::splitmix64(hs_tmp) >> 11) * (1.0 / 9007199254740992.0);
+                        if (uhs < static_cast<double>(v->hard_seed_prob)) {
+                            const int fidx = static_cast<int>(Rng::splitmix64(hs_tmp) % static_cast<uint64_t>(n_fail_seeds));
+                            if (v->failed_seeds[fidx].retries > 0 && v->failed_seeds[fidx].seed != 0) {
+                                run_sd = v->failed_seeds[fidx].seed;
+                                v->step_used_fail_idx[i] = fidx;
+                            }
+                        }
+                    }
+                    const uint8_t z_new = sample_domino_z_v32(*v, sd);
+                    v->env_z[i] = z_new;
+                    v->env_run_seed[i] = run_sd;
+                    run_reset(r, run_sd, v->ascension, v->warmup_inject_prob, resolve_env_character(v->character_mode, run_sd), v->enable_allow_cross_class != 0);
+                    maybe_apply_card_bans(*v, r, sd, z_new);
                     v->practice_pool_id[i] = -1;
                     v->practice_from_event[i] = 0;
                     v->pre_combat_valid[i] = 0;
@@ -702,7 +780,8 @@ STS2_API void e2e_v3_vec_step_batch(
                 do_priv ? (priv_globals   + si * PRIV_GLOBAL_F) : nullptr,
                 do_priv ? (priv_tok_types + si * PRIV_MAX_TOKENS) : nullptr,
                 do_priv ? (priv_tok_eids  + si * PRIV_MAX_TOKENS) : nullptr,
-                do_priv ? (priv_tok_feats + si * PRIV_MAX_TOKENS * PRIV_TOK_F) : nullptr
+                do_priv ? (priv_tok_feats + si * PRIV_MAX_TOKENS * PRIV_TOK_F) : nullptr,
+                v->enable_map_dag_v32 != 0
             );
             std::memcpy(v->cur_cand_masks.data() + base_c, cm_ptr, OBS_MAX_CANDS);
         }
@@ -714,6 +793,35 @@ STS2_API void e2e_v3_vec_step_batch(
             v->pools[hp].push(
                 v->pre_combat_snaps[i], v->pre_combat_rk[i], v->pre_combat_enc[i],
                 v->harvest_is_fail[i], v->pre_combat_ev_mode[i]);
+        }
+        // v3.2 Fold lock-free staged pick stats, completed runs, and failed seeds
+        const uint8_t noff = v->step_offered_cnt[i];
+        if (noff > 0) {
+            const uint16_t* obuf = v->step_offered_ids.data() + static_cast<size_t>(i) * MAX_CARD_REWARD_OPTS;
+            for (uint8_t oi = 0; oi < noff; ++oi) {
+                const uint16_t cid = obuf[oi];
+                if (cid > 0 && cid < NUM_CARDS) v->card_offered_total[cid]++;
+            }
+            const uint16_t pid = v->step_picked_id[i];
+            if (pid > 0 && pid < NUM_CARDS) v->card_picked_total[pid]++;
+        }
+        if (v->step_has_completed[i]) {
+            if (v->completed_runs.size() < 4096) {
+                v->completed_runs.push_back(v->step_completed[i]);
+            }
+        }
+        const int32_t ufi = v->step_used_fail_idx[i];
+        if (ufi >= 0 && ufi < static_cast<int32_t>(v->failed_seeds.size())) {
+            if (v->failed_seeds[ufi].retries > 0) v->failed_seeds[ufi].retries--;
+        }
+        const uint64_t fsd = v->step_failed_seed[i];
+        if (fsd != 0 && v->hard_seed_max_retries > 0) {
+            if (static_cast<int>(v->failed_seeds.size()) < E2Ev3VectorEnv::kFailSeedCap) {
+                v->failed_seeds.push_back({fsd, v->hard_seed_max_retries});
+            } else {
+                v->failed_seeds[v->fail_seed_head] = {fsd, v->hard_seed_max_retries};
+                v->fail_seed_head = (v->fail_seed_head + 1) % E2Ev3VectorEnv::kFailSeedCap;
+            }
         }
     }
 
@@ -789,9 +897,180 @@ STS2_API void e2e_v3_vec_get_post_combat_obs(
             cand_feats  + bc * OBS_CAND_F,
             dummy_env_acts,
             is_macro    + sk,
-            nullptr, nullptr, nullptr, nullptr
+            nullptr, nullptr, nullptr, nullptr,
+            v->enable_map_dag_v32 != 0
         );
     }
+}
+
+// ============================================================================
+// E2E v3.2 Diversity / Combo-Practice / Auto-Ban / Hard-Seed / Map-DAG C APIs
+// ============================================================================
+
+STS2_API void e2e_v3_vec_set_map_dag_v32(E2Ev3VectorEnv* v, int32_t enabled) {
+    if (!v) return;
+    v->enable_map_dag_v32 = enabled ? 1 : 0;
+}
+
+STS2_API void e2e_v3_vec_set_allow_cross_class(E2Ev3VectorEnv* v, int32_t enabled) {
+    if (!v) return;
+    v->enable_allow_cross_class = enabled ? 1 : 0;
+    for (auto& env : v->envs) {
+        env.allow_cross_class = v->enable_allow_cross_class;
+    }
+}
+
+STS2_API void e2e_v3_vec_set_domino(
+    E2Ev3VectorEnv* v,
+    const float* z_probs,
+    int32_t z_count,
+    float sym_drop_prob,
+    const int32_t* sym_drop_pool,
+    int32_t sym_drop_n)
+{
+    if (!v) return;
+    const int k = std::clamp<int>(z_count, 1, E2Ev3VectorEnv::MAX_Z);
+    v->z_count = static_cast<uint8_t>(k);
+    float sum = 0.0f;
+    for (int i = 0; i < k; ++i) {
+        v->z_probs[i] = (z_probs && z_probs[i] > 0.0f) ? z_probs[i] : 0.0f;
+        sum += v->z_probs[i];
+    }
+    if (sum <= 1e-8f) {
+        v->z_probs[0] = 1.0f;
+        for (int i = 1; i < k; ++i) v->z_probs[i] = 0.0f;
+    } else {
+        for (int i = 0; i < k; ++i) v->z_probs[i] /= sum;
+    }
+    for (int i = k; i < E2Ev3VectorEnv::MAX_Z; ++i) v->z_probs[i] = 0.0f;
+    v->z_sym_drop_prob = std::clamp(sym_drop_prob, 0.0f, 0.50f);
+    int cnt = 0;
+    if (sym_drop_pool && sym_drop_n > 0) {
+        const int lim = std::min<int>(sym_drop_n, 64);
+        for (int i = 0; i < lim; ++i) {
+            if (sym_drop_pool[i] > 0 && sym_drop_pool[i] < NUM_CARDS) {
+                v->z_sym_drop_pool[cnt++] = static_cast<CardId>(sym_drop_pool[i]);
+            }
+        }
+    }
+    v->z_sym_drop_count = static_cast<uint8_t>(cnt);
+}
+
+STS2_API void e2e_v3_vec_get_env_z(const E2Ev3VectorEnv* v, uint8_t* out_z) {
+    if (!v || !out_z) return;
+    std::memcpy(out_z, v->env_z.data(), v->env_z.size());
+}
+
+STS2_API void e2e_v3_vec_set_auto_ban(
+    E2Ev3VectorEnv* v,
+    float prob,
+    const int32_t* card_ids,
+    const float* weights,
+    int32_t n_cards,
+    int32_t ban_k)
+{
+    if (!v) return;
+    v->auto_ban_prob = std::clamp(prob, 0.0f, 1.0f);
+    v->auto_ban_k = static_cast<uint8_t>(std::clamp<int>(ban_k, 0, RunState::MAX_BANNED_CARDS));
+    int cnt = 0;
+    if (card_ids && weights && n_cards > 0) {
+        const int lim = std::min<int>(n_cards, E2Ev3VectorEnv::MAX_AUTO_BAN_POOL);
+        for (int i = 0; i < lim; ++i) {
+            if (card_ids[i] > 0 && card_ids[i] < NUM_CARDS && weights[i] > 0.0f) {
+                v->auto_ban_cards[cnt] = static_cast<CardId>(card_ids[i]);
+                v->auto_ban_weights[cnt] = weights[i];
+                cnt++;
+            }
+        }
+    }
+    v->auto_ban_n = static_cast<uint8_t>(cnt);
+}
+
+STS2_API void e2e_v3_vec_set_combo_packs(
+    E2Ev3VectorEnv* v,
+    float prob,
+    const int32_t* flat_pack_ids,
+    const int32_t* pack_sizes,
+    int32_t n_packs,
+    const int32_t* crutch_ids,
+    int32_t n_crutches)
+{
+    if (!v) return;
+    v->combo_prac_prob = std::clamp(prob, 0.0f, 0.50f);
+    int p_out = 0;
+    int off = 0;
+    if (flat_pack_ids && pack_sizes && n_packs > 0) {
+        const int plim = std::min<int>(n_packs, E2Ev3VectorEnv::MAX_COMBO_PACKS);
+        for (int p = 0; p < plim; ++p) {
+            const int psz = std::max(0, pack_sizes[p]);
+            int cnt = 0;
+            for (int k = 0; k < psz; ++k) {
+                const int32_t cid = flat_pack_ids[off + k];
+                if (cid > 0 && cid < NUM_CARDS && cnt < E2Ev3VectorEnv::MAX_PACK_CARDS) {
+                    v->combo_packs[p_out][cnt++] = static_cast<CardId>(cid);
+                }
+            }
+            off += psz;
+            if (cnt > 0) {
+                v->combo_pack_sizes[p_out] = static_cast<uint8_t>(cnt);
+                p_out++;
+            }
+        }
+    }
+    v->combo_pack_count = static_cast<uint8_t>(p_out);
+    int c_out = 0;
+    if (crutch_ids && n_crutches > 0) {
+        const int clim = std::min<int>(n_crutches, E2Ev3VectorEnv::MAX_CRUTCH_CARDS);
+        for (int i = 0; i < clim; ++i) {
+            if (crutch_ids[i] > 0 && crutch_ids[i] < NUM_CARDS) {
+                v->crutch_cards[c_out++] = static_cast<CardId>(crutch_ids[i]);
+            }
+        }
+    }
+    v->crutch_count = static_cast<uint8_t>(c_out);
+}
+
+STS2_API void e2e_v3_vec_set_hard_seed(E2Ev3VectorEnv* v, float prob, int32_t max_retries) {
+    if (!v) return;
+    v->hard_seed_prob = std::clamp(prob, 0.0f, 0.60f);
+    v->hard_seed_max_retries = static_cast<uint8_t>(std::clamp(max_retries, 0, 8));
+}
+
+STS2_API int32_t e2e_v3_vec_drain_completed_runs(
+    E2Ev3VectorEnv* v,
+    int32_t* out_env_idx,
+    uint8_t* out_z,
+    uint8_t* out_won,
+    uint8_t* out_deck_len,
+    uint16_t* out_cards_flat64,
+    int32_t max_runs)
+{
+    if (!v || max_runs <= 0) return 0;
+    const int32_t cnt = std::min<int32_t>(static_cast<int32_t>(v->completed_runs.size()), max_runs);
+    for (int32_t k = 0; k < cnt; ++k) {
+        const auto& rec = v->completed_runs[k];
+        if (out_env_idx) out_env_idx[k] = rec.env_idx;
+        if (out_z) out_z[k] = rec.z;
+        if (out_won) out_won[k] = rec.won;
+        if (out_deck_len) out_deck_len[k] = rec.deck_len;
+        if (out_cards_flat64) std::memcpy(out_cards_flat64 + static_cast<size_t>(k) * 64, rec.cards, sizeof(uint16_t) * 64);
+    }
+    v->completed_runs.clear();
+    return cnt;
+}
+
+STS2_API void e2e_v3_vec_drain_pick_stats(
+    E2Ev3VectorEnv* v,
+    uint64_t* out_offered,
+    uint64_t* out_picked,
+    int32_t vocab_sz)
+{
+    if (!v || vocab_sz <= 0) return;
+    const int lim = std::min<int>(vocab_sz, NUM_CARDS);
+    if (out_offered) std::memcpy(out_offered, v->card_offered_total, sizeof(uint64_t) * lim);
+    if (out_picked)  std::memcpy(out_picked,  v->card_picked_total,  sizeof(uint64_t) * lim);
+    std::memset(v->card_offered_total, 0, sizeof(v->card_offered_total));
+    std::memset(v->card_picked_total,  0, sizeof(v->card_picked_total));
 }
 
 STS2_API void e2e_v3_get_pool_stats(E2Ev3VectorEnv* v, int32_t* out_counts4, int32_t* out_fail_counts4) {

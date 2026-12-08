@@ -73,6 +73,8 @@ struct ActMapState {
     uint8_t  dist_to_rest[MAX_MAP_ROWS][MAP_WIDTH] = {};
     uint8_t  dist_to_shop[MAX_MAP_ROWS][MAP_WIDTH] = {};
     uint8_t  dist_to_elite[MAX_MAP_ROWS][MAP_WIDTH] = {};
+    uint8_t  min_elites_ahead[MAX_MAP_ROWS][MAP_WIDTH] = {};
+    uint8_t  min_combats_ahead[MAX_MAP_ROWS][MAP_WIDTH] = {};
 
     inline int boss_row() const noexcept { return static_cast<int>(map_length); }
     inline int second_boss_row() const noexcept { return static_cast<int>(map_length) + 1; }
@@ -170,12 +172,15 @@ struct ActMapState {
         std::memset(dist_to_rest, 20, sizeof(dist_to_rest));
         std::memset(dist_to_shop, 20, sizeof(dist_to_shop));
         std::memset(dist_to_elite, 20, sizeof(dist_to_elite));
+        std::memset(min_elites_ahead, 0, sizeof(min_elites_ahead));
+        std::memset(min_combats_ahead, 0, sizeof(min_combats_ahead));
 
         for (int r = static_cast<int>(map_length) - 1; r >= 0; --r) {
             for (int c = 0; c < MAP_WIDTH; ++c) {
                 if (!exists[r][c]) continue;
                 uint8_t me = 0, mr = 0, ms = 0, mu = 0;
                 uint8_t dr = 20, ds = 20, de = 20;
+                uint8_t mine = 255, minc = 255;
                 uint8_t cm = child_mask[r][c];
                 while (cm) {
                     int nc = __builtin_ctz(cm);
@@ -188,8 +193,12 @@ struct ActMapState {
                         dr = std::min<uint8_t>(dr, static_cast<uint8_t>(std::min<int>(20, dist_to_rest[r + 1][nc] + 1)));
                         ds = std::min<uint8_t>(ds, static_cast<uint8_t>(std::min<int>(20, dist_to_shop[r + 1][nc] + 1)));
                         de = std::min<uint8_t>(de, static_cast<uint8_t>(std::min<int>(20, dist_to_elite[r + 1][nc] + 1)));
+                        mine = std::min(mine, min_elites_ahead[r + 1][nc]);
+                        minc = std::min(minc, min_combats_ahead[r + 1][nc]);
                     }
                 }
+                if (mine == 255) mine = 0;
+                if (minc == 255) minc = 0;
                 const uint8_t pt = point_type[r][c];
                 max_elites_ahead[r][c]   = static_cast<uint8_t>(me + (pt == MPT_ELITE ? 1 : 0));
                 max_rests_ahead[r][c]    = static_cast<uint8_t>(mr + (pt == MPT_REST_SITE ? 1 : 0));
@@ -198,6 +207,8 @@ struct ActMapState {
                 dist_to_rest[r][c]       = (pt == MPT_REST_SITE) ? 0 : dr;
                 dist_to_shop[r][c]       = (pt == MPT_SHOP) ? 0 : ds;
                 dist_to_elite[r][c]      = (pt == MPT_ELITE) ? 0 : de;
+                min_elites_ahead[r][c]   = static_cast<uint8_t>(mine + (pt == MPT_ELITE ? 1 : 0));
+                min_combats_ahead[r][c]  = static_cast<uint8_t>(minc + (pt == MPT_MONSTER ? 1 : 0));
             }
         }
     }

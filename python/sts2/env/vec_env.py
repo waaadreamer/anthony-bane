@@ -72,6 +72,36 @@ def bind_e2e_v3_api(lib: ctypes.CDLL) -> None:
         lib.e2e_v3_vec_set_card_ban_groups.argtypes = [vp, f32, i32_p, i32_p, i32]
         lib.e2e_v3_vec_set_card_ban_groups.restype = None
 
+    u16_p = ctypes.POINTER(ctypes.c_uint16)
+    u64_p = ctypes.POINTER(ctypes.c_uint64)
+    if hasattr(lib, "e2e_v3_vec_set_map_dag_v32"):
+        lib.e2e_v3_vec_set_map_dag_v32.argtypes = [vp, i32]
+        lib.e2e_v3_vec_set_map_dag_v32.restype = None
+    if hasattr(lib, "e2e_v3_vec_set_allow_cross_class"):
+        lib.e2e_v3_vec_set_allow_cross_class.argtypes = [vp, i32]
+        lib.e2e_v3_vec_set_allow_cross_class.restype = None
+    if hasattr(lib, "e2e_v3_vec_set_domino"):
+        lib.e2e_v3_vec_set_domino.argtypes = [vp, f32_p, i32, f32, i32_p, i32]
+        lib.e2e_v3_vec_set_domino.restype = None
+    if hasattr(lib, "e2e_v3_vec_get_env_z"):
+        lib.e2e_v3_vec_get_env_z.argtypes = [vp, u8_p]
+        lib.e2e_v3_vec_get_env_z.restype = None
+    if hasattr(lib, "e2e_v3_vec_set_auto_ban"):
+        lib.e2e_v3_vec_set_auto_ban.argtypes = [vp, f32, i32_p, f32_p, i32, i32]
+        lib.e2e_v3_vec_set_auto_ban.restype = None
+    if hasattr(lib, "e2e_v3_vec_set_combo_packs"):
+        lib.e2e_v3_vec_set_combo_packs.argtypes = [vp, f32, i32_p, i32_p, i32, i32_p, i32]
+        lib.e2e_v3_vec_set_combo_packs.restype = None
+    if hasattr(lib, "e2e_v3_vec_set_hard_seed"):
+        lib.e2e_v3_vec_set_hard_seed.argtypes = [vp, f32, i32]
+        lib.e2e_v3_vec_set_hard_seed.restype = None
+    if hasattr(lib, "e2e_v3_vec_drain_completed_runs"):
+        lib.e2e_v3_vec_drain_completed_runs.argtypes = [vp, i32_p, u8_p, u8_p, u8_p, u16_p, i32]
+        lib.e2e_v3_vec_drain_completed_runs.restype = i32
+    if hasattr(lib, "e2e_v3_vec_drain_pick_stats"):
+        lib.e2e_v3_vec_drain_pick_stats.argtypes = [vp, u64_p, u64_p, i32]
+        lib.e2e_v3_vec_drain_pick_stats.restype = None
+
     lib.e2e_v3_vec_reset_all.argtypes = [vp, u64]
     lib.e2e_v3_vec_reset_all.restype = None
 
@@ -469,6 +499,16 @@ class E2Ev3VectorEnv:
         )
         self._p_l_ovr = ptr(self.lethal_overridden, u8_p)
         self._p_l_fnd = ptr(self.lethal_found, u8_p)
+        self.env_z = alloc((self.n_envs,), torch.uint8)
+        self.env_z_np = self.env_z.numpy()
+        self._p_env_z = ptr(self.env_z, u8_p)
+        self._domino_enabled = False
+        self._dr_max = 1024
+        self._dr_env_idx = np.zeros((self._dr_max,), dtype=np.int32)
+        self._dr_z = np.zeros((self._dr_max,), dtype=np.uint8)
+        self._dr_won = np.zeros((self._dr_max,), dtype=np.uint8)
+        self._dr_dlen = np.zeros((self._dr_max,), dtype=np.uint8)
+        self._dr_cards = np.zeros((self._dr_max, 64), dtype=np.uint16)
         self._p_pc_idx = ptr(self._pc_indices, i32_p)
         self._pc_obs_ptrs = (
             ptr(self._pc_globals, f32_p), ptr(self._pc_relics, f32_p),
@@ -578,6 +618,8 @@ class E2Ev3VectorEnv:
         )
         if self._lethal_enabled:
             self.lib.e2e_v3_vec_get_last_lethal_flags(self._vec, self._p_l_ovr, self._p_l_fnd)
+        if self._domino_enabled and hasattr(self.lib, "e2e_v3_vec_get_env_z"):
+            self.lib.e2e_v3_vec_get_env_z(self._vec, self._p_env_z)
 
     def set_lethal(self, prob: float = 0.0, max_expansions: int = 128) -> None:
         p = float(prob)
@@ -623,6 +665,131 @@ class E2Ev3VectorEnv:
         else:
             self.lib.e2e_v3_vec_set_card_ban_groups(self._vec, float(prob), None, None, 0)
 
+    def set_map_dag_v32(self, enabled: bool) -> None:
+        if not hasattr(self.lib, "e2e_v3_vec_set_map_dag_v32"):
+            if enabled:
+                raise RuntimeError("Loaded libsts2_env does not export e2e_v3_vec_set_map_dag_v32")
+            return
+        self.lib.e2e_v3_vec_set_map_dag_v32(self._vec, 1 if enabled else 0)
+        if hasattr(self, "_obs_ptrs"):
+            self.refresh_obs()
+
+    def set_allow_cross_class(self, enabled: bool) -> None:
+        if not hasattr(self.lib, "e2e_v3_vec_set_allow_cross_class"):
+            if enabled:
+                raise RuntimeError("Loaded libsts2_env does not export e2e_v3_vec_set_allow_cross_class")
+            return
+        self.lib.e2e_v3_vec_set_allow_cross_class(self._vec, 1 if enabled else 0)
+
+    def set_domino(
+        self,
+        z_probs: list[float] | tuple[float, ...],
+        sym_drop_prob: float = 0.0,
+        sym_drop_pool: list[int] | tuple[int, ...] = (),
+    ) -> None:
+        if not hasattr(self.lib, "e2e_v3_vec_set_domino"):
+            if len(z_probs) > 1:
+                raise RuntimeError("Loaded libsts2_env does not export e2e_v3_vec_set_domino")
+            return
+        k = max(1, len(z_probs))
+        self._domino_enabled = k > 1
+        p_arr = (ctypes.c_float * k)(*[float(x) for x in z_probs])
+        if sym_drop_pool:
+            c_arr = (ctypes.c_int32 * len(sym_drop_pool))(*[int(x) for x in sym_drop_pool])
+            self.lib.e2e_v3_vec_set_domino(self._vec, p_arr, k, float(sym_drop_prob), c_arr, len(sym_drop_pool))
+        else:
+            self.lib.e2e_v3_vec_set_domino(self._vec, p_arr, k, float(sym_drop_prob), None, 0)
+
+    def sync_env_z(self) -> None:
+        if hasattr(self.lib, "e2e_v3_vec_get_env_z"):
+            self.lib.e2e_v3_vec_get_env_z(self._vec, self._p_env_z)
+
+    def set_auto_ban(
+        self,
+        prob: float,
+        card_ids: list[int] | tuple[int, ...] = (),
+        weights: list[float] | tuple[float, ...] = (),
+        ban_k: int = 10,
+    ) -> None:
+        if not hasattr(self.lib, "e2e_v3_vec_set_auto_ban"):
+            if prob > 0.0:
+                raise RuntimeError("Loaded libsts2_env does not export e2e_v3_vec_set_auto_ban")
+            return
+        n = min(len(card_ids), len(weights))
+        if n > 0:
+            c_arr = (ctypes.c_int32 * n)(*[int(x) for x in card_ids[:n]])
+            w_arr = (ctypes.c_float * n)(*[float(x) for x in weights[:n]])
+            self.lib.e2e_v3_vec_set_auto_ban(self._vec, float(prob), c_arr, w_arr, n, int(ban_k))
+        else:
+            self.lib.e2e_v3_vec_set_auto_ban(self._vec, float(prob), None, None, 0, int(ban_k))
+
+    def set_combo_packs(
+        self,
+        prob: float,
+        packs: list[list[int]] | tuple[list[int], ...] = (),
+        crutch_ids: list[int] | tuple[int, ...] = (),
+    ) -> None:
+        if not hasattr(self.lib, "e2e_v3_vec_set_combo_packs"):
+            if prob > 0.0:
+                raise RuntimeError("Loaded libsts2_env does not export e2e_v3_vec_set_combo_packs")
+            return
+        non_empty = [p for p in packs if p]
+        flat = [int(x) for p in non_empty for x in p]
+        sizes = [len(p) for p in non_empty]
+        f_arr = (ctypes.c_int32 * len(flat))(*flat) if flat else None
+        s_arr = (ctypes.c_int32 * len(sizes))(*sizes) if sizes else None
+        c_arr = (ctypes.c_int32 * len(crutch_ids))(*[int(x) for x in crutch_ids]) if crutch_ids else None
+        self.lib.e2e_v3_vec_set_combo_packs(
+            self._vec, float(prob), f_arr, s_arr, len(sizes), c_arr, len(crutch_ids)
+        )
+
+    def set_hard_seed(self, prob: float, max_retries: int = 2) -> None:
+        if not hasattr(self.lib, "e2e_v3_vec_set_hard_seed"):
+            if prob > 0.0:
+                raise RuntimeError("Loaded libsts2_env does not export e2e_v3_vec_set_hard_seed")
+            return
+        self.lib.e2e_v3_vec_set_hard_seed(self._vec, float(prob), int(max_retries))
+
+    def drain_completed_runs(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        if not hasattr(self.lib, "e2e_v3_vec_drain_completed_runs"):
+            z0 = np.empty((0,), dtype=np.int32)
+            u0 = np.empty((0,), dtype=np.uint8)
+            return z0, u0, u0, u0, np.empty((0, 64), dtype=np.uint16)
+        cnt = int(
+            self.lib.e2e_v3_vec_drain_completed_runs(
+                self._vec,
+                self._dr_env_idx.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                self._dr_z.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                self._dr_won.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                self._dr_dlen.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                self._dr_cards.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+                self._dr_max,
+            )
+        )
+        if cnt <= 0:
+            z0 = np.empty((0,), dtype=np.int32)
+            u0 = np.empty((0,), dtype=np.uint8)
+            return z0, u0, u0, u0, np.empty((0, 64), dtype=np.uint16)
+        return (
+            self._dr_env_idx[:cnt].copy(),
+            self._dr_z[:cnt].copy(),
+            self._dr_won[:cnt].copy(),
+            self._dr_dlen[:cnt].copy(),
+            self._dr_cards[:cnt].copy(),
+        )
+
+    def drain_pick_stats(self, vocab_sz: int = 719) -> tuple[np.ndarray, np.ndarray]:
+        off = np.zeros((vocab_sz,), dtype=np.uint64)
+        pck = np.zeros((vocab_sz,), dtype=np.uint64)
+        if hasattr(self.lib, "e2e_v3_vec_drain_pick_stats"):
+            self.lib.e2e_v3_vec_drain_pick_stats(
+                self._vec,
+                off.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)),
+                pck.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)),
+                int(vocab_sz),
+            )
+        return off, pck
+
     def set_character(self, character: str) -> None:
         if character not in CHARACTER_MODE_MAP:
             raise ValueError(f"Unknown character {character!r}; expected one of {tuple(CHARACTER_MODE_MAP)}")
@@ -647,6 +814,7 @@ class E2Ev3VectorEnv:
 
     def reset_all(self, seed: int) -> None:
         self.lib.e2e_v3_vec_reset_all(self._vec, int(seed))
+        self.sync_env_z()
         self.refresh_obs()
 
     def refresh_obs(self) -> dict[str, torch.Tensor]:
@@ -701,6 +869,8 @@ class E2Ev3VectorEnv:
         )
         if self._lethal_enabled:
             self.lib.e2e_v3_vec_get_last_lethal_flags(self._vec, self._p_l_ovr, self._p_l_fnd)
+        if self._domino_enabled and hasattr(self.lib, "e2e_v3_vec_get_env_z"):
+            self.lib.e2e_v3_vec_get_env_z(self._vec, self._p_env_z)
         info = {
             "rewards_win": self.rewards_win,
             "rewards_mile": self.rewards_mile,

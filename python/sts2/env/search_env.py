@@ -56,6 +56,10 @@ def load_search_v3_lib(lib_path: str | None = None) -> ctypes.CDLL:
     lib.s3_vec_set_fail_harvest.argtypes = [vp, i32]
     lib.s3_vec_set_fail_harvest.restype = None
 
+    if hasattr(lib, "s3_vec_set_map_dag_v32"):
+        lib.s3_vec_set_map_dag_v32.argtypes = [vp, i32]
+        lib.s3_vec_set_map_dag_v32.restype = None
+
     obs_args = [
         f32_p, f32_p,                      # globals, relic_bits
         i32_p, i32_p, f32_p,               # act_types, act_eids, act_feats

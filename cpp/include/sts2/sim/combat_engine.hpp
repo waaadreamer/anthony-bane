@@ -8076,7 +8076,10 @@ inline void execute_card_play_replays(
             }
             case CardId::SPLASH: {
                 if (s.player.hand.count < MAX_HAND) {
+                    const uint8_t orig_ch = s.player.character;
+                    s.player.character = static_cast<uint8_t>(s.combat_rng.next_int(6));
                     const CardId* ap = nullptr; int an = 0; char_attack_pool(s, ap, an);
+                    s.player.character = orig_ch;
                     CardId gen_id = ap[s.combat_rng.next_int(an)];
                     CardInstance gen = make_generated_card(s, gen_id, /*free_this_turn=*/true);
                     if (upg) upgrade_card_in_place(gen);

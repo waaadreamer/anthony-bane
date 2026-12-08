@@ -119,12 +119,153 @@ struct E2Ev3VectorEnv {
     uint8_t ban_group_sizes[MAX_BAN_GROUPS] = {};
     CardId  ban_groups[MAX_BAN_GROUPS][RunState::MAX_BANNED_CARDS] = {};
 
+    // v3.2 Module D: Optional zero-ABI map DAG risk DP features (default OFF -> bit-exact v3.1!)
+    uint8_t enable_map_dag_v32 = 0;
+
+    // v4.0 Cross-Class Card Pool Unlock (PrismaticGem, Kaleidoscope, SeaGlass, ColorfulPhilosophers, Splash; default OFF)
+    uint8_t enable_allow_cross_class = 0;
+
+    // v3.2 Module A: DOMiNO Latent-Archetype Conditioning (z=0 Master, z=1..K-1 Archetypes)
+    static constexpr int MAX_Z = 8;
+    uint8_t z_count = 1;
+    float   z_probs[MAX_Z] = {1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float   z_sym_drop_prob = 0.0f;
+    uint8_t z_sym_drop_count = 0;
+    CardId  z_sym_drop_pool[64] = {};
+    std::vector<uint8_t>  env_z;
+    std::vector<uint64_t> env_run_seed;
+
+    // v3.2 Module C1: Online Auto-PickRate Weighted Ban Sampler
+    static constexpr int MAX_AUTO_BAN_POOL = 64;
+    float   auto_ban_prob = 0.0f;
+    uint8_t auto_ban_k = 10;
+    uint8_t auto_ban_n = 0;
+    CardId  auto_ban_cards[MAX_AUTO_BAN_POOL] = {};
+    float   auto_ban_weights[MAX_AUTO_BAN_POOL] = {};
+
+    // v3.2 Module B: Combat Practice Combo-Deck Perturbation Packs
+    static constexpr int MAX_COMBO_PACKS = 16;
+    static constexpr int MAX_PACK_CARDS = 12;
+    static constexpr int MAX_CRUTCH_CARDS = 48;
+    float   combo_prac_prob = 0.0f;
+    uint8_t combo_pack_count = 0;
+    uint8_t combo_pack_sizes[MAX_COMBO_PACKS] = {};
+    CardId  combo_packs[MAX_COMBO_PACKS][MAX_PACK_CARDS] = {};
+    uint8_t crutch_count = 0;
+    CardId  crutch_cards[MAX_CRUTCH_CARDS] = {};
+
+    // v3.2 Module C2: Hard-Seed Ring Buffer (Failed Full-Run Replay)
+    struct FailedSeedEntry {
+        uint64_t seed = 0;
+        uint8_t  retries = 0;
+    };
+    static constexpr int kFailSeedCap = 2048;
+    std::vector<FailedSeedEntry> failed_seeds;
+    int     fail_seed_head = 0;
+    float   hard_seed_prob = 0.0f;
+    uint8_t hard_seed_max_retries = 2;
+
+    // v3.2 Completed Full-Run Deck Drain & Online Card Offer/Pick Counters (lock-free staging)
+    struct CompletedRunRecord {
+        int32_t  env_idx = 0;
+        uint8_t  z = 0;
+        uint8_t  won = 0;
+        uint8_t  deck_len = 0;
+        uint16_t cards[64] = {};
+    };
+    std::vector<CompletedRunRecord> step_completed;
+    std::vector<uint8_t>            step_has_completed;
+    std::vector<uint64_t>           step_failed_seed;
+    std::vector<int32_t>            step_used_fail_idx;
+    std::vector<CompletedRunRecord> completed_runs;
+    std::vector<uint16_t>           step_offered_ids;   // n * 8
+    std::vector<uint8_t>            step_offered_cnt;   // n
+    std::vector<uint16_t>           step_picked_id;     // n
+    uint64_t card_offered_total[NUM_CARDS] = {};
+    uint64_t card_picked_total[NUM_CARDS]  = {};
+
     static constexpr double kPoolWeights[4] = {0.10, 0.25, 0.25, 0.40};
     SnapshotPoolV3 pools[4];
     int passive_cursor = 0;
 };
 
-static inline void maybe_apply_card_bans(const E2Ev3VectorEnv& v, RunState& r, uint64_t sd) noexcept {
+static inline bool is_draftable_deck_card_v32(const MasterCard& c) noexcept {
+    if (c.id == CardId::NONE) return false;
+    const CardMeta m = get_card_meta(c.id);
+    if (m.type == CT_CURSE || m.type == CT_STATUS) return false;
+    if (is_card_basic_master(c)) return false;
+    return true;
+}
+
+static inline uint8_t sample_domino_z_v32(const E2Ev3VectorEnv& v, uint64_t sd) noexcept {
+    if (v.z_count <= 1) return 0;
+    uint64_t tmp = sd ^ 0xA24BAED4963EE407ULL;
+    const uint64_t h = Rng::splitmix64(tmp);
+    const double u = static_cast<double>(h >> 11) * (1.0 / 9007199254740992.0);
+    double acc = 0.0;
+    for (uint8_t k = 0; k < v.z_count; ++k) {
+        acc += static_cast<double>(v.z_probs[k]);
+        if (u < acc) return k;
+    }
+    return static_cast<uint8_t>(v.z_count - 1);
+}
+
+static inline void maybe_apply_card_bans(const E2Ev3VectorEnv& v, RunState& r, uint64_t sd, uint8_t env_z = 0) noexcept {
+    // When DOMiNO is active (z_count > 1), Master mode z=0 NEVER receives card bans!
+    if (v.z_count > 1 && env_z == 0) return;
+
+    // 1. DOMiNO Step-0 Symmetry Breaking: deterministic per-z lightweight card dropout
+    if (v.z_count > 1 && env_z >= 1 && v.z_sym_drop_prob > 0.0f && v.z_sym_drop_count > 0) {
+        uint8_t cnt = 0;
+        for (uint8_t i = 0; i < v.z_sym_drop_count && cnt < RunState::MAX_BANNED_CARDS; ++i) {
+            uint64_t hk = (static_cast<uint64_t>(env_z) * 0x9E3779B97F4A7C15ULL) ^
+                          (static_cast<uint64_t>(static_cast<uint16_t>(v.z_sym_drop_pool[i])) * 0xBF58476D1CE4E5B9ULL);
+            hk = Rng::splitmix64(hk);
+            const double uk = static_cast<double>(hk >> 11) * (1.0 / 9007199254740992.0);
+            if (uk < static_cast<double>(v.z_sym_drop_prob)) {
+                r.banned_cards[cnt++] = v.z_sym_drop_pool[i];
+            }
+        }
+        r.ban_count = cnt;
+        if (cnt > 0) return;
+    }
+
+    // 2. Online Auto-PickRate Weighted Per-Episode Ban Sampler
+    if (v.auto_ban_prob > 0.0f && v.auto_ban_n > 0 && v.auto_ban_k > 0) {
+        uint64_t tmp = sd ^ 0x94D049BB133111EBULL;
+        const uint64_t h = Rng::splitmix64(tmp);
+        const double u = static_cast<double>(h >> 11) * (1.0 / 9007199254740992.0);
+        if (u < static_cast<double>(v.auto_ban_prob)) {
+            uint8_t used[E2Ev3VectorEnv::MAX_AUTO_BAN_POOL] = {};
+            const uint8_t target_k = std::min<uint8_t>(
+                std::min<uint8_t>(v.auto_ban_k, v.auto_ban_n),
+                static_cast<uint8_t>(RunState::MAX_BANNED_CARDS));
+            uint8_t cnt = 0;
+            for (uint8_t step = 0; step < target_k; ++step) {
+                double wsum = 0.0;
+                for (uint8_t j = 0; j < v.auto_ban_n; ++j) {
+                    if (!used[j]) wsum += static_cast<double>(v.auto_ban_weights[j]);
+                }
+                if (wsum <= 1e-12) break;
+                const uint64_t hj = Rng::splitmix64(tmp);
+                double draw = static_cast<double>(hj >> 11) * (1.0 / 9007199254740992.0) * wsum;
+                uint8_t pick = 0;
+                double acc = 0.0;
+                for (uint8_t j = 0; j < v.auto_ban_n; ++j) {
+                    if (used[j]) continue;
+                    pick = j;
+                    acc += static_cast<double>(v.auto_ban_weights[j]);
+                    if (draw <= acc) break;
+                }
+                used[pick] = 1;
+                r.banned_cards[cnt++] = v.auto_ban_cards[pick];
+            }
+            r.ban_count = cnt;
+            return;
+        }
+    }
+
+    // 3. Static Multi-Ban Groups (v3.1 compatible)
     if (v.card_ban_prob <= 0.0f || v.ban_group_count == 0) return;
     uint64_t tmp = sd ^ 0xD1B54A32D192ED03ULL;
     const uint64_t h = Rng::splitmix64(tmp);
@@ -135,6 +276,44 @@ static inline void maybe_apply_card_bans(const E2Ev3VectorEnv& v, RunState& r, u
         const uint8_t cnt = std::min<uint8_t>(v.ban_group_sizes[g], static_cast<uint8_t>(RunState::MAX_BANNED_CARDS));
         r.ban_count = cnt;
         for (uint8_t i = 0; i < cnt; ++i) r.banned_cards[i] = v.ban_groups[g][i];
+    }
+}
+
+static inline void maybe_perturb_practice_deck_v32(
+    const E2Ev3VectorEnv& v, RunState& r, int pool_id, uint64_t sd) noexcept
+{
+    if (pool_id < 1 || v.combo_prac_prob <= 0.0f || v.combo_pack_count == 0) return;
+    uint64_t tmp = sd ^ 0x6C62272E07BB0142ULL;
+    const uint64_t h = Rng::splitmix64(tmp);
+    const double u = static_cast<double>(h >> 11) * (1.0 / 9007199254740992.0);
+    if (u >= static_cast<double>(v.combo_prac_prob)) return;
+
+    const int pk = static_cast<int>(Rng::splitmix64(tmp) % static_cast<uint64_t>(v.combo_pack_count));
+    const uint8_t psz = v.combo_pack_sizes[pk];
+    if (psz == 0) return;
+
+    // Remove up to psz crutch/non-basic cards from cloned deck to keep deck size realistic
+    int removed = 0;
+    for (int pass = 0; pass < 2 && removed < static_cast<int>(psz); ++pass) {
+        for (int idx = static_cast<int>(r.deck_count) - 1; idx >= 0 && removed < static_cast<int>(psz); --idx) {
+            if (r.deck_count <= 10) break;
+            const MasterCard& mc = r.deck[idx];
+            if (!is_draftable_deck_card_v32(mc)) continue;
+            bool match = (pass == 1);
+            if (pass == 0 && v.crutch_count > 0) {
+                for (uint8_t ci = 0; ci < v.crutch_count; ++ci) {
+                    if (mc.id == v.crutch_cards[ci]) { match = true; break; }
+                }
+            }
+            if (!match) continue;
+            r.deck[idx] = r.deck[r.deck_count - 1];
+            r.deck_count--;
+            removed++;
+        }
+    }
+    for (uint8_t k = 0; k < psz; ++k) {
+        const uint8_t upg = (r.act >= 3 && (k & 1u)) ? 1 : 0;
+        run_add_card(r, v.combo_packs[pk][k], upg);
     }
 }
 
@@ -214,8 +393,11 @@ static inline void spawn_from_pool_v3(
 {
     const auto& pool = v.pools[pool_id];
     if (pool.count <= 0) {
+        const uint8_t z_new = sample_domino_z_v32(v, sd);
+        v.env_z[env_idx] = z_new;
+        v.env_run_seed[env_idx] = sd;
         run_reset(v.envs[env_idx], sd, v.ascension, v.warmup_inject_prob, resolve_env_character(v.character_mode, sd));
-        maybe_apply_card_bans(v, v.envs[env_idx], sd);
+        maybe_apply_card_bans(v, v.envs[env_idx], sd, z_new);
         v.practice_pool_id[env_idx] = -1;
         v.practice_from_event[env_idx] = 0;
         v.pre_combat_valid[env_idx] = 0;
@@ -225,6 +407,8 @@ static inline void spawn_from_pool_v3(
     RunState& r = v.envs[env_idx];
 
     run_clone_reseed(ps.state, r, Rng::splitmix64(v.seeds[env_idx]));
+    maybe_perturb_practice_deck_v32(v, r, pool_id, sd);
+    v.env_z[env_idx] = 0; // Combat practice always uses shared z=0 combat policy!
     r.done = 0;
     r.won = 0;
     r.practice_started = 1;

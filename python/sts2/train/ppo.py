@@ -27,6 +27,7 @@ from sts2.env.vec_env import E2Ev3VectorEnv
 from sts2.eval.deterministic import run_deterministic_eval_v3
 from sts2.model.layers import twohot_ce_loss, update_ema
 from sts2.model.transformer import E2Ev3EntityTransformer, E2Ev3ModelConfig, act_v3_from_tensors
+from sts2.train.adaptive_scheduler import AdaptivePhaseScheduler, PhaseConfig
 from sts2.train.dist_utils import (
     append_jsonl,
     atomic_torch_save,
@@ -279,7 +280,7 @@ def main() -> None:
     p.add_argument(
         "--preset",
         default="v3_d256",
-        choices=["tiny", "v3_d256", "v3_d384", "v3_d512", "baseline_ad256", "v2ad_priv256"],
+        choices=["tiny", "v3_d256", "v3_d384", "v3_d512", "baseline_ad256", "v2ad_priv256", "v4_tiny", "v4_135m", "v4_280m"],
     )
     # Optional explicit ablation overrides
     p.add_argument("--no-priv-critic", action="store_true")
@@ -298,8 +299,14 @@ def main() -> None:
     p.add_argument("--ppo-epochs", type=int, default=2)
     p.add_argument("--buffer-device", default="auto", choices=["auto", "gpu", "cpu"])
 
-    # Staged / Plateau / WSD Batch-Doubling + LR-Halving Schedule
-    p.add_argument("--schedule-mode", default="staged", choices=["staged", "plateau", "cosine", "wsd"])
+    # Staged / Plateau / WSD / Adaptive-FSM Batch-Doubling + LR-Halving Schedule
+    p.add_argument("--schedule-mode", default="staged", choices=["staged", "plateau", "cosine", "wsd", "adaptive"])
+    p.add_argument("--adaptive-start-phase", default="P0_WARMUP", choices=["P0_WARMUP", "P1_EXPLORE", "P2_CLEAN_CONSOLIDATE", "P3_POLISH_LADDER"])
+    p.add_argument("--map-dag-v32", action="store_true", help="Enable Map DAG risk DP + 6-row preview features")
+    p.add_argument("--allow-cross-class", action="store_true", help="Enable v4.0 cross-class relics/events (PrismaticGem, Kaleidoscope, SeaGlass, ColorfulPhilosophers, Splash)")
+    p.add_argument("--hard-seed-prob", type=float, default=0.0)
+    p.add_argument("--hard-seed-unlock-wr", type=float, default=0.70)
+    p.add_argument("--hard-seed-retries", type=int, default=2)
     p.add_argument("--batch-stages", type=str, default="32768,65536,131072")
     p.add_argument("--batch-milestones", type=str, default="0,1500000000,3500000000")
     p.add_argument("--lr-stages", type=str, default="2e-4,1e-4,5e-5,2.5e-5,1e-5")
@@ -500,6 +507,15 @@ def main() -> None:
             character=args.character,
         )
         eval_env.set_curriculum(0.0, 0.0, args.ascension)
+        if args.map_dag_v32:
+            eval_env.set_map_dag_v32(True)
+        if args.allow_cross_class:
+            eval_env.set_allow_cross_class(True)
+    for eh in env_halves:
+        if args.map_dag_v32:
+            eh.set_map_dag_v32(True)
+        if args.allow_cross_class:
+            eh.set_allow_cross_class(True)
 
     # Sync schema dims from C++ library
     cfg.global_f = env.global_f
@@ -530,20 +546,38 @@ def main() -> None:
     mile_support = model.mile_support
     combat_support = model.combat_support
 
-    scheduler = StagedPlateauScheduler(
-        mode=args.schedule_mode,
-        batch_stages=_parse_int_list(args.batch_stages),
-        batch_milestones=_parse_int_list(args.batch_milestones),
-        lr_stages=_parse_float_list(args.lr_stages),
-        lr_milestones=_parse_int_list(args.lr_milestones),
-        total_steps=args.total_steps,
-        lr_warmup_updates=args.lr_warmup_updates,
-        min_lr=args.min_lr,
-        plateau_patience=args.plateau_patience,
-        plateau_min_delta=args.plateau_min_delta,
-        plateau_min_steps=args.plateau_min_steps,
-        cooldown_steps=args.cooldown_steps,
-    )
+    batch_stages = _parse_int_list(args.batch_stages)
+    batch_milestones = _parse_int_list(args.batch_milestones)
+    lr_stages = _parse_float_list(args.lr_stages)
+    lr_milestones = _parse_int_list(args.lr_milestones)
+    if args.schedule_mode == "adaptive":
+        p_cfg = PhaseConfig(
+            patience=args.plateau_patience,
+            min_delta_wr=args.plateau_min_delta,
+            batch_stages=tuple(batch_stages),
+            explore_lrs=tuple(lr_stages),
+            lr_warmup_updates=args.lr_warmup_updates,
+            hard_seed_prob=args.hard_seed_prob if args.hard_seed_prob > 0.0 else 0.30,
+            hard_seed_unlock_wr=args.hard_seed_unlock_wr,
+            ent_c_init=args.ent_coef_combat,
+            ent_m_init=args.ent_coef_macro,
+        )
+        scheduler: Any = AdaptivePhaseScheduler(p_cfg, start_phase=args.adaptive_start_phase)
+    else:
+        scheduler = StagedPlateauScheduler(
+            mode=args.schedule_mode,
+            batch_stages=batch_stages,
+            batch_milestones=batch_milestones,
+            lr_stages=lr_stages,
+            lr_milestones=lr_milestones,
+            total_steps=args.total_steps,
+            lr_warmup_updates=args.lr_warmup_updates,
+            min_lr=args.min_lr,
+            plateau_patience=args.plateau_patience,
+            plateau_min_delta=args.plateau_min_delta,
+            plateau_min_steps=args.plateau_min_steps,
+            cooldown_steps=args.cooldown_steps,
+        )
 
     resume_path = resolve_resume_path(args.resume, save_dir)
     ckpt: dict[str, Any] | None = None
@@ -595,7 +629,7 @@ def main() -> None:
         ckpt_char = ckpt.get("character")
         if ckpt_char is None and isinstance(ckpt.get("args"), dict):
             ckpt_char = ckpt["args"].get("character")
-        if ckpt_char is not None and str(ckpt_char) != args.character:
+        if ckpt_char is not None and str(ckpt_char) not in (args.character, "mixed_all"):
             raise ValueError(
                 f"Character mismatch on --init-ckpt: checkpoint {init_path} has character={ckpt_char!r}, "
                 f"but --character={args.character!r} was requested."
@@ -610,17 +644,23 @@ def main() -> None:
         if args.init_macro_logit_scale != 1.0:
             s_m = float(args.init_macro_logit_scale)
             with torch.no_grad():
-                model.macro_scorer.out.weight.mul_(s_m)
-                model.macro_scorer.out.bias.mul_(s_m)
-                ema_model.macro_scorer.out.weight.mul_(s_m)
-                ema_model.macro_scorer.out.bias.mul_(s_m)
+                m_out = model.macro_scorer.out if model.macro_scorer is not None else model.cand_macro_out
+                em_out = ema_model.macro_scorer.out if ema_model.macro_scorer is not None else ema_model.cand_macro_out
+                assert m_out is not None and em_out is not None
+                m_out.weight.mul_(s_m)
+                m_out.bias.mul_(s_m)
+                em_out.weight.mul_(s_m)
+                em_out.bias.mul_(s_m)
         if args.init_combat_logit_scale != 1.0:
             s_c = float(args.init_combat_logit_scale)
             with torch.no_grad():
-                model.combat_scorer.out.weight.mul_(s_c)
-                model.combat_scorer.out.bias.mul_(s_c)
-                ema_model.combat_scorer.out.weight.mul_(s_c)
-                ema_model.combat_scorer.out.bias.mul_(s_c)
+                c_out = model.combat_scorer.out if model.combat_scorer is not None else model.cand_combat_out
+                ec_out = ema_model.combat_scorer.out if ema_model.combat_scorer is not None else ema_model.cand_combat_out
+                assert c_out is not None and ec_out is not None
+                c_out.weight.mul_(s_c)
+                c_out.bias.mul_(s_c)
+                ec_out.weight.mul_(s_c)
+                ec_out.bias.mul_(s_c)
         ema_steps = max(500, int(ckpt.get("ema_steps", 500)))
         if "pool_wr" in ckpt:
             pool_wr = np.asarray(ckpt["pool_wr"], dtype=np.float64)
@@ -661,7 +701,7 @@ def main() -> None:
         # Sync ema_model from DDP-broadcast rank-0 weights so all ranks share identical EMA state
         ema_model.load_state_dict(orig_model.state_dict())
 
-    init_lr = scheduler.lr_stages[0]
+    init_lr = lr_stages[0]
     if args.optimizer == "muon":
         muon_params, adamw_params = split_muon_adamw_params(ddp_model)
         optimizer: torch.optim.Optimizer = HybridMuonAdamW(
@@ -683,7 +723,7 @@ def main() -> None:
             adamw_kwargs["fused"] = True
         optimizer = torch.optim.AdamW(ddp_model.parameters(), **adamw_kwargs)
 
-    if ckpt is not None and "optimizer" in ckpt:
+    if resume_path is not None and ckpt is not None and "optimizer" in ckpt:
         optimizer.load_state_dict(ckpt["optimizer"])
         if isinstance(optimizer, HybridMuonAdamW):
             optimizer.move_state_to(device)
@@ -1198,13 +1238,26 @@ def main() -> None:
             if (args.card_ban_stop_steps > 0 and global_steps >= args.card_ban_stop_steps)
             else float(args.card_ban_prob)
         )
-        for eh in env_halves:
-            eh.set_curriculum(warmup_now, args.combat_practice_prob, args.ascension)
-            if args.card_ban_prob > 0.0 and ban_card_groups:
-                eh.set_card_ban_groups(cur_cbp, ban_card_groups)
-        ent_scale = args.ent_min_scale + (1.0 - args.ent_min_scale) * (1.0 - frac)
-        ent_c = args.ent_coef_combat * ent_scale
-        ent_m = args.ent_coef_macro * ent_scale
+        if isinstance(scheduler, AdaptivePhaseScheduler):
+            ctrl = scheduler.get_env_controls()
+            ent_c = ctrl["ent_coef_combat"]
+            ent_m = ctrl["ent_coef_macro"]
+            warmup_now = ctrl["warmup_inject_prob"]
+            hs_now = ctrl["hard_seed_prob"]
+            for eh in env_halves:
+                eh.set_curriculum(warmup_now, args.combat_practice_prob, args.ascension)
+                eh.set_hard_seed(hs_now, args.hard_seed_retries)
+        else:
+            for eh in env_halves:
+                eh.set_curriculum(warmup_now, args.combat_practice_prob, args.ascension)
+                if args.hard_seed_prob > 0.0:
+                    hs_now = args.hard_seed_prob if last_eval_wr >= args.hard_seed_unlock_wr else 0.0
+                    eh.set_hard_seed(hs_now, args.hard_seed_retries)
+                if args.card_ban_prob > 0.0 and ban_card_groups:
+                    eh.set_card_ban_groups(cur_cbp, ban_card_groups)
+            ent_scale = args.ent_min_scale + (1.0 - args.ent_min_scale) * (1.0 - frac)
+            ent_c = args.ent_coef_combat * ent_scale
+            ent_m = args.ent_coef_macro * ent_scale
         ent_c_t.fill_(ent_c)
         ent_m_t.fill_(ent_m)
 
@@ -2045,6 +2098,23 @@ def main() -> None:
         dt_opt = time.perf_counter() - t_opt0
         global_steps += steps_per_update_global
 
+        if isinstance(scheduler, AdaptivePhaseScheduler):
+            # Sync global mean entropy/kl/clip across all ranks so AdaptivePhaseScheduler stays 100% deterministic across DDP!
+            _st_sync = torch.stack(
+                [acc_stats[5] / max(1, n_mb), acc_stats[6] / max(1, n_mb), acc_stats[7], acc_stats[8], acc_stats[9], acc_stats[10]]
+            ).float()
+            if world > 1:
+                dist.all_reduce(_st_sync, op=dist.ReduceOp.SUM)
+                _st_sync[0] /= float(world)
+                _st_sync[1] /= float(world)
+            _kl_g = float(_st_sync[0].item())
+            _cl_g = float(_st_sync[1].item())
+            _ec_g = float(_st_sync[2].item()) / max(1.0, float(_st_sync[3].item()))
+            _em_g = float(_st_sync[4].item()) / max(1.0, float(_st_sync[5].item()))
+            brake_msg = scheduler.on_update_stats(_ec_g, _em_g, _kl_g, _cl_g)
+            if brake_msg and rank == 0:
+                print(f"[AdaptiveFSM Upd {upd}] {brake_msg}", flush=True)
+
         if rank == 0 and ((args.log_every_updates > 0 and upd % args.log_every_updates == 0) or upd == total_updates):
             elapsed = time.perf_counter() - t_start
             sps = (global_steps - session_start_steps) / max(1e-6, elapsed)
@@ -2186,7 +2256,15 @@ def main() -> None:
                         f"Direct MCTS Rollout (mode={args.mcts_rollout_combat_mode}).",
                         flush=True,
                     )
-            sched_event = scheduler.on_eval(last_eval_wr, global_steps)
+            if isinstance(scheduler, AdaptivePhaseScheduler):
+                boss_pwr = float(pool_wr[3]) if len(pool_wr) > 3 else 0.0
+                sched_event = scheduler.on_eval(last_eval_wr, float(ev["eval_avg_floor"]), boss_pwr, global_steps, upd)
+            else:
+                sched_event = scheduler.on_eval(last_eval_wr, global_steps)
+            if isinstance(scheduler, AdaptivePhaseScheduler) and scheduler.phase == "DONE":
+                if rank == 0:
+                    print(f"[AdaptiveFSM] Converged at Upd {upd} ({global_steps:,} steps) -> early stopping cleanly!", flush=True)
+                break
             is_best = ev["eval_wr"] > best_eval_wr
             if is_best:
                 best_eval_wr = ev["eval_wr"]

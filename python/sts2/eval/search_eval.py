@@ -357,6 +357,7 @@ class SearchEvaluatorV3:
         self.model, self.ckpt = load_v3_checkpoint(Path(ckpt_path), device, use_ema=use_ema)
         self.use_ema = use_ema
         self.weight_key = "ema_model" if (use_ema and "ema_model" in self.ckpt) else "model"
+        self.map_dag_v32 = bool((self.ckpt.get("args") or {}).get("map_dag_v32", False))
 
     @torch.no_grad()
     def _forward_obs_impl(
@@ -529,6 +530,8 @@ class SearchEvaluatorV3:
             if character not in CHARACTER_MODE_MAP:
                 raise ValueError(f"Unknown character {character!r}; expected one of {tuple(CHARACTER_MODE_MAP)}")
             lib.s3_vec_set_character(vec, CHARACTER_MODE_MAP[character])
+        if self.map_dag_v32 and hasattr(lib, "s3_vec_set_map_dag_v32"):
+            lib.s3_vec_set_map_dag_v32(vec, 1)
         main_buf = ObsBuffersV3(n_envs, self.dims, self.device, with_priv=False)
         tb_leaf_need = (n_envs * max(2, int(spec.turn_beam_width)) * min(4, max(1, int(spec.n_worlds)))) if (do_search and spec.use_turn_beam) else 1
         max_leaf_cap = max(1, n_envs * max(1, spec.n_worlds), tb_leaf_need)

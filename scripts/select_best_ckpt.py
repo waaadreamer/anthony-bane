@@ -90,6 +90,9 @@ def main() -> None:
     # Build model once from first ckpt config
     raw0 = torch.load(cands[0], map_location="cpu", weights_only=False)
     validate_ckpt_character(raw0, args.character, str(cands[0]))
+    use_map_dag = bool((raw0.get("args") or {}).get("map_dag_v32", False))
+    if use_map_dag:
+        eval_env.set_map_dag_v32(True)
     cfg_d = raw0.get("cfg") or raw0.get("model_cfg") or {}
     cfg = E2Ev3ModelConfig(**cfg_d)
     model = E2Ev3EntityTransformer(cfg).to(device).eval()

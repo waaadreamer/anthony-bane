@@ -130,6 +130,11 @@ STS2_API void s3_vec_set_fail_harvest(SearchVecEnvV3* v, int32_t enable) {
     if (enable) v->failed_combats.clear();
 }
 
+STS2_API void s3_vec_set_map_dag_v32(SearchVecEnvV3* v, int32_t enable) {
+    if (!v) return;
+    v->map_dag_v32 = enable ? 1 : 0;
+}
+
 // Strict No-S/L public root observation encoding (NEVER emits priv_* for true world!)
 STS2_API void s3_vec_get_obs_subset(
     SearchVecEnvV3* v,
@@ -184,7 +189,8 @@ STS2_API void s3_vec_get_obs_subset(
                 cand_feats  + base_c_out * OBS_CAND_F,
                 env_act_ptr,
                 is_macro    + sk,
-                nullptr, nullptr, nullptr, nullptr
+                nullptr, nullptr, nullptr, nullptr,
+                v->map_dag_v32 != 0
             );
 
             std::memcpy(v->cur_cand_masks.data() + base_c_env, cm_ptr, OBS_MAX_CANDS);

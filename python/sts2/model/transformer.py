@@ -33,6 +33,7 @@ import torch.nn.functional as F
 
 from sts2.env.schema import TOK_BOSS_PREVIEW
 from sts2.model.layers import (
+    CandidateJointDecoderBlock,
     MultiQueryCrossAttnPool,
     PointerScorerMLP,
     RMSNormPreLNBlock,
@@ -88,6 +89,11 @@ class E2Ev3ModelConfig:
     use_conseq_1ply: bool = True
     use_pos_equivariant: bool = True
 
+    # E2E v4.0 Foundation Model switches (default False/0 -> 100% bit-exact v3 checkpoint compatibility!)
+    use_full_entity_seq: bool = False  # True -> T=136 (append 48 individual deck tokens + 40 individual relic tokens!)
+    cand_decoder_layers: int = 0       # >0 -> Joint Candidate Self-Attn + Cross-Attn Decoder replacing shallow MLP!
+    qk_norm: bool = False              # True -> RMSNorm on Q & K per head for deep 15L-20L training stability!
+
     @classmethod
     def from_preset(cls, preset: str) -> "E2Ev3ModelConfig":
         p = preset.lower().strip()
@@ -102,6 +108,23 @@ class E2Ev3ModelConfig:
         if p in ("v3_d512", "d512", "full_d512"):
             # 6 x 512, 8 heads (head_dim=64), ~24.2M params
             return cls(d_model=512, n_layers=6, n_heads=8, d_ff=1152, d_sem=64, d_priv=192)
+        if p in ("v4_tiny", "v4_smoke"):
+            return cls(
+                d_model=128, n_layers=2, n_heads=4, d_ff=288, d_sem=32, d_priv=64,
+                use_full_entity_seq=True, cand_decoder_layers=1, qk_norm=True,
+            )
+        if p in ("v4_135m", "v4_large", "v4"):
+            # 15L x 768D (H=12, head_dim=64, d_ff=2048) + 2L Joint Candidate Decoder, T=136 -> ~135M params!
+            return cls(
+                d_model=768, n_layers=15, n_heads=12, d_ff=2048, d_sem=96, d_priv=256,
+                use_full_entity_seq=True, cand_decoder_layers=2, qk_norm=True,
+            )
+        if p in ("v4_280m", "v4_xl"):
+            # 20L x 1024D (H=16, head_dim=64, d_ff=2730) + 3L Joint Candidate Decoder, T=136 -> ~280M params!
+            return cls(
+                d_model=1024, n_layers=20, n_heads=16, d_ff=2730, d_sem=128, d_priv=256,
+                use_full_entity_seq=True, cand_decoder_layers=3, qk_norm=True,
+            )
         if p in ("baseline_ad256", "baseline"):
             # AlphaDefect-style baseline: T=48 avgpool + 1-bit priv critic, WITHOUT our extra v2/v3 advantages
             return cls(
@@ -259,6 +282,20 @@ class E2Ev3EntityTransformer(nn.Module):
         self.pool_count_proj = nn.Linear(1, d)
         self.pool_norm = nn.RMSNorm(d, eps=1e-6)
 
+        # 3b. v4.0 Lossless Individual Deck (48) + Relic (40) Entity Tokenizers
+        if cfg.use_full_entity_seq:
+            self.deck_pile_proj = nn.Linear(6, d, bias=False)
+            self.deck_tok_emb = nn.Parameter(torch.randn(1, 1, d) * 0.02)
+            self.deck_tok_norm = nn.RMSNorm(d, eps=1e-6)
+            self.relic_tok_emb = nn.Parameter(torch.randn(1, 1, d) * 0.02)
+            self.relic_tok_norm = nn.RMSNorm(d, eps=1e-6)
+        else:
+            self.deck_pile_proj = None
+            self.deck_tok_emb = None
+            self.deck_tok_norm = None
+            self.relic_tok_emb = None
+            self.relic_tok_norm = None
+
         # 4. Full 304 PowerId Power-Entity Attachment (Player g0 + all alive Enemy active tokens)
         self.power_enc = PowerAttachmentEncoder(cfg.power_vocab, d) if cfg.use_power_attach else None
 
@@ -270,20 +307,47 @@ class E2Ev3EntityTransformer(nn.Module):
             self.seq_pos_emb = None
             self.cand_pos_emb = None
 
-        # 5. Native T=48 Transformer Backbone
+        # 5. Entity Transformer Backbone (T=48 in v3, T=136 in v4)
         self.blocks = nn.ModuleList(
-            [RMSNormPreLNBlock(d, cfg.n_heads, cfg.d_ff, cfg.dropout) for _ in range(cfg.n_layers)]
+            [RMSNormPreLNBlock(d, cfg.n_heads, cfg.d_ff, cfg.dropout, qk_norm=cfg.qk_norm) for _ in range(cfg.n_layers)]
         )
         self.final_norm = nn.RMSNorm(d, eps=1e-6)
 
         # 6. Multi-Query Cross-Attention Pooling (5 queries: Q_combat, Q_macro, Q_val_win, Q_val_mile, Q_val_combat)
         self.mq_pool = MultiQueryCrossAttnPool(n_queries=5, d_model=d, n_heads=cfg.n_heads)
 
-        # 7. Separate Combat vs Macro Entity-Conditioned Pointer Scorers (STRICTLY Public!)
+        # 7. Separate Combat vs Macro Candidate Scorers (v3 MLP or v4 Joint Candidate Decoder)
         self.cand_sem_emb = nn.Embedding(cfg.cand_sem_vocab, cfg.d_sem, padding_idx=0)
-        scorer_in = 3 * d + cfg.d_sem + cfg.cand_f
-        self.combat_scorer = PointerScorerMLP(scorer_in, d)
-        self.macro_scorer = PointerScorerMLP(scorer_in, d)
+        if cfg.cand_decoder_layers > 0:
+            self.combat_scorer = None
+            self.macro_scorer = None
+            self.cand_in_g = nn.Linear(d, d, bias=False)
+            self.cand_in_s = nn.Linear(d, d, bias=False)
+            self.cand_in_d = nn.Linear(d, d, bias=False)
+            self.cand_in_t = nn.Linear(cfg.d_sem + cfg.cand_f, d)
+            self.cand_in_norm = nn.RMSNorm(d, eps=1e-6)
+            self.cand_blocks = nn.ModuleList(
+                [
+                    CandidateJointDecoderBlock(d, cfg.n_heads, cfg.d_ff, cfg.dropout, qk_norm=cfg.qk_norm)
+                    for _ in range(cfg.cand_decoder_layers)
+                ]
+            )
+            self.cand_out_norm = nn.RMSNorm(d, eps=1e-6)
+            self.cand_combat_out = nn.Linear(d, 1)
+            self.cand_macro_out = nn.Linear(d, 1)
+        else:
+            scorer_in = 3 * d + cfg.d_sem + cfg.cand_f
+            self.combat_scorer = PointerScorerMLP(scorer_in, d)
+            self.macro_scorer = PointerScorerMLP(scorer_in, d)
+            self.cand_in_g = None
+            self.cand_in_s = None
+            self.cand_in_d = None
+            self.cand_in_t = None
+            self.cand_in_norm = None
+            self.cand_blocks = None
+            self.cand_out_norm = None
+            self.cand_combat_out = None
+            self.cand_macro_out = None
 
         # 8. 1-Bit Privileged Critic Encoder + 3 Decoupled Value Heads + Post-Combat HP Aux Head
         if cfg.use_priv_critic:
@@ -345,10 +409,16 @@ class E2Ev3EntityTransformer(nn.Module):
             self.type_emb.weight[0].zero_()
             self.cand_sem_emb.weight[0].zero_()
             self.deck_ench_emb.weight[0].zero_()
-        nn.init.orthogonal_(self.combat_scorer.out.weight, gain=0.01)
-        nn.init.zeros_(self.combat_scorer.out.bias)
-        nn.init.orthogonal_(self.macro_scorer.out.weight, gain=0.01)
-        nn.init.zeros_(self.macro_scorer.out.bias)
+        if self.combat_scorer is not None and self.macro_scorer is not None:
+            nn.init.orthogonal_(self.combat_scorer.out.weight, gain=0.01)
+            nn.init.zeros_(self.combat_scorer.out.bias)
+            nn.init.orthogonal_(self.macro_scorer.out.weight, gain=0.01)
+            nn.init.zeros_(self.macro_scorer.out.bias)
+        if self.cand_combat_out is not None and self.cand_macro_out is not None:
+            nn.init.orthogonal_(self.cand_combat_out.weight, gain=0.01)
+            nn.init.zeros_(self.cand_combat_out.bias)
+            nn.init.orthogonal_(self.cand_macro_out.weight, gain=0.01)
+            nn.init.zeros_(self.cand_macro_out.bias)
         nn.init.orthogonal_(self.v_win_head[-1].weight, gain=0.1)
         nn.init.zeros_(self.v_win_head[-1].bias)
         nn.init.orthogonal_(self.v_mile_head[-1].weight, gain=0.05)
@@ -474,13 +544,32 @@ class E2Ev3EntityTransformer(nn.Module):
         if not cfg.use_boss_preview:
             act_valid = act_valid & tt_i32.ne(TOK_BOSS_PREVIEW)
 
-        # 5. Native T=48 Transformer Forward
-        x = torch.cat([g_tokens, pool_tokens, act_tokens], dim=1)  # (B, 48, d)
-        if self.seq_pos_emb is not None:
-            x = x + self.seq_pos_emb.to(dtype)
-
-        valid_g = torch.ones((B, cfg.global_tokens), dtype=torch.bool, device=x.device)
-        valid = torch.cat([valid_g, pool_valid, act_valid], dim=1)  # (B, 48)
+        # 5. Entity Transformer Forward (T=48 in v3; T=136 with full lossless deck+relic tokens in v4!)
+        valid_g = torch.ones((B, cfg.global_tokens), dtype=torch.bool, device=g_tokens.device)
+        if cfg.use_full_entity_seq and self.deck_pile_proj is not None and self.deck_tok_norm is not None and self.relic_tok_norm is not None:
+            assert self.deck_tok_emb is not None and self.relic_tok_emb is not None
+            d_pile_f = torch.stack(
+                [
+                    torch.log1p(w_draw),
+                    torch.log1p(w_disc),
+                    torch.log1p(w_exh),
+                    torch.log1p(w_full),
+                    w_draw / (w_full + 1e-4),
+                    in_cbt_f.expand_as(w_full),
+                ],
+                dim=-1,
+            ).to(dtype)  # (B, 48, 6)
+            deck_tokens = self.deck_tok_norm(d_tok + self.deck_pile_proj(d_pile_f) + self.deck_tok_emb.to(dtype))
+            deck_valid = w_full.gt(0.5)  # (B, 48)
+            relic_tokens = self.relic_tok_norm(r_ent + self.relic_tok_emb.to(dtype))
+            relic_valid = relic_eids.ne(0)  # (B, 40)
+            x = torch.cat([g_tokens, pool_tokens, act_tokens, deck_tokens, relic_tokens], dim=1)  # (B, 136, d)
+            valid = torch.cat([valid_g, pool_valid, act_valid, deck_valid, relic_valid], dim=1)  # (B, 136)
+        else:
+            x = torch.cat([g_tokens, pool_tokens, act_tokens], dim=1)  # (B, 48, d)
+            if self.seq_pos_emb is not None:
+                x = x + self.seq_pos_emb.to(dtype)
+            valid = torch.cat([valid_g, pool_valid, act_valid], dim=1)  # (B, 48)
         attn_mask = valid[:, None, None, :]
 
         for blk in self.blocks:
@@ -495,8 +584,11 @@ class E2Ev3EntityTransformer(nn.Module):
         q_val_mile = q_out[:, 3]
         q_val_combat = q_out[:, 4]
 
-        # 7. Entity-Conditioned Candidate Pointer Scoring (STRICTLY Public!)
-        seq_max = x.shape[1] - 1
+        # 7. Entity-Conditioned Candidate Scoring (STRICTLY Public!)
+        # Note: C++ cand_src/cand_dst index [0..47] = [g_tokens(2), pool_tokens(5), act_tokens(41)] in BOTH v3 and v4!
+        base_seq_len = cfg.global_tokens + cfg.pooled_slots + cfg.max_active
+        x_base = x[:, :base_seq_len]
+        seq_max = base_seq_len - 1
         src_idx = cand_src.long().clamp(0, seq_max).unsqueeze(-1).expand(-1, -1, d)
         dst_idx = cand_dst.long().clamp(0, seq_max).unsqueeze(-1).expand(-1, -1, d)
         e_sem = self.cand_sem_emb(cand_sem.to(torch.int32).clamp(0, cfg.cand_sem_vocab - 1)).to(dtype)
@@ -512,8 +604,35 @@ class E2Ev3EntityTransformer(nn.Module):
             cf_in = cf_in * macro_bool.to(dtype).view(B, 1, 1)
 
         ptr_tail = torch.cat([e_sem, cf_in], dim=-1)
-        logits_c = self.combat_scorer.forward_factored(g_pol, x, src_idx, dst_idx, ptr_tail)
-        logits_m = self.macro_scorer.forward_factored(g_pol, x, src_idx, dst_idx, ptr_tail)
+        if self.cand_blocks is not None and self.cand_combat_out is not None and self.cand_macro_out is not None:
+            assert (
+                self.cand_in_g is not None
+                and self.cand_in_s is not None
+                and self.cand_in_d is not None
+                and self.cand_in_t is not None
+                and self.cand_in_norm is not None
+                and self.cand_out_norm is not None
+            )
+            c_h = self.cand_in_norm(
+                self.cand_in_g(g_pol).unsqueeze(1)
+                + self.cand_in_s(x_base).gather(1, src_idx)
+                + self.cand_in_d(x_base).gather(1, dst_idx)
+                + self.cand_in_t(ptr_tail)
+            )
+            cm_b = cand_mask.ne(0)  # (B, M)
+            cm_safe = cm_b | (~cm_b.any(dim=-1, keepdim=True))
+            cand_key_mask = cm_safe[:, None, None, :]
+            cand_valid_f = cm_b.to(dtype).unsqueeze(-1)
+            c_h = c_h * cand_valid_f
+            for cblk in self.cand_blocks:
+                c_h = cblk(c_h, x, cand_key_mask, attn_mask, cand_valid_f)
+            c_h = self.cand_out_norm(c_h)
+            logits_c = self.cand_combat_out(c_h).squeeze(-1)
+            logits_m = self.cand_macro_out(c_h).squeeze(-1)
+        else:
+            assert self.combat_scorer is not None and self.macro_scorer is not None
+            logits_c = self.combat_scorer.forward_factored(g_pol, x_base, src_idx, dst_idx, ptr_tail)
+            logits_m = self.macro_scorer.forward_factored(g_pol, x_base, src_idx, dst_idx, ptr_tail)
         logits = torch.where(macro_bool.unsqueeze(-1), logits_m, logits_c)
         logits = logits.masked_fill(cand_mask == 0, -1e9)
 

@@ -39,13 +39,15 @@ class SwiGLU(nn.Module):
 
 
 class RMSNormPreLNBlock(nn.Module):
-    def __init__(self, d_model: int, n_heads: int, d_ff: int, dropout: float = 0.0) -> None:
+    def __init__(self, d_model: int, n_heads: int, d_ff: int, dropout: float = 0.0, qk_norm: bool = False) -> None:
         super().__init__()
         self.d_model = d_model
         self.n_heads = n_heads
         self.head_dim = d_model // n_heads
         self.norm1 = nn.RMSNorm(d_model, eps=1e-6)
         self.qkv = nn.Linear(d_model, 3 * d_model, bias=False)
+        self.q_norm = nn.RMSNorm(self.head_dim, eps=1e-6) if qk_norm else None
+        self.k_norm = nn.RMSNorm(self.head_dim, eps=1e-6) if qk_norm else None
         self.proj = nn.Linear(d_model, d_model, bias=False)
         self.norm2 = nn.RMSNorm(d_model, eps=1e-6)
         self.ffn = SwiGLU(d_model, d_ff)
@@ -59,6 +61,9 @@ class RMSNormPreLNBlock(nn.Module):
         q = q.transpose(1, 2)  # (B, H, T, D)
         k = k.transpose(1, 2)
         v = v.transpose(1, 2)
+        if self.q_norm is not None and self.k_norm is not None:
+            q = self.q_norm(q)
+            k = self.k_norm(k)
         y = F.scaled_dot_product_attention(
             q, k, v,
             attn_mask=attn_mask,
@@ -68,6 +73,78 @@ class RMSNormPreLNBlock(nn.Module):
         x = x + self.proj(y)
         x = x + self.ffn(self.norm2(x))
         return x
+
+
+class CandidateJointDecoderBlock(nn.Module):
+    """
+    v4.0 Joint-Reasoning Candidate Action Decoder Block:
+      1. Masked Candidate Self-Attention (legal candidates attend to each other to resolve multi-card turn order!)
+      2. Candidate -> Full-Board Cross-Attention (each candidate queries all 136 board + deck + relic tokens!)
+      3. SwiGLU FFN
+    """
+
+    def __init__(self, d_model: int, n_heads: int, d_ff: int, dropout: float = 0.0, qk_norm: bool = True) -> None:
+        super().__init__()
+        self.d_model = d_model
+        self.n_heads = n_heads
+        self.head_dim = d_model // n_heads
+        self.dropout = dropout
+
+        # 1. Masked Candidate Self-Attention
+        self.sa_norm = nn.RMSNorm(d_model, eps=1e-6)
+        self.sa_qkv = nn.Linear(d_model, 3 * d_model, bias=False)
+        self.sa_q_norm = nn.RMSNorm(self.head_dim, eps=1e-6) if qk_norm else None
+        self.sa_k_norm = nn.RMSNorm(self.head_dim, eps=1e-6) if qk_norm else None
+        self.sa_proj = nn.Linear(d_model, d_model, bias=False)
+
+        # 2. Candidate -> Board Cross-Attention
+        self.ca_q_norm_in = nn.RMSNorm(d_model, eps=1e-6)
+        self.ca_q_proj = nn.Linear(d_model, d_model, bias=False)
+        self.ca_kv_proj = nn.Linear(d_model, 2 * d_model, bias=False)
+        self.ca_q_norm = nn.RMSNorm(self.head_dim, eps=1e-6) if qk_norm else None
+        self.ca_k_norm = nn.RMSNorm(self.head_dim, eps=1e-6) if qk_norm else None
+        self.ca_proj = nn.Linear(d_model, d_model, bias=False)
+
+        # 3. SwiGLU FFN
+        self.ffn_norm = nn.RMSNorm(d_model, eps=1e-6)
+        self.ffn = SwiGLU(d_model, d_ff)
+
+    def forward(
+        self,
+        c: torch.Tensor,              # (B, M, d)
+        board: torch.Tensor,          # (B, S, d)
+        cand_key_mask: torch.Tensor,  # (B, 1, 1, M) bool (guaranteed >=1 True per row)
+        board_key_mask: torch.Tensor, # (B, 1, 1, S) bool
+        cand_valid_f: torch.Tensor,   # (B, M, 1) dtype
+    ) -> torch.Tensor:
+        B, M, C = c.shape
+        S = board.shape[1]
+        dp = self.dropout if self.training else 0.0
+
+        # 1. Masked Candidate Self-Attention
+        h = self.sa_norm(c)
+        qkv = self.sa_qkv(h).view(B, M, 3, self.n_heads, self.head_dim)
+        q, k, v = qkv.unbind(dim=2)
+        q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+        if self.sa_q_norm is not None and self.sa_k_norm is not None:
+            q, k = self.sa_q_norm(q), self.sa_k_norm(k)
+        y_sa = F.scaled_dot_product_attention(q, k, v, attn_mask=cand_key_mask, dropout_p=dp)
+        c = c + self.sa_proj(y_sa.transpose(1, 2).contiguous().view(B, M, C))
+
+        # 2. Candidate -> Board Cross-Attention
+        hq = self.ca_q_norm_in(c)
+        qc = self.ca_q_proj(hq).view(B, M, self.n_heads, self.head_dim).transpose(1, 2)
+        kv = self.ca_kv_proj(board).view(B, S, 2, self.n_heads, self.head_dim)
+        kb, vb = kv.unbind(dim=2)
+        kb, vb = kb.transpose(1, 2), vb.transpose(1, 2)
+        if self.ca_q_norm is not None and self.ca_k_norm is not None:
+            qc, kb = self.ca_q_norm(qc), self.ca_k_norm(kb)
+        y_ca = F.scaled_dot_product_attention(qc, kb, vb, attn_mask=board_key_mask, dropout_p=dp)
+        c = c + self.ca_proj(y_ca.transpose(1, 2).contiguous().view(B, M, C))
+
+        # 3. SwiGLU FFN + zero invalid candidate slots cleanly
+        c = c + self.ffn(self.ffn_norm(c))
+        return c * cand_valid_f
 
 
 class MultiQueryCrossAttnPool(nn.Module):

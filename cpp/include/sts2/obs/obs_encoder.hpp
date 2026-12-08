@@ -1135,7 +1135,8 @@ inline void encode_raw_active_obs(
     int16_t* cand_sem_type,     // int16[OBS_MAX_CANDS]
     float* cand_feats,          // float[OBS_MAX_CANDS * OBS_CAND_F]
     int32_t* cand_env_act_id,   // int32[OBS_MAX_CANDS]  (internal env action id, NEVER fed to NN!)
-    uint8_t* is_macro_out) noexcept
+    uint8_t* is_macro_out,
+    bool map_dag_v32 = false) noexcept
 {
     std::memset(globals,         0, sizeof(float)   * OBS_BASE_GLOBAL_F);
     std::memset(tok_types,       0, sizeof(int32_t) * OBS_RAW_MAX_TOKENS);
@@ -2647,6 +2648,10 @@ inline void encode_raw_active_obs(
                         f[19] = static_cast<float>(c) / 6.0f; // 2D map column coordinate
                         f[20] = is_fc ? 1.0f : 0.0f;          // FurCoat 1-HP marked node!
                         f[21] = static_cast<float>(std::min(4, fc_ahead)) / 4.0f;
+                        if (map_dag_v32 && next_r < MAX_MAP_ROWS) {
+                            f[22] = static_cast<float>(r.map.min_elites_ahead[next_r][c]) / 4.0f;
+                            f[23] = static_cast<float>(r.map.min_combats_ahead[next_r][c]) / 10.0f;
+                        }
                     }
                     float* cf = push_cand(mseq, 0, CSEM_MAP_MOVE, E2E_ACT_MAP_START + c);
                     if (cf) {
@@ -2662,6 +2667,26 @@ inline void encode_raw_active_obs(
                             cf[8]  = static_cast<float>(r.map.max_rests_ahead[next_r][c]) / 6.0f;
                             cf[9]  = static_cast<float>(r.map.dist_to_rest[next_r][c]) / 10.0f;
                             cf[10] = static_cast<float>(r.map.dist_to_elite[next_r][c]) / 10.0f;
+                            if (map_dag_v32) {
+                                cf[11] = static_cast<float>(r.map.min_elites_ahead[next_r][c]) / 4.0f;
+                                uint8_t c2 = r.map.child_mask[next_r][c];
+                                float ch_e = 0.0f, ch_r = 0.0f, ch_s = 0.0f;
+                                if (next_r + 1 < r.map.boss_row() && next_r + 1 < MAX_MAP_ROWS) {
+                                    uint8_t tm = c2;
+                                    while (tm) {
+                                        int nc = __builtin_ctz(tm);
+                                        tm &= static_cast<uint8_t>(tm - 1);
+                                        uint8_t npt = r.map.point_type[next_r + 1][nc];
+                                        if (npt == MPT_ELITE) ch_e = 1.0f;
+                                        else if (npt == MPT_REST_SITE) ch_r = 1.0f;
+                                        else if (npt == MPT_SHOP) ch_s = 1.0f;
+                                    }
+                                }
+                                cf[12] = ch_e;
+                                cf[13] = ch_r;
+                                cf[14] = ch_s;
+                                cf[15] = static_cast<float>(__builtin_popcount(c2)) / 4.0f;
+                            }
                         }
                         cf[11] = is_fc ? 1.0f : 0.0f;
                         cf[12] = static_cast<float>(std::min(4, fc_ahead)) / 4.0f;
@@ -2878,8 +2903,16 @@ inline void encode_raw_active_obs(
                     int32_t eid = ENT_OFF_FX + o.effect_kind;
                     const bool is_future_pot = (r.phase == PHASE_EVENT && r.cur_event_id == 54 && i < 3 &&
                         r.future_pot_slot[i] < MAX_POTIONS && r.potions[r.future_pot_slot[i]] != PotionId::NONE);
+                    const bool is_colorful_phil = (r.phase == PHASE_EVENT && r.cur_event_id == 61 && o.sub_param == 11);
                     if (is_future_pot) {
                         eid = ent_potion(r.potions[r.future_pot_slot[i]]);
+                    } else if (is_colorful_phil) {
+                        static constexpr RelicId kCharIconRelic[6] = {
+                            RelicId::BURNING_BLOOD, RelicId::RING_OF_THE_SNAKE, RelicId::SONG_BOW,
+                            RelicId::BOUND_PHYLACTERY, RelicId::DIVINE_RIGHT, RelicId::CRACKED_CORE
+                        };
+                        int ci = std::max<int>(0, std::min<int>(5, static_cast<int>(o.param)));
+                        eid = ent_relic(kCharIconRelic[ci]);
                     } else if ((o.effect_kind == EVFX_GAIN_RELIC || o.effect_kind == EVFX_EVENT_COMBAT) && is_valid_relic_cat(o.relic_cat_idx)) {
                         eid = ent_relic(get_catalog_relic_id(o.relic_cat_idx));
                     } else if (o.effect_kind == EVFX_ENCHANT_SELECT && o.enchant_id > 0) {
@@ -2906,6 +2939,9 @@ inline void encode_raw_active_obs(
                             f[13] = (r.future_pot_type[i] == CT_ATTACK) ? 1.0f : 0.0f;
                             f[14] = (r.future_pot_type[i] == CT_SKILL) ? 1.0f : 0.0f;
                             f[15] = (r.future_pot_type[i] == CT_POWER) ? 1.0f : 0.0f;
+                        } else if (is_colorful_phil) {
+                            int ci = std::max<int>(0, std::min<int>(5, static_cast<int>(o.param)));
+                            f[16 + ci] = 1.0f;
                         }
                     }
                     // Bind sacrificed relic (RelicTrader / Ranwid) or specific Curse CardId to cand_dst_tok!
@@ -3174,14 +3210,14 @@ inline void encode_raw_active_obs(
         }
     }
 
-    // 4b. 2D Map 2-3 Row Lookahead Preview Nodes (in Macro phases when on the map / routing!)
+    // 4b. 2D Map Lookahead Preview Nodes (2-3 rows in v3; up to 6 rows in PHASE_MAP when map_dag_v32=true!)
     if (!in_combat && r.phase != PHASE_DECK_SELECT && r.map.cur_row < r.map.boss_row()) {
-        // BFS 2-3 rows ahead from current node (depth 1 already emitted in PHASE_MAP as TOK_MAP_NODE!)
-        uint8_t reach[4] = {};
+        const int max_bfs = (map_dag_v32 && r.phase == PHASE_MAP) ? 6 : 3;
+        uint8_t reach[7] = {};
         reach[0] = static_cast<uint8_t>(1u << mc);
         uint8_t d1_mask = r.map.get_next_col_mask(r.winged_boots_charges > 0);
         reach[1] = d1_mask;
-        for (int d = 1; d < 3; ++d) {
+        for (int d = 1; d < max_bfs; ++d) {
             int row_d = r.map.cur_row + d;
             if (row_d >= r.map.boss_row()) break;
             uint8_t next_m = 0;
@@ -3198,7 +3234,7 @@ inline void encode_raw_active_obs(
             reach[d + 1] = next_m;
         }
         int start_d = (r.phase == PHASE_MAP) ? 2 : 1;
-        int end_d   = (r.phase == PHASE_MAP) ? 3 : 2;
+        int end_d   = (r.phase == PHASE_MAP) ? max_bfs : 2;
         for (int d = start_d; d <= end_d; ++d) {
             int row_d = r.map.cur_row + d;
             if (row_d > r.map.boss_row() || row_d >= MAX_MAP_ROWS) break;
@@ -3228,6 +3264,10 @@ inline void encode_raw_active_obs(
                     f[18] = static_cast<float>(__builtin_popcount(r.map.child_mask[row_d][c])) / 4.0f;
                     f[19] = static_cast<float>(c) / 6.0f;
                     f[20] = (r.fur_coat_act == r.act && (r.fur_coat_marked[row_d] & (1u << c))) ? 1.0f : 0.0f;
+                    if (map_dag_v32) {
+                        f[22] = static_cast<float>(r.map.min_elites_ahead[row_d][c]) / 4.0f;
+                        f[23] = static_cast<float>(r.map.min_combats_ahead[row_d][c]) / 10.0f;
+                    }
                 }
             }
         }
@@ -3268,7 +3308,8 @@ inline void encode_obs(
     float* priv_globals,        // float[32] or nullptr
     int32_t* priv_tok_types,    // int32[16] or nullptr
     int32_t* priv_tok_eids,     // int32[16] or nullptr
-    float* priv_tok_feats       // float[16 * 12] or nullptr
+    float* priv_tok_feats,      // float[16 * 12] or nullptr
+    bool map_dag_v32 = false
 ) noexcept {
     // 1. Run exact battle-tested v2 encoder into compact stack buffers
     int32_t v2_types[OBS_RAW_MAX_TOKENS];
@@ -3280,7 +3321,7 @@ inline void encode_obs(
     detail::encode_raw_active_obs(
         r, globals, v2_types, v2_eids, v2_feats, relic_bits,
         cand_mask, v2_src, v2_dst, cand_sem_type, cand_feats,
-        cand_env_act_id, is_macro_out
+        cand_env_act_id, is_macro_out, map_dag_v32
     );
 
     // 1b. E2E v3.1 extended globals[128..159] (32 slots) + EventRelicFlags relic_bits[192..207] (16 bits)
