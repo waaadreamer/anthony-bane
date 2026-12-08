@@ -30,15 +30,21 @@ LR="${LR:-3e-4}"
 MIN_LR="${MIN_LR:-3e-5}"
 WARMUP_STEPS="${WARMUP_STEPS:-10000000}"
 ALPHA_MC="${ALPHA_MC:-0.50}"
-EVAL_EVERY="${EVAL_EVERY:-25}"
-SAVE_EVERY="${SAVE_EVERY:-100}"
+EVAL_EVERY="${EVAL_EVERY:-50}"
+EVAL_EPS_PER_RANK="${EVAL_EPS_PER_RANK:-64}"
+EVAL_ENVS="${EVAL_ENVS:-64}"
+SAVE_EVERY="${SAVE_EVERY:-50}"
 
 export PYTHONPATH="${REPO_DIR}/python"
 export OMP_NUM_THREADS=4
 export MKL_NUM_THREADS=4
+export NCCL_IB_DISABLE="${NCCL_IB_DISABLE:-1}"
 export NCCL_SOCKET_IFNAME="${NCCL_SOCKET_IFNAME:-eth0}"
 export GLOO_SOCKET_IFNAME="${GLOO_SOCKET_IFNAME:-eth0}"
-export NCCL_ASYNC_ERROR_HANDLING=1
+export NCCL_SOCKET_NTHREADS="${NCCL_SOCKET_NTHREADS:-4}"
+export NCCL_NSOCKS_PERTHREAD="${NCCL_NSOCKS_PERTHREAD:-4}"
+export NCCL_BUFFSIZE="${NCCL_BUFFSIZE:-8388608}"
+export TORCH_NCCL_ASYNC_ERROR_HANDLING=1
 export TORCH_NCCL_BLOCKING_WAIT=1
 
 mkdir -p "${SAVE_DIR}"
@@ -69,8 +75,8 @@ exec "${TORCHRUN}" \
   --bf16 \
   --compile \
   --eval-every-updates "${EVAL_EVERY}" \
-  --eval-episodes-per-rank 128 \
-  --eval-envs 32 \
+  --eval-episodes-per-rank "${EVAL_EPS_PER_RANK}" \
+  --eval-envs "${EVAL_ENVS}" \
   --save-every-updates "${SAVE_EVERY}" \
   --log-every-updates 5 \
   --save-dir "${SAVE_DIR}" \

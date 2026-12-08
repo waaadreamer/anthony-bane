@@ -24,6 +24,9 @@ import argparse
 import json
 import math
 import os
+import queue
+import shutil
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -289,6 +292,11 @@ def main() -> None:
         # Avoid PyTorch DDPOptimizer FX-bucket split crash ('int' has no attribute 'meta') on large (>100M) models
         torch._dynamo.config.optimize_ddp = False
         model = torch.compile(model)
+        ema_eval_model: nn.Module = torch.compile(ema_model)
+        loss_fn = torch.compile(_distill_loss_with_stats)
+    else:
+        ema_eval_model = ema_model
+        loss_fn = _distill_loss_with_stats
     ddp_model: nn.Module = (
         DDP(model, device_ids=[local_rank], gradient_as_bucket_view=True, broadcast_buffers=False, bucket_cap_mb=25)
         if world > 1 and device.type == "cuda"
@@ -431,10 +439,11 @@ def main() -> None:
     priv_keys = ["priv_globals", "priv_tok_types", "priv_tok_eids", "priv_tok_feats"] if cfg.use_priv_critic else []
 
     def _run_multi_char_eval(upd: int) -> float:
+        t_ev0 = time.perf_counter()
         ema_model.eval()
         # Each rank evaluates its own character locally (world=1) so all 6 characters run in parallel!
         m = run_deterministic_eval_v3(
-            model=ema_model,
+            model=ema_eval_model,
             mile_support=ema_model.mile_support,
             combat_support=ema_model.combat_support,
             eval_env=eval_env,
@@ -496,7 +505,7 @@ def main() -> None:
             rec["eval_act2_pass"] = round(mean_a2, 5)
             print(
                 f"[v4 S1 EVAL Upd {upd:5d} | {global_steps/1e6:6.1f}M] "
-                f"meanWR={mean_wr*100:.2f}% F={mean_fl:.1f} | " + " ".join(parts),
+                f"meanWR={mean_wr*100:.2f}% F={mean_fl:.1f} ({time.perf_counter()-t_ev0:.1f}s) | " + " ".join(parts),
                 flush=True,
             )
             with (save_dir / "metrics.jsonl").open("a") as mf:
@@ -506,6 +515,56 @@ def main() -> None:
             dist.broadcast(t_mw, src=0)
             mean_wr = float(t_mw.item())
         return mean_wr
+
+    # Background async checkpoint writer on rank 0 so slow network VEPFS writes never stall 32 GPUs!
+    save_q: queue.Queue[tuple[Path, Path | None, dict[str, Any]] | None] | None = None
+    save_thread: threading.Thread | None = None
+    if rank == 0:
+        save_q = queue.Queue(maxsize=2)
+        def _ckpt_writer_loop() -> None:
+            assert save_q is not None
+            while True:
+                item = save_q.get()
+                if item is None:
+                    save_q.task_done()
+                    break
+                dst_path, alias_path, payload_cpu = item
+                try:
+                    tmp_path = dst_path.with_suffix(dst_path.suffix + ".tmp")
+                    torch.save(payload_cpu, tmp_path)
+                    os.replace(tmp_path, dst_path)
+                    if alias_path is not None:
+                        tmp_alias = alias_path.with_suffix(alias_path.suffix + ".tmp")
+                        if tmp_alias.exists():
+                            tmp_alias.unlink()
+                        try:
+                            os.link(dst_path, tmp_alias)
+                        except OSError:
+                            shutil.copy2(dst_path, tmp_alias)
+                        os.replace(tmp_alias, alias_path)
+                except Exception as exc:
+                    print(f"[v4 S1 WARN] Async save failed for {dst_path}: {exc}", flush=True)
+                finally:
+                    save_q.task_done()
+        save_thread = threading.Thread(target=_ckpt_writer_loop, daemon=True)
+        save_thread.start()
+
+    def _to_cpu_obj(obj: Any) -> Any:
+        if isinstance(obj, torch.Tensor):
+            return obj.detach().to("cpu", non_blocking=False)
+        if isinstance(obj, dict):
+            return {k: _to_cpu_obj(v) for k, v in obj.items()}
+        if isinstance(obj, list):
+            return [_to_cpu_obj(v) for v in obj]
+        if isinstance(obj, tuple):
+            return tuple(_to_cpu_obj(v) for v in obj)
+        return obj
+
+    def _enqueue_save(dst_path: Path, alias_path: Path | None, payload: dict[str, Any]) -> None:
+        assert save_q is not None
+        # Snapshot tensors to CPU RAM (~0.3s) so GPU training resumes immediately while VEPFS writes async
+        cpu_payload = _to_cpu_obj(payload)
+        save_q.put((dst_path, alias_path, cpu_payload))
 
     t_start = time.perf_counter()
     start_global_steps = global_steps
@@ -621,7 +680,7 @@ def main() -> None:
         n_opt_steps = max(1, B_flat // per_rank_opt_b)
         accum_steps = max(1, per_rank_opt_b // args.microbatch_size)
 
-        stat_kl_c = stat_kl_m = stat_acc_c = stat_acc_m = stat_vw = stat_vm = stat_vc = 0.0
+        stat_vec = torch.zeros(7, dtype=torch.float64, device=device)
         n_mb_tot = 0
 
         for os_i in range(n_opt_steps):
@@ -682,7 +741,7 @@ def main() -> None:
                             mb_cm, mb_cs, mb_cd, mb_csem, mb_cf, mb_im,
                             mb_pg, mb_pt, mb_pe, mb_pf, mb_hp_bit,
                         )
-                    loss, klc, klm, accc, accm, lvw, lvm, lvc = _distill_loss_with_stats(
+                    loss, klc, klm, accc, accm, lvw, lvm, lvc = loss_fn(
                         lg, vw_l, vm_l, vc_l, hp_l,
                         mb_cm, mb_im, buf["was_prac"].view(B_flat)[idx],
                         buf["pi_target"].view(B_flat, env.max_cands)[idx],
@@ -691,13 +750,7 @@ def main() -> None:
                         cfg.combat_min, cfg.combat_max, cfg.combat_bins,
                     )
                     (loss / float(accum_steps)).backward()
-                stat_kl_c += float(klc)
-                stat_kl_m += float(klm)
-                stat_acc_c += float(accc)
-                stat_acc_m += float(accm)
-                stat_vw += float(lvw)
-                stat_vm += float(lvm)
-                stat_vc += float(lvc)
+                stat_vec += torch.stack([klc, klm, accc, accm, lvw, lvm, lvc]).double()
                 n_mb_tot += 1
 
             nn.utils.clip_grad_norm_(ddp_model.parameters(), args.max_grad_norm)
@@ -710,15 +763,17 @@ def main() -> None:
         is_last = global_steps >= args.total_steps
         if rank == 0 and (upd % args.log_every_updates == 0 or upd == start_update + 1 or is_last):
             inv_mb = 1.0 / max(1, n_mb_tot)
+            stat_kl_c, stat_kl_m, stat_acc_c, stat_acc_m, stat_vw, stat_vm, stat_vc = (stat_vec * inv_mb).cpu().tolist()
             sps = (global_steps - start_global_steps) / max(1e-6, time.perf_counter() - t_start)
+            inst_sps = steps_per_rollout_global / max(1e-6, t_roll + t_opt)
             vram_gb = (torch.cuda.max_memory_allocated(device) / (1024**3)) if device.type == "cuda" else 0.0
             mcts_str = f" mcts=({mcts_searches}s/{mcts_flips}f)" if args.mcts_rollout else ""
             print(
-                f"[v4 S1 Upd {upd:5d}] steps={global_steps:,}/{args.total_steps:,} sps={sps:,.0f} "
+                f"[v4 S1 Upd {upd:5d}] steps={global_steps:,}/{args.total_steps:,} sps={sps:,.0f}(inst={inst_sps:,.0f}) "
                 f"(roll={t_roll:.2f}s opt={t_opt:.2f}s vram={vram_gb:.1f}G) | "
-                f"klC={stat_kl_c*inv_mb:.4f} klM={stat_kl_m*inv_mb:.4f} "
-                f"accC={stat_acc_c*inv_mb*100:.1f}% accM={stat_acc_m*inv_mb*100:.1f}% | "
-                f"vw={stat_vw*inv_mb:.4f} vm={stat_vm*inv_mb:.3f} vc={stat_vc*inv_mb:.3f}{mcts_str} lr={lr_now:.2e}",
+                f"klC={stat_kl_c:.4f} klM={stat_kl_m:.4f} "
+                f"accC={stat_acc_c*100:.1f}% accM={stat_acc_m*100:.1f}% | "
+                f"vw={stat_vw:.4f} vm={stat_vm:.3f} vc={stat_vc:.3f}{mcts_str} lr={lr_now:.2e}",
                 flush=True,
             )
             with (save_dir / "metrics.jsonl").open("a") as mf:
@@ -730,20 +785,22 @@ def main() -> None:
                     "sps": round(sps, 1),
                     "lr": lr_now,
                     "eff_global_batch": args.global_batch_size,
-                    "kl_combat": round(stat_kl_c * inv_mb, 5),
-                    "kl_macro": round(stat_kl_m * inv_mb, 5),
-                    "acc_combat": round(stat_acc_c * inv_mb, 4),
-                    "acc_macro": round(stat_acc_m * inv_mb, 4),
-                    "v_win_loss": round(stat_vw * inv_mb, 5),
-                    "v_mile_loss": round(stat_vm * inv_mb, 5),
-                    "v_combat_loss": round(stat_vc * inv_mb, 5),
+                    "kl_combat": round(stat_kl_c, 5),
+                    "kl_macro": round(stat_kl_m, 5),
+                    "acc_combat": round(stat_acc_c, 4),
+                    "acc_macro": round(stat_acc_m, 4),
+                    "v_win_loss": round(stat_vw, 5),
+                    "v_mile_loss": round(stat_vm, 5),
+                    "v_combat_loss": round(stat_vc, 5),
                 }) + "\n")
 
         if args.eval_every_updates > 0 and (upd % args.eval_every_updates == 0 or is_last):
             mean_wr = _run_multi_char_eval(upd)
             if rank == 0 and mean_wr > best_mean_wr:
                 best_mean_wr = mean_wr
-                torch.save(
+                _enqueue_save(
+                    save_dir / "best.pt",
+                    None,
                     {
                         "model": orig_model.state_dict(),
                         "ema_model": ema_model.state_dict(),
@@ -754,25 +811,28 @@ def main() -> None:
                         "global_steps": global_steps,
                         "best_mean_wr": best_mean_wr,
                     },
-                    save_dir / "best.pt",
                 )
 
         if rank == 0 and args.save_every_updates > 0 and (upd % args.save_every_updates == 0 or is_last):
-            payload = {
-                "model": orig_model.state_dict(),
-                "ema_model": ema_model.state_dict(),
-                "optimizer": optimizer.state_dict(),
-                "cfg": vars(cfg),
-                "args": vars(args),
-                "character": "mixed_all",
-                "update": upd,
-                "global_steps": global_steps,
-                "best_mean_wr": best_mean_wr,
-            }
-            tmp = save_dir / "latest.pt.tmp"
-            torch.save(payload, tmp)
-            os.replace(tmp, save_dir / "latest.pt")
-            torch.save(payload, save_dir / f"ckpt_upd{upd:06d}.pt")
+            _enqueue_save(
+                save_dir / f"ckpt_upd{upd:06d}.pt",
+                save_dir / "latest.pt",
+                {
+                    "model": orig_model.state_dict(),
+                    "ema_model": ema_model.state_dict(),
+                    "optimizer": optimizer.state_dict(),
+                    "cfg": vars(cfg),
+                    "args": vars(args),
+                    "character": "mixed_all",
+                    "update": upd,
+                    "global_steps": global_steps,
+                    "best_mean_wr": best_mean_wr,
+                },
+            )
+
+    if save_q is not None and save_thread is not None:
+        save_q.put(None)
+        save_thread.join()
 
     env.close()
     eval_env.close()
