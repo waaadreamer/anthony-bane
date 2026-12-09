@@ -804,7 +804,8 @@ static void eval_single_run_state(
         e_pwr_tok, e_pwr_ids, e_pwr_amts,
         cm, cand_src, cand_dst, csem, cand_feats,
         cea, is_macro,
-        nullptr, nullptr, nullptr, nullptr);
+        nullptr, nullptr, nullptr, nullptr,
+        /*map_dag_v32=*/h->net.cfg.use_map_dag_v32());
 
     if (out_globals) std::memcpy(out_globals, globals, sizeof(globals));
     if (out_relics)  std::memcpy(out_relics, relics, sizeof(relics));
@@ -824,6 +825,7 @@ static void eval_single_run_state(
             *custom_scratch, /*use_mt=*/false);
     } else {
         std::lock_guard<std::mutex> lock(h->infer_mu);
+        const bool use_mt_live = (h->net.cfg.d_model >= 512);
         h->net.forward_batch(
             1,
             globals, relics,
@@ -835,7 +837,7 @@ static void eval_single_run_state(
             cm, cand_src, cand_dst, csem, cand_feats,
             is_macro,
             lg, vw, vm, vc,
-            h->scratch, /*use_mt=*/false);
+            h->scratch, /*use_mt=*/use_mt_live);
     }
 }
 
@@ -1677,13 +1679,22 @@ STS2_API int32_t e2e_v2_eval_run_state(
 
     eval_single_run_state(net_h, *r, cm, cea, csem, lg, &vw, &vm, &vc);
 
+    const bool allow_xclass = net_h->net.cfg.allow_cross_class();
     auto is_supported = [&](CardId cid) noexcept -> bool {
+        if (allow_xclass) {
+            return is_ironclad_supported_card(cid) || is_silent_supported_card(cid) ||
+                   is_fool_supported_card(cid) || is_necrobinder_supported_card(cid) ||
+                   is_regent_supported_card(cid) || is_defect_supported_card(cid);
+        }
         if (r->character == CHAR_DEFECT) return is_defect_supported_card(cid);
         if (r->character == CHAR_REGENT) return is_regent_supported_card(cid);
         if (r->character == CHAR_NECROBINDER) return is_necrobinder_supported_card(cid);
         if (r->character == CHAR_FOOL) return is_fool_supported_card(cid);
         if (r->character == CHAR_SILENT) return is_silent_supported_card(cid);
         return is_ironclad_supported_card(cid);
+    };
+    auto is_banned_relic_live = [&](uint16_t rcat) noexcept -> bool {
+        return allow_xclass ? false : is_banned_cross_class_relic_cat(rcat);
     };
     {
         auto is_banned_live_cand = [&](int32_t act) noexcept -> bool {
@@ -1692,7 +1703,7 @@ STS2_API int32_t e2e_v2_eval_run_state(
                 case PHASE_EVENT:
                     if (act >= E2E_ACT_OPT_START && act < E2E_ACT_OPT_START + r->num_event_opts) {
                         const auto& opt = r->event_opts[act - E2E_ACT_OPT_START];
-                        if (is_banned_cross_class_relic_cat(opt.relic_cat_idx)) return true;
+                        if (is_banned_relic_live(opt.relic_cat_idx)) return true;
                         if ((opt.effect_kind == EVFX_GAIN_CARD || opt.effect_kind == EVFX_TRANSFORM_BASIC_TO) &&
                             opt.card_id != CardId::NONE && !is_supported(opt.card_id)) return true;
                     }
@@ -1704,17 +1715,17 @@ STS2_API int32_t e2e_v2_eval_run_state(
                 case PHASE_SHOP:
                     if (r->in_fake_shop) {
                         if (act >= E2E_ACT_SHOP_START && act < E2E_ACT_SHOP_START + 6)
-                            return is_banned_cross_class_relic_cat(r->fake_shop_cats[act - E2E_ACT_SHOP_START]);
+                            return is_banned_relic_live(r->fake_shop_cats[act - E2E_ACT_SHOP_START]);
                         return false;
                     }
                     if (act >= E2E_ACT_SHOP_START && act < E2E_ACT_SHOP_START + 7)
                         return !is_supported(r->shop.cards[act - E2E_ACT_SHOP_START].id);
                     if (act >= E2E_ACT_SHOP_START + 7 && act < E2E_ACT_SHOP_START + 10)
-                        return is_banned_cross_class_relic_cat(r->shop.relics[act - E2E_ACT_SHOP_START - 7].catalog_idx);
+                        return is_banned_relic_live(r->shop.relics[act - E2E_ACT_SHOP_START - 7].catalog_idx);
                     return false;
                 case PHASE_TREASURE:
                 case PHASE_RELIC_REWARD:
-                    if (act == E2E_ACT_OPT_START + 0 && is_banned_cross_class_relic_cat(r->offered_relic_cat)) return true;
+                    if (act == E2E_ACT_OPT_START + 0 && is_banned_relic_live(r->offered_relic_cat)) return true;
                     return false;
                 default:
                     return false;

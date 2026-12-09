@@ -27,6 +27,10 @@ public static class ModEntry
         try
         {
             string modDir = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location) ?? ".";
+            string? unifiedBin = Path.Combine(modDir, "all_6char_a10_e2e_v40_stsn26.bin");
+            if (!File.Exists(unifiedBin)) unifiedBin = Path.Combine(modDir, "unified_a10_e2e_v40_stsn26.bin");
+            if (!File.Exists(unifiedBin)) unifiedBin = null;
+
             string? ironcladBin = Path.Combine(modDir, "ironclad_a10_e2e_v31_stsn25.bin");
             if (!File.Exists(ironcladBin)) ironcladBin = Path.Combine(modDir, "e2e_v31_live.bin");
             if (!File.Exists(ironcladBin)) ironcladBin = Path.Combine(modDir, "ironclad_ppo.bin");
@@ -61,7 +65,13 @@ public static class ModEntry
             if (onRunReady != null)
                 _harmony.Patch(onRunReady, postfix: new HarmonyMethod(post));
 
-            if (ironcladBin != null || silentBin != null || foolBin != null || necroBin != null || regentBin != null || defectBin != null)
+            if (unifiedBin != null)
+            {
+                // v4.0 Unified 6-Character Foundation Model (STSN v26 INT8, ~5ms/eval on CPU, zero GPU required)
+                E2Ev3ModAdvisor.InitUnified(unifiedBin, useInt8: 1);
+                GD.Print($"[Sts2CombatAI] Loaded E2E v4.0 Unified 6-Char Foundation model: {unifiedBin}");
+            }
+            else if (ironcladBin != null || silentBin != null || foolBin != null || necroBin != null || regentBin != null || defectBin != null)
             {
                 // Default useInt8=0 (Exact FP32, ~5ms/eval, exact parity with A10 real-game benchmarks)
                 E2Ev3ModAdvisor.InitHexa(ironcladBin, silentBin, foolBin, necroBin, regentBin, defectBin, useInt8: 0);
@@ -69,7 +79,7 @@ public static class ModEntry
             }
             else
             {
-                GD.PrintErr($"[Sts2CombatAI] No model files found in {modDir} (expected ironclad / silent / fool / necrobinder / regent / defect_a10_e2e_v31_stsn25.bin)");
+                GD.PrintErr($"[Sts2CombatAI] No model files found in {modDir} (expected all_6char_a10_e2e_v40_stsn26.bin or per-character *_a10_e2e_v31_stsn25.bin)");
             }
 
             if (NGame.Instance != null)

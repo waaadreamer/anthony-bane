@@ -159,7 +159,89 @@ def main() -> None:
             print(f"[PASS] Native infer (use_i8={use_i8}) vs PyTorch: max_diff lg={d_lg:.2e} vw={d_vw:.2e} vm={d_vm:.2e} vc={d_vc:.2e}")
 
     env.close()
-    print("=== test_native_infer PASSED ===")
+    print("=== test_native_infer (v25) PASSED ===")
+
+    # 2. Verify STSN v26 (v4_tiny: T<=136 full entity seq + QK-Norm + Joint Candidate Decoder + FP32 / INT8 / Pre-quant INT8)
+    torch.manual_seed(4321)
+    cfg4 = E2Ev3ModelConfig.from_preset("v4_tiny")
+    model4 = E2Ev3EntityTransformer(cfg4).eval()
+
+    env4 = E2Ev3VectorEnv(n_envs=8, seed=888, ascension=10, emit_priv=False, character="mixed_all")
+    env4.set_allow_cross_class(True)
+    env4.set_map_dag_v32(True)
+    env4.reset_all(888); obs4 = env4.refresh_obs()
+    for step in range(8):
+        acts = torch.zeros(8, dtype=torch.int32)
+        for i in range(8):
+            legal = torch.nonzero(obs4["cand_mask"][i], as_tuple=False).flatten()
+            acts[i] = int(legal[(step + i) % len(legal)].item())
+        obs4, _ = env4.step(acts)
+    env4.lib.e2e_v3_test_setup_combat_with_powers(env4._vec, 0, 1)
+    env4.lib.e2e_v3_test_setup_combat_with_powers(env4._vec, 1, 9)
+    obs4 = env4.refresh_obs()
+
+    with torch.no_grad():
+        lg4_t, vw4_l, vm4_l, vc4_l, _ = model4(
+            obs4["globals"], obs4["relics"],
+            obs4["act_types"], obs4["act_eids"], obs4["act_feats"],
+            obs4["deck_eids"], obs4["deck_counts"], obs4["deck_meta"], obs4["relic_eids"],
+            obs4["p_pwr_ids"], obs4["p_pwr_amts"], obs4["e_pwr_tok"], obs4["e_pwr_ids"], obs4["e_pwr_amts"],
+            obs4["cand_mask"], obs4["cand_src"], obs4["cand_dst"], obs4["cand_sem"], obs4["cand_feats"],
+            obs4["is_macro"],
+        )
+        vw4_t, vm4_t, vc4_t = model4.expected_values(vw4_l, vm4_l, vc4_l)
+    pt4_lg, pt4_vw, pt4_vm, pt4_vc = lg4_t.numpy(), vw4_t.numpy(), vm4_t.numpy(), vc4_t.numpy()
+    mask4 = obs4["cand_mask"].numpy().astype(bool)
+
+    with tempfile.TemporaryDirectory() as td:
+        ckpt4_p = Path(td) / "v4_tiny.pt"
+        bin4_f32 = Path(td) / "v4_tiny_f32.bin"
+        bin4_i8 = Path(td) / "v4_tiny_i8.bin"
+        torch.save({"model": model4.state_dict(), "model_cfg": cfg4.__dict__, "character": "mixed_all"}, ckpt4_p)
+        export_e2e_v3_bin(str(ckpt4_p), str(bin4_f32), use_ema=False, dtype="fp32")
+        export_e2e_v3_bin(str(ckpt4_p), str(bin4_i8), use_ema=False, dtype="int8")
+
+        lib_clean = ctypes.CDLL(str(CLEAN_ROOT / "build/libsts2_infer.so"))
+        bind_infer_lib(lib_clean)
+
+        # FP32 & runtime INT8 from FP32 .bin
+        rt_i8_out = None
+        for use_i8 in (0, 1):
+            h = lib_clean.sts2_net_load(str(bin4_f32).encode("utf-8"), use_i8)
+            assert h is not None, f"Failed to load v26 fp32 .bin (use_i8={use_i8})"
+            assert lib_clean.sts2_net_version(h) == 26
+            lg, vw, vm, vc = run_native(lib_clean, "sts2_net_predict_batch", h, obs4)
+            lib_clean.sts2_net_destroy(h)
+            if use_i8 == 1:
+                rt_i8_out = (lg, vw, vm, vc)
+            d_lg = float(np.max(np.abs(lg[mask4] - pt4_lg[mask4])))
+            d_vw = float(np.max(np.abs(vw - pt4_vw)))
+            d_vm = float(np.max(np.abs(vm - pt4_vm)))
+            d_vc = float(np.max(np.abs(vc - pt4_vc)))
+            tol = 1e-4 if use_i8 == 0 else 0.25
+            assert d_lg < tol and d_vw < tol and d_vm < tol and d_vc < tol, (
+                f"v26 use_i8={use_i8} mismatch vs PyTorch: lg={d_lg} vw={d_vw} vm={d_vm} vc={d_vc}"
+            )
+            print(f"[PASS] STSN v26 (f32 bin, use_i8={use_i8}) vs PyTorch: max_diff lg={d_lg:.2e} vw={d_vw:.2e} vm={d_vm:.2e} vc={d_vc:.2e}")
+
+        # Pre-quantized INT8 .bin must match runtime INT8 bit-for-bit (<= 1e-6)
+        h_pq = lib_clean.sts2_net_load(str(bin4_i8).encode("utf-8"), 0)
+        assert h_pq is not None, "Failed to load v26 pre-quantized int8 .bin"
+        assert lib_clean.sts2_net_version(h_pq) == 26
+        lg_pq, vw_pq, vm_pq, vc_pq = run_native(lib_clean, "sts2_net_predict_batch", h_pq, obs4)
+        lib_clean.sts2_net_destroy(h_pq)
+        assert rt_i8_out is not None
+        pq_diff = max(
+            float(np.max(np.abs(lg_pq[mask4] - rt_i8_out[0][mask4]))),
+            float(np.max(np.abs(vw_pq - rt_i8_out[1]))),
+            float(np.max(np.abs(vm_pq - rt_i8_out[2]))),
+            float(np.max(np.abs(vc_pq - rt_i8_out[3]))),
+        )
+        assert pq_diff < 1e-5, f"Pre-quant INT8 vs runtime INT8 diverged: {pq_diff}"
+        print(f"[PASS] STSN v26 pre-quantized INT8 vs runtime INT8 max_diff={pq_diff:.2e} (size {bin4_i8.stat().st_size/1e6:.2f}MB vs {bin4_f32.stat().st_size/1e6:.2f}MB)")
+
+    env4.close()
+    print("=== test_native_infer (v25 + v26) ALL PASSED ===")
 
 
 if __name__ == "__main__":

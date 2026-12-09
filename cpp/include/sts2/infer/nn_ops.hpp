@@ -187,6 +187,32 @@ struct PackedLinearI8 {
             w_sum_sc.data()[o] = sc * static_cast<float>(s);
         }
     }
+
+    void build_from_prequant(
+        const int8_t* w_q, const float* w_sc, const float* b_n,
+        int32_t k_in, int32_t n_out)
+    {
+        in_dim = k_in;
+        out_dim = n_out;
+        w_i8.resize(static_cast<size_t>(n_out) * k_in);
+        w_scale.resize(n_out + 8);
+        w_sum_sc.resize(n_out + 8);
+        bias.resize(n_out + 8);
+        std::memset(w_scale.data(), 0, (n_out + 8) * sizeof(float));
+        std::memset(w_sum_sc.data(), 0, (n_out + 8) * sizeof(float));
+        std::memset(bias.data(), 0, (n_out + 8) * sizeof(float));
+
+        std::memcpy(w_i8.data(), w_q, static_cast<size_t>(n_out) * k_in * sizeof(int8_t));
+        for (int32_t o = 0; o < n_out; ++o) {
+            const float sc = w_sc[o];
+            w_scale.data()[o] = sc;
+            bias.data()[o] = b_n ? b_n[o] : 0.0f;
+            const int8_t* row = w_q + static_cast<size_t>(o) * k_in;
+            int32_t s = 0;
+            for (int32_t k = 0; k < k_in; ++k) s += static_cast<int32_t>(row[k]);
+            w_sum_sc.data()[o] = sc * static_cast<float>(s);
+        }
+    }
 };
 
 // Race-free, lock-free, zero-allocation spin-wait pool tuned to 8 P-cores on i9-14900KF
@@ -811,6 +837,8 @@ static inline void swiglu_batch(
 
 struct E2Ev2Block {
     std::vector<float> norm1_w;
+    std::vector<float> q_norm_w;  // [head_dim] if qk_norm else empty
+    std::vector<float> k_norm_w;  // [head_dim] if qk_norm else empty
     std::vector<float> norm2_w;
 
     // Exact FP32 path (used when !use_int8)
@@ -824,6 +852,35 @@ struct E2Ev2Block {
     PackedLinearI8 proj_i8;
     PackedLinearI8 gate_up_i8;
     PackedLinearI8 down_i8;
+};
+
+struct E2Ev4CandDecoderBlock {
+    // 1. Masked Candidate Self-Attention
+    std::vector<float> sa_norm_w;
+    std::vector<float> sa_q_norm_w;  // [head_dim] if qk_norm
+    std::vector<float> sa_k_norm_w;  // [head_dim] if qk_norm
+    PackedLinearF32 sa_qkv_f32;
+    PackedLinearF32 sa_proj_f32;
+    PackedLinearI8  sa_qkv_i8;
+    PackedLinearI8  sa_proj_i8;
+
+    // 2. Candidate -> Full-Board Cross-Attention
+    std::vector<float> ca_q_norm_in_w;
+    std::vector<float> ca_q_norm_w;  // [head_dim] if qk_norm
+    std::vector<float> ca_k_norm_w;  // [head_dim] if qk_norm
+    PackedLinearF32 ca_q_proj_f32;
+    PackedLinearF32 ca_kv_proj_f32;
+    PackedLinearF32 ca_proj_f32;
+    PackedLinearI8  ca_q_proj_i8;
+    PackedLinearI8  ca_kv_proj_i8;
+    PackedLinearI8  ca_proj_i8;
+
+    // 3. SwiGLU FFN
+    std::vector<float> ffn_norm_w;
+    PackedLinearF32 gate_up_f32;
+    PackedLinearF32 down_f32;
+    PackedLinearI8  gate_up_i8;
+    PackedLinearI8  down_i8;
 };
 
 struct E2Ev2PointerScorer {

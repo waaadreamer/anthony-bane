@@ -27,6 +27,7 @@ DEFAULT_FOOL_BIN = os.path.join(REPO_ROOT, "checkpoints", "fool_a10_e2e_v31_stsn
 DEFAULT_NECRO_BIN = os.path.join(REPO_ROOT, "checkpoints", "necrobinder_a10_e2e_v31_stsn25.bin")
 DEFAULT_REGENT_BIN = os.path.join(REPO_ROOT, "checkpoints", "regent_a10_e2e_v31_stsn25.bin")
 DEFAULT_DEFECT_BIN = os.path.join(REPO_ROOT, "checkpoints", "defect_a10_e2e_v31_stsn25.bin")
+DEFAULT_UNIFIED_BIN = os.path.join(REPO_ROOT, "checkpoints", "all_6char_a10_e2e_v40_stsn26.bin")
 MCTS_DLL = os.path.join(MOD_ROOT, "native", "build", "sts2_mcts.dll")
 MOD_CSPROJ = os.path.join(MOD_ROOT, "Sts2CombatAI", "Sts2CombatAI.csproj")
 MOD_DLL = os.path.join(MOD_ROOT, "Sts2CombatAI", "bin", "Release", "net9.0", "Sts2CombatAI.dll")
@@ -72,6 +73,7 @@ def main() -> None:
     ap.add_argument("--necro-bin", default=DEFAULT_NECRO_BIN, help="Path to Necrobinder STSN v25 .bin checkpoint (auto-deployed if present)")
     ap.add_argument("--regent-bin", default=DEFAULT_REGENT_BIN, help="Path to Regent STSN v25 .bin checkpoint (auto-deployed if present)")
     ap.add_argument("--defect-bin", default=DEFAULT_DEFECT_BIN, help="Path to Defect STSN v25 .bin checkpoint (auto-deployed if present)")
+    ap.add_argument("--unified-bin", default=DEFAULT_UNIFIED_BIN, help="Path to v4.0 Unified 6-Char STSN v26 .bin checkpoint (auto-deployed if present, takes priority over per-char v3.1 bins)")
     ap.add_argument("--game-dir", default=DEFAULT_GAME_DIR, help="Path containing sts2.dll / 0Harmony.dll / GodotSharp.dll")
     ap.add_argument("--mod-dir", default=DEFAULT_MOD_DIR, help="Steam mods/Sts2CombatAI destination directory")
     ap.add_argument("--skip-build", action="store_true", help="Skip building C++ & C# DLLs")
@@ -80,16 +82,17 @@ def main() -> None:
     ap.add_argument("--no-verify", action="store_true", help="Skip 10-ABI + forward-pass check")
     args = ap.parse_args()
 
+    has_uni = bool(args.unified_bin) and os.path.isfile(args.unified_bin)
     has_ic = bool(args.bin) and os.path.isfile(args.bin)
     has_si = bool(args.silent_bin) and os.path.isfile(args.silent_bin)
     has_fl = bool(args.fool_bin) and os.path.isfile(args.fool_bin)
     has_nc = bool(args.necro_bin) and os.path.isfile(args.necro_bin)
     has_rg = bool(args.regent_bin) and os.path.isfile(args.regent_bin)
     has_df = bool(args.defect_bin) and os.path.isfile(args.defect_bin)
-    if not has_ic and not has_si and not has_fl and not has_nc and not has_rg and not has_df:
+    if not has_uni and not has_ic and not has_si and not has_fl and not has_nc and not has_rg and not has_df:
         raise FileNotFoundError(
-            f"No checkpoint .bin found (checked Ironclad={args.bin}, Silent={args.silent_bin}, Fool={args.fool_bin}, Necro={args.necro_bin}, Regent={args.regent_bin}, Defect={args.defect_bin}). "
-            "Download at least one STSN v25 .bin from GitHub Releases and pass --bin, --silent-bin, --fool-bin, --necro-bin, --regent-bin, and/or --defect-bin."
+            f"No checkpoint .bin found (checked Unified={args.unified_bin}, Ironclad={args.bin}, Silent={args.silent_bin}, Fool={args.fool_bin}, Necro={args.necro_bin}, Regent={args.regent_bin}, Defect={args.defect_bin}). "
+            "Download a STSN v26 unified .bin or STSN v25 per-character .bin from GitHub Releases."
         )
 
     if not args.skip_build and not args.skip_cpp:
@@ -100,10 +103,11 @@ def main() -> None:
         )
 
     if not args.no_verify:
-        verify_bin = args.bin if has_ic else (args.silent_bin if has_si else (args.fool_bin if has_fl else (args.necro_bin if has_nc else (args.regent_bin if has_rg else args.defect_bin))))
-        print("[2/4] Verifying 24 C API exports, 10 ABI structs (2128/464/1640/92/132/552/216/540/44/16), and STSN v25 forward pass...", flush=True)
+        verify_bin = args.unified_bin if has_uni else (args.bin if has_ic else (args.silent_bin if has_si else (args.fool_bin if has_fl else (args.necro_bin if has_nc else (args.regent_bin if has_rg else args.defect_bin)))))
+        verify_i8 = "1" if has_uni else "0"
+        print("[2/4] Verifying 24 C API exports, 10 ABI structs (2128/464/1640/92/132/552/216/540/44/16), and STSN v25/v26 forward pass...", flush=True)
         subprocess.run(
-            [sys.executable, os.path.join(DEPLOY_DIR, "verify_dll.py"), "--dll", MCTS_DLL, "--bin", verify_bin, "--int8", "0"],
+            [sys.executable, os.path.join(DEPLOY_DIR, "verify_dll.py"), "--dll", MCTS_DLL, "--bin", verify_bin, "--int8", verify_i8],
             check=True,
         )
 
@@ -122,6 +126,8 @@ def main() -> None:
         (MOD_DLL, "Sts2CombatAI.dll"),
         (MOD_MANIFEST, "mod_manifest.json"),
     ]
+    if has_uni:
+        files.append((args.unified_bin, "all_6char_a10_e2e_v40_stsn26.bin"))
     if has_ic:
         files.append((args.bin, "ironclad_a10_e2e_v31_stsn25.bin"))
     if has_si:

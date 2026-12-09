@@ -67,6 +67,7 @@ public sealed record AdviceResult(
 public static unsafe partial class E2Ev3ModAdvisor
 {
     static IntPtr _net = IntPtr.Zero;
+    static IntPtr _netUnified = IntPtr.Zero;
     static IntPtr _netIronclad = IntPtr.Zero;
     static IntPtr _netSilent = IntPtr.Zero;
     static IntPtr _netFool = IntPtr.Zero;
@@ -142,13 +143,14 @@ public static unsafe partial class E2Ev3ModAdvisor
     static readonly FieldInfo? FHandFilter = typeof(NPlayerHand).GetField("_currentSelectionFilter", BF);
     static readonly FieldInfo? FHandCombatState = typeof(NPlayerHand).GetField("_combatState", BF);
 
-    public static bool IsReady => _rsPtr != IntPtr.Zero && (_netIronclad != IntPtr.Zero || _netSilent != IntPtr.Zero || _netFool != IntPtr.Zero || _netNecro != IntPtr.Zero || _netRegent != IntPtr.Zero || _netDefect != IntPtr.Zero || _net != IntPtr.Zero);
-    public static bool HasIroncladModel => _netIronclad != IntPtr.Zero;
-    public static bool HasSilentModel => _netSilent != IntPtr.Zero;
-    public static bool HasFoolModel => _netFool != IntPtr.Zero;
-    public static bool HasNecroModel => _netNecro != IntPtr.Zero;
-    public static bool HasRegentModel => _netRegent != IntPtr.Zero;
-    public static bool HasDefectModel => _netDefect != IntPtr.Zero;
+    public static bool IsReady => _rsPtr != IntPtr.Zero && (_netUnified != IntPtr.Zero || _netIronclad != IntPtr.Zero || _netSilent != IntPtr.Zero || _netFool != IntPtr.Zero || _netNecro != IntPtr.Zero || _netRegent != IntPtr.Zero || _netDefect != IntPtr.Zero || _net != IntPtr.Zero);
+    public static bool HasUnifiedModel => _netUnified != IntPtr.Zero;
+    public static bool HasIroncladModel => _netUnified != IntPtr.Zero || _netIronclad != IntPtr.Zero;
+    public static bool HasSilentModel => _netUnified != IntPtr.Zero || _netSilent != IntPtr.Zero;
+    public static bool HasFoolModel => _netUnified != IntPtr.Zero || _netFool != IntPtr.Zero;
+    public static bool HasNecroModel => _netUnified != IntPtr.Zero || _netNecro != IntPtr.Zero;
+    public static bool HasRegentModel => _netUnified != IntPtr.Zero || _netRegent != IntPtr.Zero;
+    public static bool HasDefectModel => _netUnified != IntPtr.Zero || _netDefect != IntPtr.Zero;
 
     static bool IsSilent(Player me) =>
         string.Equals(me.Character?.Id.Entry, "SILENT", StringComparison.OrdinalIgnoreCase);
@@ -182,6 +184,11 @@ public static unsafe partial class E2Ev3ModAdvisor
     static bool SelectActiveNet(Player me, out string? missingReason)
     {
         missingReason = null;
+        if (_netUnified != IntPtr.Zero && (IsDefect(me) || IsRegent(me) || IsNecrobinder(me) || IsFool(me) || IsSilent(me) || IsIronclad(me)))
+        {
+            _net = _netUnified;
+            return true;
+        }
         if (IsDefect(me))
         {
             if (_netDefect != IntPtr.Zero) { _net = _netDefect; return true; }
@@ -271,6 +278,19 @@ public static unsafe partial class E2Ev3ModAdvisor
         InitHexa(ironcladBinPath: ironcladBinPath, silentBinPath: silentBinPath, foolBinPath: foolBinPath, necroBinPath: necroBinPath, regentBinPath: regentBinPath, defectBinPath: null, useInt8: useInt8);
     }
 
+    public static void InitUnified(string unifiedBinPath, int useInt8 = 1)
+    {
+        VerifyNativeAbi();
+        Dispose();
+        if (string.IsNullOrEmpty(unifiedBinPath) || !System.IO.File.Exists(unifiedBinPath))
+            throw new Exception($"Unified STSN v26 checkpoint not found: {unifiedBinPath}");
+        _netUnified = e2e_v3_net_load(unifiedBinPath, useInt8);
+        if (_netUnified == IntPtr.Zero)
+            throw new Exception($"e2e_v3_net_load failed for unified checkpoint {unifiedBinPath}");
+        _net = _netUnified;
+        _rsPtr = e2e_v2_run_state_create();
+    }
+
     public static void InitHexa(string? ironcladBinPath, string? silentBinPath, string? foolBinPath, string? necroBinPath, string? regentBinPath, string? defectBinPath, int useInt8 = 0)
     {
         VerifyNativeAbi();
@@ -318,6 +338,7 @@ public static unsafe partial class E2Ev3ModAdvisor
     public static void Dispose()
     {
         if (_rsPtr != IntPtr.Zero) { e2e_v2_run_state_destroy(_rsPtr); _rsPtr = IntPtr.Zero; }
+        if (_netUnified != IntPtr.Zero) { mcts_net_destroy(_netUnified); _netUnified = IntPtr.Zero; }
         if (_netIronclad != IntPtr.Zero) { mcts_net_destroy(_netIronclad); _netIronclad = IntPtr.Zero; }
         if (_netSilent != IntPtr.Zero) { mcts_net_destroy(_netSilent); _netSilent = IntPtr.Zero; }
         if (_netFool != IntPtr.Zero) { mcts_net_destroy(_netFool); _netFool = IntPtr.Zero; }

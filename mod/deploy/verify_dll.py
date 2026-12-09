@@ -103,8 +103,8 @@ def main() -> int:
 
     try:
         ver = int(lib.mcts_net_version(net))
-        if ver != 25:
-            raise RuntimeError(f"Expected STSN v25, got v{ver}")
+        if ver not in (25, 26):
+            raise RuntimeError(f"Expected STSN v25 or v26, got v{ver}")
 
         # 4. Run a dummy forward pass on a fresh RunState
         lib.e2e_v2_run_state_create.argtypes = []
