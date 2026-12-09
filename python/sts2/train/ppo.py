@@ -385,6 +385,11 @@ def main() -> None:
     p.add_argument("--card-ban-prob", type=float, default=0.0, help="Prob of banning --card-ban-cards on full-run resets to force Plan-B archetype exploration")
     p.add_argument("--card-ban-cards", type=str, default="", help="Comma-separated CardId names (or ';'-separated ban groups) to ban during banned runs")
     p.add_argument("--card-ban-stop-steps", type=int, default=0, help="Global step to anneal card-pool ban prob to 0 for unbiased cooldown (0=never)")
+    p.add_argument("--auto-ban-prob", type=float, default=0.0, help="Per-character dynamic pick-rate auto-ban probability")
+    p.add_argument("--auto-ban-k", type=int, default=8, help="Number of cards dynamically banned per auto-ban episode")
+    p.add_argument("--auto-ban-thresh", type=float, default=0.45, help="Pick-rate threshold above which cards enter auto-ban pool")
+    p.add_argument("--auto-ban-stop-steps", type=int, default=0, help="Global steps after which auto-ban cleanly drops to 0.0")
+    p.add_argument("--auto-ban-sync-every", type=int, default=20, help="Sync pick-rate stats and refresh C++ auto-ban pool every K updates")
     p.add_argument("--lethal-assist-prob", type=float, default=0.0, help="Per-combat prob of 1-turn exact lethal assist to strengthen Critic (0.50 recommended)")
     p.add_argument("--lethal-max-expansions", type=int, default=128, help="DFS expansion budget for training lethal assist")
     p.add_argument("--ema-decay", type=float, default=0.995)
@@ -1299,6 +1304,13 @@ def main() -> None:
         assert _ppo_save_q is not None
         _ppo_save_q.put((dst_p, alias_p, _to_cpu_snap(payload)))
 
+    from sts2.train.auto_ban import MultiCharAutoBanManager
+    auto_ban_mgr: MultiCharAutoBanManager | None = (
+        MultiCharAutoBanManager(rank_char=rank_char, pick_thresh=args.auto_ban_thresh)
+        if args.auto_ban_prob > 0.0
+        else None
+    )
+
     if eval_env is not None and start_update == 0 and args.init_ckpt:
         ev0_m = ema_eval_model if args.eval_ema else raw_model
         ev0 = _run_eval(ev0_m)
@@ -1386,6 +1398,21 @@ def main() -> None:
             if (args.card_ban_stop_steps > 0 and global_steps >= args.card_ban_stop_steps)
             else float(args.card_ban_prob)
         )
+        if auto_ban_mgr is not None and (upd == start_update + 1 or upd % max(1, args.auto_ban_sync_every) == 0):
+            auto_ban_mgr.sync_and_update(env_halves, device, is_dist=(world > 1))
+            cur_abp = (
+                0.0
+                if (args.auto_ban_stop_steps > 0 and global_steps >= args.auto_ban_stop_steps)
+                else float(args.auto_ban_prob)
+            )
+            ab_ids, ab_wts = auto_ban_mgr.get_ban_pool_for_rank() if cur_abp > 0.0 else ([], [])
+            for eh in env_halves:
+                eh.set_auto_ban(cur_abp if ab_ids else 0.0, ab_ids, ab_wts, args.auto_ban_k)
+            if rank == 0 and upd % max(1, args.auto_ban_sync_every * 5) == 0:
+                print(
+                    f"[AutoBan Upd {upd}] prob={cur_abp:.2f} k={args.auto_ban_k} | {auto_ban_mgr.summary_str()}",
+                    flush=True,
+                )
         if isinstance(scheduler, AdaptivePhaseScheduler):
             ctrl = scheduler.get_env_controls()
             ent_c = ctrl["ent_coef_combat"]

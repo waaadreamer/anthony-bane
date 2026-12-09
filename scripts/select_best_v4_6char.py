@@ -184,6 +184,8 @@ def eval_ckpt_6char(
 def main() -> None:
     p = argparse.ArgumentParser(description="32-GPU Unbiased 6-Character Checkpoint Selector for v4.0")
     p.add_argument("--log-dir", type=str, required=True)
+    p.add_argument("--ckpts", type=str, default="", help="Optional comma-separated explicit checkpoint paths")
+    p.add_argument("--no-copy", action="store_true", help="Report unbiased results only without writing best_unbiased.pt")
     p.add_argument("--max-tail-ckpts", type=int, default=4)
     p.add_argument("--screen-eps-per-char", type=int, default=1024)
     p.add_argument("--cert-eps-per-char", type=int, default=4096)
@@ -203,7 +205,10 @@ def main() -> None:
     my_char = ALL_CHARS[rank % len(ALL_CHARS)]
 
     if rank == 0:
-        cands = discover_candidates(log_dir, args.max_tail_ckpts)
+        if args.ckpts.strip():
+            cands = [Path(s.strip()) for s in args.ckpts.split(",") if s.strip() and Path(s.strip()).is_file()]
+        else:
+            cands = discover_candidates(log_dir, args.max_tail_ckpts)
         cand_strs = [str(c) for c in cands]
         print(f"[v4 Unbiased Select] Found {len(cand_strs)} unique candidates in {log_dir}: {[Path(s).name for s in cand_strs]}", flush=True)
     else:
@@ -274,10 +279,20 @@ def main() -> None:
     if rank == 0:
         cert_sorted = sorted(cert_results, key=lambda r: (r["mean_wr"], r["mean_floor"]), reverse=True)
         winner = cert_sorted[0]
-        dst = log_dir / "best_unbiased.pt"
-        tmp = log_dir / "best_unbiased.pt.tmp"
-        shutil.copy2(winner["ckpt"], tmp)
-        os.replace(tmp, dst)
+        if not args.no_copy:
+            dst = log_dir / "best_unbiased.pt"
+            tmp = log_dir / "best_unbiased.pt.tmp"
+            shutil.copy2(winner["ckpt"], tmp)
+            os.replace(tmp, dst)
+            print(
+                f"[WINNER] Copied {winner['name']} (upd={winner['update']}, meanWR={winner['mean_wr']*100:.2f}%) -> {dst}",
+                flush=True,
+            )
+        else:
+            print(
+                f"[BEST] {winner['name']} (upd={winner['update']}, meanWR={winner['mean_wr']*100:.2f}%, F={winner['mean_floor']:.2f})",
+                flush=True,
+            )
         report = {
             "winner": winner,
             "cert_results": cert_sorted,
@@ -286,10 +301,6 @@ def main() -> None:
         }
         with (log_dir / "unbiased_selection_6char.json").open("w") as f:
             json.dump(report, f, indent=2)
-        print(
-            f"[WINNER] Copied {winner['name']} (upd={winner['update']}, meanWR={winner['mean_wr']*100:.2f}%) -> {dst}",
-            flush=True,
-        )
 
     eval_env.close()
     if dist.is_initialized():
