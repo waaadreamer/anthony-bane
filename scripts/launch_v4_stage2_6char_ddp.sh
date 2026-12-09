@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Launch STS2 E2E v4.0 Stage-2A 6-Character Unified Online RL (4-node 32x RTX 5090)
-# Usage (on each node a00/a01/a02/a15):
-#   NNODES=4 NODE_RANK=0 MASTER_ADDR=10.107.2.228 INIT_CKPT=... bash scripts/launch_v4_stage2_6char_ddp.sh
+# Launch STS2 E2E v4.0 Stage-2A Clean 6-Character Unified Online RL (4-node 32x RTX 5090)
+# High-WR (~85%) clean WSD recipe: low LR (1.0e-5 -> 1.0e-6), pure V_win objective, low combat/macro entropy,
+# exact 1/6 character balance (30 pure + 2 mixed_all) and per-character advantage normalization.
 set -euo pipefail
 
 unset PET_MASTER_ADDR PET_MASTER_PORT PET_NNODES PET_NODE_RANK PET_NPROC_PER_NODE \
@@ -15,12 +15,13 @@ NNODES="${NNODES:-4}"
 NODE_RANK="${NODE_RANK:-0}"
 NPROC="${NPROC:-8}"
 MASTER_ADDR="${MASTER_ADDR:-10.107.2.228}"
-MASTER_PORT="${MASTER_PORT:-29648}"
-RUN_NAME="${RUN_NAME:-e2e_v40_stage2a_135m_6char_rl}"
+MASTER_PORT="${MASTER_PORT:-29650}"
+RUN_NAME="${RUN_NAME:-e2e_v40_stage2a_clean_135m_6char_rl}"
 SAVE_DIR="${SAVE_DIR:-/mnt/vepfs/base2/wangzeyuan/sts2_sim/logs/${RUN_NAME}}"
 INIT_CKPT="${INIT_CKPT:-/mnt/vepfs/base2/wangzeyuan/sts2_sim/logs/e2e_v40_stage1_135m_6char/best_unbiased.pt}"
 
-TOTAL_STEPS="${TOTAL_STEPS:-2000000000}"
+TOTAL_STEPS="${TOTAL_STEPS:-1200000000}"
+COOLDOWN_STEPS="${COOLDOWN_STEPS:-400000000}"
 N_ENVS="${N_ENVS:-128}"
 ROLLOUT_STEPS="${ROLLOUT_STEPS:-64}"
 MICROBATCH="${MICROBATCH:-256}"
@@ -61,37 +62,30 @@ exec "${TORCHRUN}" \
   --ppo-epochs "${PPO_EPOCHS}" \
   --total-steps "${TOTAL_STEPS}" \
   --optimizer muon \
-  --schedule-mode adaptive \
-  --adaptive-start-phase P1_EXPLORE \
-  --batch-stages "131072,262144" \
-  --lr-stages "4e-5,2e-5" \
+  --schedule-mode wsd \
+  --batch-stages "262144" \
+  --lr-stages "1.0e-5" \
   --min-lr 1.0e-6 \
+  --cooldown-steps "${COOLDOWN_STEPS}" \
   --lr-warmup-updates 15 \
-  --plateau-patience 4 \
-  --plateau-min-delta 0.004 \
-  --plateau-min-steps 150000000 \
-  --hard-seed-prob 0.30 \
-  --hard-seed-unlock-wr 0.80 \
-  --hard-seed-retries 2 \
-  --dense-reward-shaping \
-  --dense-reward-unlock-wr 0.0 \
-  --alpha-mile-start 0.20 \
-  --alpha-mile-steps 400000000 \
+  --hard-seed-prob 0.0 \
+  --alpha-mile-start 0.0 \
   --alpha-mile-min 0.0 \
   --alpha-mile-warmup-updates 0 \
-  --combat-practice-prob 0.25 \
+  --combat-practice-prob 0.15 \
   --lethal-assist-prob 0.0 \
   --priv-dropout 0.50 \
-  --ent-coef-combat 0.0020 \
-  --ent-coef-macro 0.0035 \
-  --macro-pg-weight 1.5 \
-  --ema-decay 0.999 \
+  --ent-coef-combat 0.0005 \
+  --ent-coef-macro 0.0015 \
+  --ent-min-scale 0.20 \
+  --macro-pg-weight 1.0 \
+  --ema-decay 0.998 \
   --eval-ema \
-  --eval-every-updates 25 \
+  --eval-every-updates 30 \
   --eval-episodes 1024 \
   --eval-envs 64 \
   --eval-seed 990001 \
-  --save-every-updates 25 \
+  --save-every-updates 30 \
   --log-every-updates 5 \
   --bf16 \
   --compile \
