@@ -318,6 +318,12 @@ def main() -> None:
     p.add_argument("--min-lr", type=float, default=1e-5)
     p.add_argument("--cooldown-steps", type=int, default=0, help="Final cosine cooldown steps for --schedule-mode wsd")
     p.add_argument("--lr-warmup-updates", type=int, default=15)
+    p.add_argument(
+        "--critic-warmup-updates",
+        type=int,
+        default=0,
+        help="Freeze backbone+policy for first K updates (only update critic heads) to eliminate SFT/Distill->PPO critic shock.",
+    )
     p.add_argument("--plateau-patience", type=int, default=6)
     p.add_argument("--plateau-min-delta", type=float, default=0.005)
     p.add_argument("--plateau-min-steps", type=int, default=500_000_000)
@@ -665,8 +671,9 @@ def main() -> None:
                 f"[WARN] --init-ckpt {init_path} has no 'character' tag; proceeding with --character={args.character!r}.",
                 flush=True,
             )
-        model.load_state_dict(strip_state_dict_prefix(ckpt["model"]))
-        ema_model.load_state_dict(strip_state_dict_prefix(ckpt.get("ema_model", ckpt["model"])))
+        init_sd = strip_state_dict_prefix(ckpt.get("ema_model", ckpt["model"]))
+        model.load_state_dict(init_sd)
+        ema_model.load_state_dict(init_sd)
         if args.init_macro_logit_scale != 1.0:
             s_m = float(args.init_macro_logit_scale)
             with torch.no_grad():
@@ -687,7 +694,7 @@ def main() -> None:
                 c_out.bias.mul_(s_c)
                 ec_out.weight.mul_(s_c)
                 ec_out.bias.mul_(s_c)
-        ema_steps = max(500, int(ckpt.get("ema_steps", 500)))
+        ema_steps = max(5000, int(ckpt.get("ema_steps", 5000)))
         if "pool_wr" in ckpt:
             pool_wr = np.asarray(ckpt["pool_wr"], dtype=np.float64)
         if rank == 0:
@@ -2232,11 +2239,25 @@ def main() -> None:
                         acc_stats.add_(mb_stats)
                         n_mb += 1
 
+                is_critic_warmup = (args.critic_warmup_updates > 0 and upd <= args.critic_warmup_updates)
+                if is_critic_warmup:
+                    for raw_nm, prm in ddp_model.named_parameters():
+                        nm = raw_nm.replace("module.", "").replace("_orig_mod.", "")
+                        if not nm.startswith(("v_win_head.", "v_mile_head.", "v_combat_head.", "aux_hp_head.", "priv_enc.")):
+                            prm.grad = None
                 nn.utils.clip_grad_norm_(ddp_model.parameters(), args.max_grad_norm)
                 optimizer.step()
-                ema_steps += 1
-                eff_ema_decay = min(args.ema_decay, float(ema_steps) / float(ema_steps + 10))
-                update_ema(ema_model, ddp_model, decay=eff_ema_decay)
+                if is_critic_warmup:
+                    # Keep EMA policy/backbone bit-exact while syncing warmed-up critic heads
+                    with torch.no_grad():
+                        src_sd = orig_model.state_dict()
+                        for k_e, p_e in ema_model.named_parameters():
+                            if k_e.startswith(("v_win_head.", "v_mile_head.", "v_combat_head.", "aux_hp_head.", "priv_enc.")):
+                                p_e.copy_(src_sd[k_e])
+                else:
+                    ema_steps += 1
+                    eff_ema_decay = min(args.ema_decay, float(ema_steps) / float(ema_steps + 10))
+                    update_ema(ema_model, ddp_model, decay=eff_ema_decay)
 
         if device.type == "cuda":
             torch.cuda.synchronize()
