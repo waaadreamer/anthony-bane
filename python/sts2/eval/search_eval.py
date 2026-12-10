@@ -357,7 +357,10 @@ class SearchEvaluatorV3:
         self.model, self.ckpt = load_v3_checkpoint(Path(ckpt_path), device, use_ema=use_ema)
         self.use_ema = use_ema
         self.weight_key = "ema_model" if (use_ema and "ema_model" in self.ckpt) else "model"
-        self.map_dag_v32 = bool((self.ckpt.get("args") or {}).get("map_dag_v32", False))
+        ckpt_args = self.ckpt.get("args") or {}
+        is_v4_arch = bool(getattr(self.model.cfg, "use_full_entity_seq", False))
+        self.map_dag_v32 = bool(ckpt_args.get("map_dag_v32", is_v4_arch))
+        self.allow_cross_class = bool(ckpt_args.get("allow_cross_class", is_v4_arch))
 
     @torch.no_grad()
     def _forward_obs_impl(
@@ -526,6 +529,8 @@ class SearchEvaluatorV3:
         eff_w_hp = spec.eff_w_hp
 
         vec = lib.s3_vec_create(n_envs, seeds[0], ascension)
+        if self.allow_cross_class and hasattr(lib, "s3_vec_set_allow_cross_class"):
+            lib.s3_vec_set_allow_cross_class(vec, 1)
         if character != "ironclad":
             if character not in CHARACTER_MODE_MAP:
                 raise ValueError(f"Unknown character {character!r}; expected one of {tuple(CHARACTER_MODE_MAP)}")

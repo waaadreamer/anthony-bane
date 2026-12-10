@@ -682,6 +682,7 @@ struct SearchVecEnvV3 {
     uint8_t ascension = 10;
     uint8_t character_mode = 0; // 0=Ironclad, 1=Silent, 2=Mixed(IC+Sil), 3=Fool, 4=MixedAll(6-char), 5=Necrobinder, 6=Regent, 7=Defect
     uint8_t map_dag_v32 = 0;    // v3.2 zero-ABI Map DAG risk DP features toggle
+    uint8_t allow_cross_class = 0; // v4.0 unlock cross-class relics/events/cards
 
     // Search engine state
     SearchConfigV3 scfg;

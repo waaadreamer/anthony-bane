@@ -102,7 +102,7 @@ STS2_API void s3_vec_reset_all(SearchVecEnvV3* v, uint64_t base_seed) {
     get_search_v3_pool().parallel_for(n, 32, [&](int s0, int e0) {
         for (int i = s0; i < e0; ++i) {
             const uint64_t rseed = Rng::splitmix64(v->seeds[i]);
-            run_reset(v->envs[i], rseed, v->ascension, 0.0f, resolve_s3_character(v->character_mode, rseed));
+            run_reset(v->envs[i], rseed, v->ascension, 0.0f, resolve_s3_character(v->character_mode, rseed), v->allow_cross_class != 0);
             v->combat_start_valid[i] = 0;
             v->fail_staged[i] = 0;
         }
@@ -117,7 +117,7 @@ STS2_API void s3_vec_set_character(SearchVecEnvV3* v, int32_t character_mode) {
     get_search_v3_pool().parallel_for(n, 32, [&](int s0, int e0) {
         for (int i = s0; i < e0; ++i) {
             const uint64_t rseed = Rng::splitmix64(v->seeds[i]);
-            run_reset(v->envs[i], rseed, v->ascension, 0.0f, resolve_s3_character(v->character_mode, rseed));
+            run_reset(v->envs[i], rseed, v->ascension, 0.0f, resolve_s3_character(v->character_mode, rseed), v->allow_cross_class != 0);
             v->combat_start_valid[i] = 0;
             v->fail_staged[i] = 0;
         }
@@ -133,6 +133,11 @@ STS2_API void s3_vec_set_fail_harvest(SearchVecEnvV3* v, int32_t enable) {
 STS2_API void s3_vec_set_map_dag_v32(SearchVecEnvV3* v, int32_t enable) {
     if (!v) return;
     v->map_dag_v32 = enable ? 1 : 0;
+}
+
+STS2_API void s3_vec_set_allow_cross_class(SearchVecEnvV3* v, int32_t enable) {
+    if (!v) return;
+    v->allow_cross_class = enable ? 1 : 0;
 }
 
 // Strict No-S/L public root observation encoding (NEVER emits priv_* for true world!)
