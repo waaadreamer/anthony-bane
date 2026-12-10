@@ -93,6 +93,14 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--mcts-env-frac", type=float, default=0.50)
     p.add_argument("--mcts-worlds", type=int, default=8)
     p.add_argument("--mcts-sims", type=int, default=8)
+    p.add_argument("--mcts-use-lethal", action="store_true", help="Enable C++ LethalSolver inside MCTS teacher (exact L4_vwin)")
+    p.add_argument("--mcts-sharp-alpha", type=float, default=0.0, help="Blend alpha*one_hot(best_c) + (1-alpha)*visits for MCTS target policy")
+    p.add_argument("--mcts-kl-weight", type=float, default=1.0, help="Relative KL loss weight on MCTS-searched steps vs non-searched anchor steps")
+    p.add_argument("--vw-coef", type=float, default=0.5)
+    p.add_argument("--vm-coef", type=float, default=0.5)
+    p.add_argument("--vc-coef", type=float, default=0.5)
+    p.add_argument("--hp-coef", type=float, default=0.25)
+    p.add_argument("--init-ckpt", type=str, default="", help="Optional v4 checkpoint to warm-start student+EMA (and default unified self-teacher if --teacher-map is empty)")
     p.add_argument("--ascension", type=int, default=10)
     p.add_argument("--bf16", action="store_true")
     p.add_argument("--compile", action="store_true")
@@ -138,7 +146,7 @@ def _load_teacher(ckpt_path: str, device: torch.device) -> tuple[E2Ev3EntityTran
     model.load_state_dict(sd, strict=True)
     for p in model.parameters():
         p.requires_grad_(False)
-    teacher_map_dag = bool((raw.get("args") or {}).get("map_dag_v32", False))
+    teacher_map_dag = bool((raw.get("args") or {}).get("map_dag_v32", False) or cfg.use_full_entity_seq)
     return model, teacher_map_dag
 
 
@@ -189,6 +197,7 @@ def _distill_loss_with_stats(
     cand_mask: torch.Tensor,
     is_macro: torch.Tensor,
     is_prac: torch.Tensor,
+    was_mcts: torch.Tensor,
     pi_target: torch.Tensor,
     t_win: torch.Tensor,
     t_mile: torch.Tensor,
@@ -201,7 +210,12 @@ def _distill_loss_with_stats(
     combat_min: float,
     combat_max: float,
     combat_bins: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    mcts_kl_weight: float,
+    vw_coef: float,
+    vm_coef: float,
+    vc_coef: float,
+    hp_coef: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     # Exact masked KL(pi_target || pi_student)
     lg = logits.float().masked_fill(cand_mask == 0, -1e9)
     log_p = F.log_softmax(lg, dim=-1)
@@ -214,14 +228,18 @@ def _distill_loss_with_stats(
     macro_f = is_macro.ne(0).float()
     combat_f = 1.0 - macro_f
     full_f = 1.0 - is_prac.float()
+    mcts_f = was_mcts.ne(0).float()
 
-    kl_loss = kl_per.mean()
+    w_kl = torch.where(was_mcts.ne(0), torch.full_like(kl_per, float(mcts_kl_weight)), torch.ones_like(kl_per))
+    kl_loss = (kl_per * w_kl).sum() / w_kl.sum().clamp(min=1.0)
     kl_c = (kl_per * combat_f).sum() / combat_f.sum().clamp(min=1.0)
     kl_m = (kl_per * macro_f).sum() / macro_f.sum().clamp(min=1.0)
+    kl_mcts = (kl_per * mcts_f).sum() / mcts_f.sum().clamp(min=1.0)
 
     agree = (lg.argmax(dim=-1) == pt.argmax(dim=-1)).float()
     acc_c = (agree * combat_f).sum() / combat_f.sum().clamp(min=1.0)
     acc_m = (agree * macro_f).sum() / macro_f.sum().clamp(min=1.0)
+    acc_mcts = (agree * mcts_f).sum() / mcts_f.sum().clamp(min=1.0)
 
     vw_loss = (F.binary_cross_entropy_with_logits(vw_l.float(), t_win.float().clamp(0.0, 1.0), reduction="none") * full_f).sum() / full_f.sum().clamp(min=1.0)
     vm_loss = (twohot_ce_loss(vm_l, t_mile, mile_min, mile_max, mile_bins) * full_f).sum() / full_f.sum().clamp(min=1.0)
@@ -229,8 +247,8 @@ def _distill_loss_with_stats(
     hp_m = has_hp.float() * combat_f
     hp_loss = (F.binary_cross_entropy_with_logits(hp_l.float(), t_hp.float().clamp(0.0, 1.0), reduction="none") * hp_m).sum() / hp_m.sum().clamp(min=1.0)
 
-    total = kl_loss + 0.5 * vw_loss + 0.5 * vm_loss + 0.5 * vc_loss + 0.25 * hp_loss
-    return total, kl_c.detach(), kl_m.detach(), acc_c.detach(), acc_m.detach(), vw_loss.detach(), vm_loss.detach(), vc_loss.detach()
+    total = kl_loss + float(vw_coef) * vw_loss + float(vm_coef) * vm_loss + float(vc_coef) * vc_loss + float(hp_coef) * hp_loss
+    return total, kl_c.detach(), kl_m.detach(), kl_mcts.detach(), acc_c.detach(), acc_m.detach(), acc_mcts.detach(), vw_loss.detach(), vm_loss.detach(), vc_loss.detach()
 
 
 def main() -> None:
@@ -242,9 +260,24 @@ def main() -> None:
     np.random.seed(args.seed + rank * 1009)
 
     chars = [c.strip().lower() for c in args.characters.split(",") if c.strip()]
-    my_char = chars[rank % len(chars)]
-    teacher_map = _parse_teacher_map(args.teacher_map)
-    my_teacher_path = teacher_map[my_char]
+    if args.init_ckpt.strip() and not args.teacher_map.strip():
+        # Self-distillation: unified v4 checkpoint serves as frozen teacher for all 6 characters
+        teacher_map = {c: args.init_ckpt.strip() for c in chars}
+    else:
+        teacher_map = _parse_teacher_map(args.teacher_map)
+
+    unified_teacher = (len({teacher_map[c] for c in chars}) == 1)
+    n_c = len(chars)
+    rem = world % n_c
+    if unified_teacher and rem != 0 and rank >= (world - rem):
+        train_char = "mixed_all"
+        # Assign remainder eval ranks to hardest chars (necrobinder/fool) matching ppo.py
+        eval_char = chars[max(0, n_c - rem + (rank - (world - rem)))]
+    else:
+        train_char = chars[rank % n_c]
+        eval_char = train_char
+    my_char = eval_char
+    my_teacher_path = teacher_map[eval_char]
 
     save_dir = Path(args.save_dir)
     if rank == 0:
@@ -286,6 +319,14 @@ def main() -> None:
         start_update = int(ckpt_loaded.get("update", 0))
         global_steps = int(ckpt_loaded.get("global_steps", 0))
         best_mean_wr = float(ckpt_loaded.get("best_mean_wr", -1.0))
+    elif args.init_ckpt.strip():
+        init_raw = torch.load(args.init_ckpt.strip(), map_location=device, weights_only=False)
+        init_key = "ema_model" if ("ema_model" in init_raw and isinstance(init_raw["ema_model"], dict)) else "model"
+        init_sd = strip_state_dict_prefix(init_raw[init_key])
+        model.load_state_dict(init_sd, strict=True)
+        ema_model.load_state_dict(init_sd, strict=True)
+        if rank == 0:
+            print(f"[v4 Distill Init-Ckpt] Warm-started student+EMA from {args.init_ckpt.strip()} ({init_key})", flush=True)
 
     orig_model = model
     if args.compile and device.type == "cuda":
@@ -336,7 +377,7 @@ def main() -> None:
         n_envs=args.n_envs,
         seed=args.seed + rank * 100_003,
         ascension=args.ascension,
-        character=my_char,
+        character=train_char,
         emit_priv=cfg.use_priv_critic,
     )
     env.set_map_dag_v32(True)
@@ -349,7 +390,7 @@ def main() -> None:
         n_envs=args.eval_envs,
         seed=args.eval_seed + rank * 7919,
         ascension=args.ascension,
-        character=my_char,
+        character=eval_char,
         emit_priv=False,
     )
     eval_env.set_map_dag_v32(True)
@@ -365,9 +406,12 @@ def main() -> None:
             max_envs=args.n_envs,
             n_worlds=args.mcts_worlds,
             sims_per_world=args.mcts_sims,
-            sharp_alpha=0.0,
+            sharp_alpha=float(args.mcts_sharp_alpha),
             trigger=args.mcts_trigger,
             env_frac=args.mcts_env_frac,
+            use_lethal=1 if args.mcts_use_lethal else 0,
+            map_dag_v32=True,
+            allow_cross_class=bool(args.allow_cross_class),
             use_compile=args.compile,
             use_cudagraph=True,
         )
@@ -422,6 +466,7 @@ def main() -> None:
         "dones": torch.empty((T, N), dtype=torch.uint8, device=device),
         "cbt_done": torch.empty((T, N), dtype=torch.uint8, device=device),
         "was_prac": torch.empty((T, N), dtype=torch.uint8, device=device),
+        "was_mcts": torch.empty((T, N), dtype=torch.uint8, device=device),
         "post_hp": torch.empty((T, N), dtype=torch.float32, device=device),
     }
     if cfg.use_priv_critic:
@@ -566,6 +611,9 @@ def main() -> None:
         cpu_payload = _to_cpu_obj(payload)
         save_q.put((dst_path, alias_path, cpu_payload))
 
+    if start_update == 0 and args.init_ckpt.strip() and args.eval_every_updates > 0:
+        best_mean_wr = _run_multi_char_eval(0)
+
     t_start = time.perf_counter()
     start_global_steps = global_steps
     upd = start_update
@@ -598,6 +646,7 @@ def main() -> None:
             acts_gpu = torch.multinomial(pi_t.clamp(min=1e-8), num_samples=1).squeeze(-1)
             acts_cpu = acts_gpu.to("cpu", dtype=torch.int32)
 
+            buf["was_mcts"][step].zero_()
             if mcts_helper is not None:
                 top1_np = pi_t.max(dim=-1).values.detach().cpu().numpy()
                 s_loc, _, s_pi, ns, nf = mcts_helper.override_step(
@@ -608,6 +657,7 @@ def main() -> None:
                 if ns > 0:
                     s_loc_g = torch.from_numpy(s_loc).to(device=device, dtype=torch.long)
                     pi_t[s_loc_g] = s_pi[:ns].to(device=device, dtype=torch.float32)
+                    buf["was_mcts"][step][s_loc_g] = 1
 
             # Store obs + targets in compact GPU buffer
             for k in obs_keys:
@@ -680,7 +730,7 @@ def main() -> None:
         n_opt_steps = max(1, B_flat // per_rank_opt_b)
         accum_steps = max(1, per_rank_opt_b // args.microbatch_size)
 
-        stat_vec = torch.zeros(7, dtype=torch.float64, device=device)
+        stat_vec = torch.zeros(9, dtype=torch.float64, device=device)
         n_mb_tot = 0
 
         for os_i in range(n_opt_steps):
@@ -741,16 +791,19 @@ def main() -> None:
                             mb_cm, mb_cs, mb_cd, mb_csem, mb_cf, mb_im,
                             mb_pg, mb_pt, mb_pe, mb_pf, mb_hp_bit,
                         )
-                    loss, klc, klm, accc, accm, lvw, lvm, lvc = loss_fn(
+                    loss, klc, klm, klmcts, accc, accm, accmcts, lvw, lvm, lvc = loss_fn(
                         lg, vw_l, vm_l, vc_l, hp_l,
                         mb_cm, mb_im, buf["was_prac"].view(B_flat)[idx],
+                        buf["was_mcts"].view(B_flat)[idx],
                         buf["pi_target"].view(B_flat, env.max_cands)[idx],
                         f_t_win[idx], f_t_mile[idx], f_t_cbt[idx], f_t_hp[idx], f_has_hp[idx],
                         cfg.mile_min, cfg.mile_max, cfg.mile_bins,
                         cfg.combat_min, cfg.combat_max, cfg.combat_bins,
+                        float(args.mcts_kl_weight),
+                        float(args.vw_coef), float(args.vm_coef), float(args.vc_coef), float(args.hp_coef),
                     )
                     (loss / float(accum_steps)).backward()
-                stat_vec += torch.stack([klc, klm, accc, accm, lvw, lvm, lvc]).double()
+                stat_vec += torch.stack([klc, klm, klmcts, accc, accm, accmcts, lvw, lvm, lvc]).double()
                 n_mb_tot += 1
 
             nn.utils.clip_grad_norm_(ddp_model.parameters(), args.max_grad_norm)
@@ -763,11 +816,11 @@ def main() -> None:
         is_last = global_steps >= args.total_steps
         if rank == 0 and (upd % args.log_every_updates == 0 or upd == start_update + 1 or is_last):
             inv_mb = 1.0 / max(1, n_mb_tot)
-            stat_kl_c, stat_kl_m, stat_acc_c, stat_acc_m, stat_vw, stat_vm, stat_vc = (stat_vec * inv_mb).cpu().tolist()
+            stat_kl_c, stat_kl_m, stat_kl_mcts, stat_acc_c, stat_acc_m, stat_acc_mcts, stat_vw, stat_vm, stat_vc = (stat_vec * inv_mb).cpu().tolist()
             sps = (global_steps - start_global_steps) / max(1e-6, time.perf_counter() - t_start)
             inst_sps = steps_per_rollout_global / max(1e-6, t_roll + t_opt)
             vram_gb = (torch.cuda.max_memory_allocated(device) / (1024**3)) if device.type == "cuda" else 0.0
-            mcts_str = f" mcts=({mcts_searches}s/{mcts_flips}f)" if args.mcts_rollout else ""
+            mcts_str = f" mcts=({mcts_searches}s/{mcts_flips}f kl={stat_kl_mcts:.3f} acc={stat_acc_mcts*100:.1f}%)" if args.mcts_rollout else ""
             print(
                 f"[v4 S1 Upd {upd:5d}] steps={global_steps:,}/{args.total_steps:,} sps={sps:,.0f}(inst={inst_sps:,.0f}) "
                 f"(roll={t_roll:.2f}s opt={t_opt:.2f}s vram={vram_gb:.1f}G) | "
@@ -787,8 +840,10 @@ def main() -> None:
                     "eff_global_batch": args.global_batch_size,
                     "kl_combat": round(stat_kl_c, 5),
                     "kl_macro": round(stat_kl_m, 5),
+                    "kl_mcts": round(stat_kl_mcts, 5),
                     "acc_combat": round(stat_acc_c, 4),
                     "acc_macro": round(stat_acc_m, 4),
+                    "acc_mcts": round(stat_acc_mcts, 4),
                     "v_win_loss": round(stat_vw, 5),
                     "v_mile_loss": round(stat_vm, 5),
                     "v_combat_loss": round(stat_vc, 5),

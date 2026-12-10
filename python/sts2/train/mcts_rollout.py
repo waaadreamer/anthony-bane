@@ -138,6 +138,9 @@ class DirectMctsRolloutHelper:
         elite_p_thresh: float = 0.90,
         boss_p_cap: float = 0.995,
         env_frac: float = 1.0,
+        use_lethal: int = 0,
+        map_dag_v32: bool = False,
+        allow_cross_class: bool = False,
         use_compile: bool = True,
         use_cudagraph: bool = True,
         use_pingpong: bool = False,
@@ -175,12 +178,16 @@ class DirectMctsRolloutHelper:
 
         self.max_leaf_cap = self.max_envs * self.n_worlds
         self.sv = self.lib.s3_vec_create(1, 12345, 10)
-        # Exact L4_vwin_noleth configuration
+        if map_dag_v32 and hasattr(self.lib, "s3_vec_set_map_dag_v32"):
+            self.lib.s3_vec_set_map_dag_v32(self.sv, 1)
+        if allow_cross_class and hasattr(self.lib, "s3_vec_set_allow_cross_class"):
+            self.lib.s3_vec_set_allow_cross_class(self.sv, 1)
+        # Exact L4_vwin configuration (optional LethalSolver via use_lethal)
         self.lib.s3_search_configure(
             self.sv, self.n_worlds, self.sims_per_world,
             1.0, 0.15, 0.20, 0.05, 1, 1.25, 0.0, 0.0, 0.9995, 2, 0.005,
         )
-        self.lib.s3_search_configure_hybrid(self.sv, 1, 0, 1, 0.0, 0, 384, 8)
+        self.lib.s3_search_configure_hybrid(self.sv, 1, int(use_lethal), 1, 0.0, 0, 384, 8)
         self.lib.s3_search_configure_hp_tiebreak(self.sv, 0.0, 0.015, 0.60)
         self.lib.s3_search_reset_stats(self.sv)
 
