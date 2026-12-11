@@ -163,7 +163,7 @@ inline int32_t solve_deterministic_lethal_1turn(
     bool any_playable = false;
     bool has_feed_in_hand = false;
     bool has_hunt_in_hand = false;
-    bool has_showoff_in_hand = false;
+    bool has_showoff_in_hand = (root.player.showoff_count > 0);
     bool has_hog_in_hand = false;
     bool has_goopy_in_hand = false;
     bool has_grimoire_in_hand = false;

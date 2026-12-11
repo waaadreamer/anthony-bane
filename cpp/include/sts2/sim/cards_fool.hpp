@@ -51,17 +51,16 @@ static constexpr CardId kAllTarotCards[22] = {
 };
 static constexpr int kNumTarotCards = 22;
 
-// Generatable in-combat Fool Attacks (33 cards: 12 Common + 14 Uncommon + 7 Rare; excludes Basic & Ancient!)
+// Generatable in-combat Fool Attacks (32 cards: 12 Common + 13 Uncommon + 7 Rare; excludes Basic & Ancient!)
 static constexpr CardId kFoolAttackCards[] = {
     CardId::ANGUISH,          CardId::ARROW_STAB,       CardId::BLOSSOM_SHOT,     CardId::BOW_SMACK,
     CardId::CODA,             CardId::DISLIKE_YOU,      CardId::EPIC_RETRIEVAL,   CardId::HEAVY_SHOT,
     CardId::HOBBLING_SHOT,    CardId::KI_HOP,           CardId::KI_WHIP,          CardId::MELODIC_SHOT,
     CardId::MOURNING_BLOW,    CardId::NAIL,             CardId::PUNCH_OF_JOY,     CardId::QUICK_SHOT,
     CardId::RAIN_SHOT,        CardId::REPEAT_SHOT,      CardId::RHYTHM_STRIKE,    CardId::SKY_SHOT,
-    CardId::SORROWFUL_STRIKE, CardId::STEADY_CADENCE,   CardId::TIMBER,           CardId::TRICK_SHOT,
-    CardId::TWIN_SHOT,        CardId::WAH_BLAST,        CardId::WAH_CHO,          CardId::WAH_CHO_KI,
-    CardId::WAH_HAMMER,       CardId::WAH_KI,           CardId::WAH_SYMPHONY,     CardId::WAH_SWEEP,
-    CardId::WAH_TOUCH,
+    CardId::SORROWFUL_STRIKE, CardId::TIMBER,           CardId::TRICK_SHOT,       CardId::TWIN_SHOT,
+    CardId::WAH_BLAST,        CardId::WAH_CHO,          CardId::WAH_CHO_KI,       CardId::WAH_HAMMER,
+    CardId::WAH_KI,           CardId::WAH_SYMPHONY,     CardId::WAH_SWEEP,        CardId::WAH_TOUCH,
 };
 static constexpr int kNumFoolAttacks = static_cast<int>(sizeof(kFoolAttackCards) / sizeof(kFoolAttackCards[0]));
 
@@ -75,7 +74,7 @@ static constexpr CardId kFoolPowerCards[] = {
 };
 static constexpr int kNumFoolPowers = static_cast<int>(sizeof(kFoolPowerCards) / sizeof(kFoolPowerCards[0]));
 
-// Generatable in-combat Fool Skills (30 cards: 8 Common + 13 Uncommon + 9 Rare; excludes Basic DefendFool!)
+// Generatable in-combat Fool Skills (31 cards: 8 Common + 14 Uncommon + 9 Rare; excludes Basic DefendFool!)
 static constexpr CardId kFoolSkillCards[] = {
     CardId::BLOT_OUT_THE_SKY, CardId::BOUNCE,           CardId::BRACE,            CardId::BRIGHTEN_UP,
     CardId::CHO_BARBS,        CardId::CHO_CHORUS,       CardId::CHO_FIRM,         CardId::CHO_KI,
@@ -83,8 +82,8 @@ static constexpr CardId kFoolSkillCards[] = {
     CardId::FLORESCENCE,      CardId::GROWTH,           CardId::HARMONIC_SHIELD,  CardId::JEST,
     CardId::KI_CHANT,         CardId::KI_REST,          CardId::KI_VERSE,         CardId::LOCKED_IN,
     CardId::NOCK,             CardId::OPTIMISM,         CardId::QUIETUS,          CardId::RECALL,
-    CardId::RUMMAGE,          CardId::SHOW_OFF,         CardId::UPROOT,           CardId::VITRIOL,
-    CardId::WHISTLING_ARROWS, CardId::WREST,
+    CardId::RUMMAGE,          CardId::SHOW_OFF,         CardId::STEADY_CADENCE,   CardId::UPROOT,
+    CardId::VITRIOL,          CardId::WHISTLING_ARROWS, CardId::WREST,
 };
 static constexpr int kNumFoolSkills = static_cast<int>(sizeof(kFoolSkillCards) / sizeof(kFoolSkillCards[0]));
 
@@ -132,13 +131,14 @@ static constexpr CardId kFoolMelodyCards[19] = {
 };
 static constexpr int kNumFoolMelody = 19;
 
-// 0-cost non-X generatable Fool cards (12 cards, for Jackpot generation)
-static constexpr CardId kFoolZeroCostCards[12] = {
-    CardId::ENCORE,           CardId::MOURNING_BLOW,    CardId::NOCK,             CardId::QUICK_SHOT,
-    CardId::RECALL,           CardId::RHYTHM_STRIKE,    CardId::SHOW_OFF,         CardId::UPROOT,
-    CardId::VITRIOL,          CardId::WAH_CHO,          CardId::WHISTLING_ARROWS, CardId::WREST,
+// 0-cost non-X generatable Fool cards (15 cards, for Jackpot generation — STS2 v0.115.0)
+static constexpr CardId kFoolZeroCostCards[15] = {
+    CardId::ENCORE,           CardId::LOCKED_IN,        CardId::MOURNING_BLOW,    CardId::NOCK,
+    CardId::QUICK_SHOT,       CardId::RECALL,           CardId::RHYTHM_STRIKE,    CardId::SHOW_OFF,
+    CardId::STEADY_CADENCE,   CardId::UPROOT,           CardId::VIOLENT_CHORD,    CardId::VITRIOL,
+    CardId::WAH_CHO,          CardId::WHISTLING_ARROWS, CardId::WREST,
 };
-static constexpr int kNumFoolZeroCost = 12;
+static constexpr int kNumFoolZeroCost = 15;
 
 // Draftable Fool cards by rarity (20 Common, 35 Uncommon, 25 Rare)
 static constexpr CardId kDraftFoolCommon[20] = {
@@ -182,13 +182,13 @@ static constexpr CardId kFoolAtkCommon[12] = {
 };
 static constexpr int kNum_kFoolAtkCommon = 12;
 
-static constexpr CardId kFoolAtkUncommon[14] = {
+static constexpr CardId kFoolAtkUncommon[13] = {
     CardId::ANGUISH,          CardId::BLOSSOM_SHOT,     CardId::DISLIKE_YOU,      CardId::EPIC_RETRIEVAL,
     CardId::HEAVY_SHOT,       CardId::HOBBLING_SHOT,    CardId::PUNCH_OF_JOY,     CardId::RHYTHM_STRIKE,
-    CardId::STEADY_CADENCE,   CardId::TIMBER,           CardId::TRICK_SHOT,       CardId::WAH_BLAST,
-    CardId::WAH_CHO,          CardId::WAH_KI,
+    CardId::TIMBER,           CardId::TRICK_SHOT,       CardId::WAH_BLAST,        CardId::WAH_CHO,
+    CardId::WAH_KI,
 };
-static constexpr int kNum_kFoolAtkUncommon = 14;
+static constexpr int kNum_kFoolAtkUncommon = 13;
 
 static constexpr CardId kFoolAtkRare[7] = {
     CardId::CODA,             CardId::MELODIC_SHOT,     CardId::NAIL,             CardId::REPEAT_SHOT,
@@ -202,13 +202,13 @@ static constexpr CardId kFoolSklCommon[8] = {
 };
 static constexpr int kNum_kFoolSklCommon = 8;
 
-static constexpr CardId kFoolSklUncommon[13] = {
+static constexpr CardId kFoolSklUncommon[14] = {
     CardId::BLOT_OUT_THE_SKY, CardId::BRACE,            CardId::CHO_KI,           CardId::CHO_LIMBS,
     CardId::GROWTH,           CardId::HARMONIC_SHIELD,  CardId::KI_REST,          CardId::LOCKED_IN,
-    CardId::RUMMAGE,          CardId::UPROOT,           CardId::VITRIOL,          CardId::WHISTLING_ARROWS,
-    CardId::WREST,
+    CardId::RUMMAGE,          CardId::STEADY_CADENCE,   CardId::UPROOT,           CardId::VITRIOL,
+    CardId::WHISTLING_ARROWS, CardId::WREST,
 };
-static constexpr int kNum_kFoolSklUncommon = 13;
+static constexpr int kNum_kFoolSklUncommon = 14;
 
 static constexpr CardId kFoolSklRare[9] = {
     CardId::BOUNCE,           CardId::BRIGHTEN_UP,      CardId::CHO_CHORUS,       CardId::ENCORE,

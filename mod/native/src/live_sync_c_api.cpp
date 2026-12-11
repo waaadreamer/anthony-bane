@@ -1502,6 +1502,32 @@ STS2_API void e2e_v3_set_fool_extra(RunState* r, const LiveFoolExtra* f) {
     p.wah_started_turn    = f->wah_started_turn;
     p.cho_started_turn    = f->cho_started_turn;
     p.ki_started_turn     = f->ki_started_turn;
+    p.melody_reset_epoch  = 0;
+    p.lullaby_paid_mask   = (f->fool_turn_flags & FTF_LULLABY_PROCCD) ? uint16_t(1u) : uint16_t(0u);
+    p.baton_paid_mask     = (f->fool_turn_flags & FTF_BATON_PROCCD)   ? uint16_t(1u) : uint16_t(0u);
+    p.in_arrow_shot_attack = 0;
+    // v0.115.0: ShowOffPower persists across turns -> reconstruct fallback ShowOffSlot(s) when synced active!
+    {
+        const int16_t so_amt = p.powers.get(PowerId::SHOW_OFF_POWER);
+        if (so_amt > 0 && p.showoff_count == 0) {
+            auto scan_pile = [&](const auto& pile) {
+                for (int i = 0; i < pile.count && p.showoff_count < MAX_SHOWOFF_SLOTS; ++i) {
+                    if (pile.cards[i].id == CardId::SHOW_OFF) {
+                        const uint8_t inc = (pile.cards[i].flags & CF_UPGRADED) ? uint8_t(4) : uint8_t(3);
+                        p.showoff_slots[p.showoff_count++] = ShowOffSlot{pile.cards[i].sort_key, pile.cards[i].deck_slot, inc};
+                        return true;
+                    }
+                }
+                return false;
+            };
+            if (!scan_pile(p.exhaust) && !scan_pile(p.discard) && !scan_pile(p.hand)) {
+                scan_pile(p.draw);
+            }
+            if (p.showoff_count == 0) {
+                p.showoff_slots[p.showoff_count++] = ShowOffSlot{0, 0xFF, static_cast<uint8_t>(std::clamp<int>(so_amt, 1, 255))};
+            }
+        }
+    }
     p.first_wah_ordinal   = (f->wah_started_turn > 0) ? uint16_t(0xFFFF) : uint16_t(0);
     p.first_cho_ordinal   = (f->cho_started_turn > 0) ? uint16_t(0xFFFF) : uint16_t(0);
     p.first_ki_ordinal    = (f->ki_started_turn  > 0) ? uint16_t(0xFFFF) : uint16_t(0);

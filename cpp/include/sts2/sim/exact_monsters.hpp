@@ -755,18 +755,15 @@ inline bool exact_execute_enemy_move(CombatState& s, int enemy_idx) noexcept {
         }
         int32_t hp_before_atk = s.player.hp;
         int32_t osty_hp_before_atk = s.player.osty_hp;
-        int unblocked_hits = 0;
+        int player_unblocked_hits = 0;
         for (int h = 0; h < hits && s.player.hp > 0 && e.alive; ++h) {
             const int16_t e_doom = e.powers.get(PowerId::DOOM_POWER);
             const bool undying_half = ((s.player.necro_relic_mask & NRF_UNDYING_SIGIL) != 0) && (e_doom > 0) && (e.hp <= e_doom);
             int32_t dmg = calc_attack_damage(base_dmg, e.powers, s.player.powers, false, true, 0, back_atk, false, false, false, (s.player.silent_relic_mask & SRF_PAPER_KRANE) != 0, undying_half);
             int32_t hp_pre_hit = s.player.hp;
-            int32_t osty_pre_hit = s.player.osty_hp;
             deal_damage_to_player(s, dmg, false, true, &e, nullptr);
-            if (s.player.hp < hp_pre_hit || s.player.osty_hp < osty_pre_hit) {
-                unblocked_hits++;
-            }
             if (s.player.hp < hp_pre_hit) {
+                player_unblocked_hits++;
                 int16_t pc = e.powers.get(PowerId::PAPER_CUTS_POWER);
                 if (pc > 0 && s.player.max_hp > 1) {
                     s.player.max_hp = static_cast<int16_t>(std::max<int32_t>(1, s.player.max_hp - pc));
@@ -782,10 +779,10 @@ inline bool exact_execute_enemy_move(CombatState& s, int enemy_idx) noexcept {
         if (e.powers.get(PowerId::VIGOR_POWER) > 0) {
             e.powers.set(PowerId::VIGOR_POWER, 0);
         }
-        // SuckPower (FossilStalker): +amount STR per unblocked hit!
+        // SuckPower (FossilStalker, v0.115.0): +amount STR per unblocked hit to Player ONLY (not Osty/Wuppy)!
         int16_t suck = e.powers.get(PowerId::SUCK_POWER);
-        if (suck > 0 && unblocked_hits > 0 && e.alive) {
-            apply_power(e.powers, PowerId::STRENGTH_POWER, static_cast<int16_t>(suck * unblocked_hits));
+        if (suck > 0 && player_unblocked_hits > 0 && e.alive) {
+            apply_power(e.powers, PowerId::STRENGTH_POWER, static_cast<int16_t>(suck * player_unblocked_hits));
         }
         // ImbalancedPower (BowlbugRock): if attacks are fully blocked (0 HP lost by Player or Osty), sets off-balance!
         if (hits > 0 && e.alive && e.powers.get(PowerId::IMBALANCED_POWER) > 0 &&

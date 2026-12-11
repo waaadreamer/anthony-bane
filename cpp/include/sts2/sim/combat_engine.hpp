@@ -253,8 +253,9 @@ inline bool apply_power_ex(
         pm.add(pid, amount, skip_next_tick && is_debuff_power(pid));
         if (pid == PowerId::LULLABY_POWER && &pm == &s.player.powers && was_absent &&
             melodies_this_turn(s.player) >= 3) {
-            // LullabyPower.AfterApplied: no retroactive proc if Wah+Cho+Ki were already started this turn!
-            s.player.fool_turn_flags |= FTF_LULLABY_PROCCD;
+            // LullabyPower.AfterApplied (v0.115.0): suppress retroactive proc for CURRENT melody epoch only!
+            const uint8_t ep = std::min<uint8_t>(15, s.player.melody_reset_epoch);
+            s.player.lullaby_paid_mask |= static_cast<uint16_t>(1u << ep);
         } else if (pid == PowerId::SWORD_SAGE_POWER && &pm == &s.player.powers && amount > 0) {
             sync_sword_sage_replays(s, amount);
         } else if (pid == PowerId::VOID_FORM_POWER && &pm == &s.player.powers && amount > 0) {
@@ -896,7 +897,7 @@ inline bool deal_damage_to_enemy_ex(
             //    Per SteamEruptionPower.cs / Hook.ShouldOwnerDeathTriggerFatal: still counts as a Fatal kill!
             int16_t steam = e.powers.get(PowerId::STEAM_ERUPTION_POWER);
             if (steam > 0) {
-                trigger_showoff_on_fatal(s);
+                if (is_attack) trigger_showoff_on_fatal(s);
                 e.flags |= EF_ABOUT_TO_BLOW;
                 e.saved_steam_dmg = steam;
                 e.hp = 9999;
@@ -918,7 +919,7 @@ inline bool deal_damage_to_enemy_ex(
             // 2. TestSubject AdaptablePower: 1-turn untargetable RESPAWN_MOVE (Phase 1 100/111 -> Phase 2 200/212 -> Phase 3 300/313)!
             //    Per AdaptablePower.cs / Hook.ShouldOwnerDeathTriggerFatal: still counts as a Fatal kill!
             if (e.powers.get(PowerId::ADAPTABLE_POWER) > 0 && e.phase < 2) {
-                trigger_showoff_on_fatal(s);
+                if (is_attack) trigger_showoff_on_fatal(s);
                 e.alive = 0;
                 e.flags |= EF_REVIVING;
                 e.hp = 0;
@@ -1151,7 +1152,8 @@ inline bool deal_damage_to_enemy_ex(
                 s.player.energy = static_cast<int8_t>(std::min<int32_t>(99, s.player.energy + 1));
                 draw_cards(s, 1, false, 0);
             }
-            if (!was_minion) {
+            if (is_attack && illus == 0) {
+                // ShowOffPower.CountsAsKill (v0.115.0): excludes IllusionPower, INCLUDES MinionPower, gated on Shot attack kill!
                 trigger_showoff_on_fatal(s);
             }
             return !was_minion; // MinionPower.ShouldOwnerDeathTriggerFatal() => false!
@@ -1703,10 +1705,25 @@ inline void reset_melody_turn_counters(PlayerState& p) noexcept {
     p.wah_started_turn = 0;
     p.cho_started_turn = 0;
     p.ki_started_turn = 0;
+    p.melody_reset_epoch = 0;
+    p.lullaby_paid_mask = 0;
+    p.baton_paid_mask = 0;
     p.melody_play_ordinal = 0;
     p.first_wah_ordinal = 0;
     p.first_cho_ordinal = 0;
     p.first_ki_ordinal = 0;
+}
+
+// Exact MelodyCmd.LoseAll (STS2 v0.115.0): clears held Melodies and advances melody_reset_epoch so
+// all 7 melody listeners (Motif/LostLute/SongPath/ViolentChord/Tune/Lullaby/ConductorsBaton) can proc again!
+inline void lose_all_melodies(PlayerState& p) noexcept {
+    p.wah_started_turn = 0;
+    p.cho_started_turn = 0;
+    p.ki_started_turn = 0;
+    p.first_wah_ordinal = 0;
+    p.first_cho_ordinal = 0;
+    p.first_ki_ordinal = 0;
+    if (p.melody_reset_epoch < 15) p.melody_reset_epoch++;
 }
 
 inline void ensure_arrow_slot_for_shoot(CombatState& s, CardId cid) noexcept {
@@ -1777,11 +1794,10 @@ inline void on_arrow_shot_hook(CombatState& s, bool had_arrow) noexcept {
 
 inline void fire_after_arrow_dislodged(CombatState& s, bool is_epic_retrieval, int epic_energy) noexcept {
     auto& p = s.player;
-    // YahPower: first time per turn one of Owner's arrows is dislodged, gain Amount Energy
-    if (!(p.fool_turn_flags & FTF_YAH_PROCCD)) {
+    // YahPower (v0.115.0): NO per-turn cap — every dislodged arrow grants Amount Energy!
+    {
         int16_t yah = p.powers.get(PowerId::YAH_POWER);
         if (yah > 0) {
-            p.fool_turn_flags |= FTF_YAH_PROCCD;
             p.energy = static_cast<int8_t>(std::min<int32_t>(99, p.energy + yah));
         }
     }
@@ -1880,7 +1896,8 @@ inline void on_enemy_impaled_by_arrow(CombatState& s, int ei, int depth, bool ta
 
 inline void trigger_showoff_on_fatal(CombatState& s) noexcept {
     auto& p = s.player;
-    if (p.showoff_count == 0) return;
+    // ShowOffPower (v0.115.0): ONLY triggers on kills by the next fired Shot (persists across turns until a Shot fires)!
+    if (!p.in_arrow_shot_attack || p.showoff_count == 0) return;
     for (int k = 0; k < p.showoff_count && k < MAX_SHOWOFF_SLOTS; ++k) {
         const ShowOffSlot& sl = p.showoff_slots[k];
         auto bump_pile = [&](auto& pile) {
@@ -3327,7 +3344,9 @@ inline void begin_player_turn(CombatState& s, bool is_extra_turn = false) noexce
     s.player.encore_in_flight = 0;
     s.player.stretch_in_flight = 0;
     s.player.stretch_gave_bonus = 0;
-    s.player.showoff_count = 0;
+    s.player.in_arrow_shot_attack = 0;
+    // TaintedPower (v0.115.0): cleared in BeforeSideTurnStart (so Extra Turns also clear Tainted!)
+    s.player.powers.set(PowerId::TAINTED_POWER, 0);
     reset_melody_turn_counters(s.player);
     // Reset Regent per-turn counters BEFORE DivineRight / Genesis / StarNextTurn so Turn-1 Stars count for Radiate!
     s.player.stars_gained_turn = 0;
@@ -5257,13 +5276,8 @@ inline void end_player_turn(CombatState& s) noexcept {
     s.player.powers.set(PowerId::ENCORE_POWER, 0);
     s.player.encore_played_since = 0;
     s.player.encore_in_flight = 0;
-    s.player.powers.set(PowerId::KI_VERSE_POWER, 0);
     s.player.powers.set(PowerId::QUIETUS_POWER, 0);
-    s.player.powers.set(PowerId::SHOW_OFF_POWER, 0);
-    s.player.showoff_count = 0;
-    for (int i = 0; i < s.num_enemies; ++i) {
-        if (s.enemies[i].alive) s.enemies[i].powers.set(PowerId::DISLIKE_YOU_POWER, 0);
-    }
+    // v0.115.0: KiVersePower, ShowOffPower, and DislikeYouPower all persist across turns until consumed!
     if (s.player.relic_mask & (RF_ART_OF_WAR | RF_POCKETWATCH)) {
         if (s.player.relic_mask & RF_ART_OF_WAR) {
             s.player.art_of_war_ready = (s.player.attacks_played_turn == 0) ? 1 : 0;
@@ -5398,7 +5412,6 @@ inline void finish_enemy_turn_after(CombatState& s, int start_ord_pos) noexcept 
         }
     }
     s.player.powers.set(PowerId::FLAME_BARRIER_POWER, 0);
-    s.player.powers.set(PowerId::TAINTED_POWER, 0);
     int16_t col = s.player.powers.get(PowerId::COLOSSUS_POWER);
     if (col > 0) s.player.powers.set(PowerId::COLOSSUS_POWER, static_cast<int16_t>(col - 1));
     int16_t noblk = s.player.powers.get(PowerId::NO_BLOCK_POWER);
@@ -5643,7 +5656,8 @@ inline void finish_single_card_play_after_onplay(
     bool is_last_in_series = true,
     uint8_t monologue_snap = 0,
     int16_t storm_before = 0,
-    int16_t subroutine_before = 0) noexcept
+    int16_t subroutine_before = 0,
+    uint8_t melody_snap = 0) noexcept
 {
     // 1. Enchantment.OnPlay (runs after card OnPlay, including post-choice EnchantId::INKY!)
     if (c.enchant_id != 0 && s.player.hp > 0 && !s.done) {
@@ -5782,43 +5796,46 @@ inline void finish_single_card_play_after_onplay(
         if (s.player.encore_in_flight > 0) s.player.encore_in_flight--;
         if (s.player.encore_played_since < 255) s.player.encore_played_since++;
     }
-    if (!s.done && (meta.meta_flags & (CMF_WAH | CMF_CHO | CMF_KI))) {
+    (void)cur_play_ordinal;
+    const bool first_w = (melody_snap & 1u) != 0;
+    const bool first_c = (melody_snap & 2u) != 0;
+    const bool first_k = (melody_snap & 4u) != 0;
+    const bool all3_done = (melody_snap & 8u) != 0;
+    const uint8_t play_ep = static_cast<uint8_t>((melody_snap >> 4) & 0x0Fu);
+    const uint16_t ep_bit = static_cast<uint16_t>(1u << play_ep);
+    // Snapshot LullabyPower presence BEFORE LostLutePower auto-plays so auto-playing [SteadyCadence, Lullaby]
+    // cannot retroactively proc LullabyPower for the prior epoch!
+    const int16_t lul_before_lute = s.player.powers.get(PowerId::LULLABY_POWER);
+    if (!s.done && (first_w || first_c || first_k)) {
         auto& p = s.player;
-        const bool is_w = (meta.meta_flags & CMF_WAH) != 0;
-        const bool is_c = (meta.meta_flags & CMF_CHO) != 0;
-        const bool is_k = (meta.meta_flags & CMF_KI)  != 0;
-        // SongPathPower (first Cho play ordinal), ViolentChordPower (first Wah play ordinal), TunePower (first Ki play ordinal)
-        if (is_c && cur_play_ordinal > 0 && p.first_cho_ordinal == cur_play_ordinal) {
+        // SongPathPower (first Cho in epoch), ViolentChordPower (first Wah in epoch -> random hittable enemy!),
+        // TunePower (first Ki in epoch -> +Amount AimPower!) — exact STS2 v0.115.0!
+        if (first_c) {
             int16_t sp = p.powers.get(PowerId::SONG_PATH_POWER);
             if (sp > 0) {
                 gain_player_block(s, sp, false);
                 if (check_combat_end(s)) return;
             }
         }
-        if (is_w && cur_play_ordinal > 0 && p.first_wah_ordinal == cur_play_ordinal && !s.done) {
+        if (first_w && !s.done) {
             int16_t vc = p.powers.get(PowerId::VIOLENT_CHORD_POWER);
             if (vc > 0) {
-                deal_aoe_non_attack_damage(s, vc);
+                int rt = pick_random_hittable_enemy(s);
+                if (rt >= 0) {
+                    deal_damage_to_enemy_ex(s, rt, vc, /*is_attack=*/false);
+                    if (check_combat_end(s)) return;
+                }
+            }
+        }
+        if (first_k && !s.done) {
+            int16_t tn = p.powers.get(PowerId::TUNE_POWER);
+            if (tn > 0) {
+                apply_power_ex(s, p.powers, PowerId::AIM_POWER, tn, true, false, depth);
                 if (check_combat_end(s)) return;
             }
         }
-        if (is_k && cur_play_ordinal > 0 && p.first_ki_ordinal == cur_play_ordinal && !s.done) {
-            int16_t tn = p.powers.get(PowerId::TUNE_POWER);
-            if (tn > 0 && p.hand.count > 0) {
-                int upg_h[MAX_HAND];
-                int ucnt = 0;
-                for (int i = 0; i < p.hand.count; ++i) {
-                    if (is_card_upgradable(p.hand.cards[i])) upg_h[ucnt++] = i;
-                }
-                if (ucnt > 1) s.card_select_rng.unstable_shuffle(upg_h, ucnt);
-                int take = std::min<int>(static_cast<int>(tn), ucnt);
-                for (int i = 0; i < take; ++i) upgrade_card_in_place(p.hand.cards[upg_h[i]]);
-            }
-        }
-        // MotifPower & LostLutePower: count tags on this card whose *StartedThisTurn == 1 (exact v0.114.0!)
-        int mel_trigs = (is_w && p.wah_started_turn == 1 ? 1 : 0) +
-                        (is_c && p.cho_started_turn == 1 ? 1 : 0) +
-                        (is_k && p.ki_started_turn == 1 ? 1 : 0);
+        // MotifPower & LostLutePower: count tags on this card that were first play in this melody epoch!
+        int mel_trigs = (first_w ? 1 : 0) + (first_c ? 1 : 0) + (first_k ? 1 : 0);
         if (mel_trigs > 0 && !s.done) {
             int16_t mot = p.powers.get(PowerId::MOTIF_POWER);
             if (mot > 0 && depth < 12) {
@@ -5866,17 +5883,17 @@ inline void finish_single_card_play_after_onplay(
             }
         }
     }
-    if (!s.done && melodies_this_turn(s.player) >= 3) {
-        if (!(s.player.fool_turn_flags & FTF_LULLABY_PROCCD)) {
+    if (!s.done && all3_done) {
+        if (!(s.player.lullaby_paid_mask & ep_bit) && lul_before_lute > 0) {
             int16_t lul = s.player.powers.get(PowerId::LULLABY_POWER);
             if (lul > 0) {
-                s.player.fool_turn_flags |= FTF_LULLABY_PROCCD;
+                s.player.lullaby_paid_mask |= ep_bit;
                 gain_player_block(s, lul, false);
                 if (check_combat_end(s)) return;
             }
         }
-        if (!(s.player.fool_turn_flags & FTF_BATON_PROCCD) && (s.player.fool_relic_mask & FRF_CONDUCTORS_BATON)) {
-            s.player.fool_turn_flags |= FTF_BATON_PROCCD;
+        if (!(s.player.baton_paid_mask & ep_bit) && (s.player.fool_relic_mask & FRF_CONDUCTORS_BATON)) {
+            s.player.baton_paid_mask |= ep_bit;
             apply_power_ex(s, s.player.powers, PowerId::CONDUCTORS_BATON_POWER, 1, true, false, depth);
         }
     }
@@ -6512,20 +6529,25 @@ inline void execute_card_play_replays(
         s.player.cards_played_turn++;
         if (s.player.cards_played_combat < 255) s.player.cards_played_combat++;
         if (!is_auto_play && s.player.manual_cards_played_turn < 255) s.player.manual_cards_played_turn++;
-        // RecordCardPlayStarted: Fool Melody play ordinal & per-tag counters (v0.114.0 counts Started plays!)
+        // RecordCardPlayStarted: Fool Melody play ordinal, per-epoch counters & start snapshot (exact MelodyCmd.Walk v0.115.0!)
         const uint16_t cur_play_ordinal = ++s.player.melody_play_ordinal;
+        uint8_t melody_snap = static_cast<uint8_t>(std::min<uint8_t>(15, s.player.melody_reset_epoch) << 4);
         if (meta.meta_flags & CMF_WAH) {
+            if (s.player.wah_started_turn == 0) melody_snap |= 1u;
             if (s.player.wah_started_turn < 255) s.player.wah_started_turn++;
             if (s.player.first_wah_ordinal == 0) s.player.first_wah_ordinal = cur_play_ordinal;
         }
         if (meta.meta_flags & CMF_CHO) {
+            if (s.player.cho_started_turn == 0) melody_snap |= 2u;
             if (s.player.cho_started_turn < 255) s.player.cho_started_turn++;
             if (s.player.first_cho_ordinal == 0) s.player.first_cho_ordinal = cur_play_ordinal;
         }
         if (meta.meta_flags & CMF_KI) {
+            if (s.player.ki_started_turn == 0) melody_snap |= 4u;
             if (s.player.ki_started_turn < 255) s.player.ki_started_turn++;
             if (s.player.first_ki_ordinal == 0) s.player.first_ki_ordinal = cur_play_ordinal;
         }
+        if (melodies_this_turn(s.player) >= 3) melody_snap |= 8u;
         bool rep_juggling_trigger = false;
         if (meta.type == CT_ATTACK) {
             s.player.attacks_played_turn++;
@@ -6678,9 +6700,14 @@ inline void execute_card_play_replays(
             s.player.arrow_slots_avail--;
             on_arrow_shot_hook(s, true);
             if (!s.enemies[idx].alive || (s.enemies[idx].flags & EF_REVIVING) || s.done) {
+                // Arrow was shot -> consume any ShowOffPower latched via AfterArrowShot (ShowOffPower.AfterCardPlayed fallback)
+                s.player.showoff_count = 0;
+                s.player.powers.set(PowerId::SHOW_OFF_POWER, 0);
                 if (s.player.arrow_slots_avail < s.player.arrow_slots_total) s.player.arrow_slots_avail++;
                 return false;
             }
+            const uint8_t prev_in_shot = s.player.in_arrow_shot_attack;
+            s.player.in_arrow_shot_attack = 1;
             const int16_t aim_snap = s.player.powers.get(PowerId::AIM_POWER);
             const int32_t aim_add = static_cast<int32_t>(aim_snap) * (is_heavy_shot ? (upg ? 4 : 3) : 1);
             int32_t sum_tot = 0;
@@ -6709,12 +6736,14 @@ inline void execute_card_play_replays(
                 if (hit_died && !(s.enemies[idx].flags & EF_ABOUT_TO_BLOW)) shot_killed_target = true;
                 if (hit_died && meta.target == TT_ANY_ENEMY && idx == ti) target_ti_died = true;
             }
-            // Consume AimPower (amount snapped before attack) & QuietusPower right after arrow hits (BEFORE RainShot splash!)
+            // Consume AimPower (amount snapped before attack), QuietusPower, and target DislikeYouPower (v0.115.0)
+            // right after primary arrow hits (BEFORE RainShot splash!)
             if (aim_snap > 0) {
                 int16_t cur_aim = s.player.powers.get(PowerId::AIM_POWER);
                 s.player.powers.set(PowerId::AIM_POWER, static_cast<int16_t>(std::max<int>(0, static_cast<int>(cur_aim) - static_cast<int>(aim_snap))));
             }
             s.player.powers.set(PowerId::QUIETUS_POWER, 0);
+            s.enemies[idx].powers.set(PowerId::DISLIKE_YOU_POWER, 0);
             if (out_sum_total) *out_sum_total = sum_tot;
             if (is_rain_shot && !s.done) {
                 // RainShot.cs:58-77: splash sum_tot as powered ValueProp.Move attack even if sum_tot == 0 (triggers Thorns/CurlUp/Impaled!)
@@ -6734,6 +6763,11 @@ inline void execute_card_play_replays(
                     }
                 }
             }
+            // ShowOffPower.AfterAttack (v0.115.0): consume ALL active ShowOffPower instances after Shot finishes
+            // (even on non-kill, and strictly BEFORE ExplosiveArrowsPower!)
+            s.player.in_arrow_shot_attack = prev_in_shot;
+            s.player.showoff_count = 0;
+            s.player.powers.set(PowerId::SHOW_OFF_POWER, 0);
             if (!s.done) {
                 on_enemy_impaled_by_arrow(s, idx, depth, shot_killed_target);
             } else {
@@ -9278,9 +9312,10 @@ inline void execute_card_play_replays(
                 break;
             }
             case CardId::STEADY_CADENCE: {
-                do_single_atk(ti, base_dmg);
+                // v0.115.0 Rework: 0-cost Skill — Draw MelodyCount cards, then LoseAll Melodies!
                 int mel = melodies_this_turn(s.player);
                 if (!s.done && mel > 0) draw_cards(s, mel, false, depth + 1);
+                if (!s.done) lose_all_melodies(s.player);
                 break;
             }
             case CardId::TIMBER: {
@@ -9527,7 +9562,11 @@ inline void execute_card_play_replays(
                 break;
             }
             case CardId::HARMONIC_SHIELD: {
-                do_card_block(base_blk + magic * melodies_this_turn(s.player));
+                // v0.115.0 Rework: Gain 5(7) Block, then gain Block an additional time per held Melody (separate instances -> Stretch/Dex/Frail each!)
+                const int reps = 1 + melodies_this_turn(s.player);
+                for (int k = 0; k < reps && !s.done; ++k) {
+                    do_card_block(base_blk);
+                }
                 break;
             }
             case CardId::KI_REST: {
@@ -9637,7 +9676,7 @@ inline void execute_card_play_replays(
                 for (int k = n_sad - 1; k >= 0 && !s.done; --k) {
                     exhaust_card(s, sads[k], false, depth + 1);
                 }
-                if (!s.done && n_sad > 0) draw_cards(s, n_sad, false, depth + 1);
+                if (!s.done && n_sad > 0) draw_cards(s, n_sad * static_cast<int>(magic), false, depth + 1);
                 break;
             }
             case CardId::QUIETUS: {
@@ -10053,7 +10092,7 @@ inline void execute_card_play_replays(
                 break;
             }
             case CardId::FEAR: {
-                do_single_atk(ti, base_dmg);
+                // v0.115.0 Rework: Skill (no attack damage), Ethereal, Apply 2(3) Vulnerable
                 if (!fizzle_target && !s.done && !target_ti_died && s.enemies[ti].alive) {
                     apply_power_ex(s, s.enemies[ti].powers, PowerId::VULNERABLE_POWER, magic, true, false, depth);
                 }
@@ -10192,11 +10231,16 @@ inline void execute_card_play_replays(
                                                    (((hm.meta_flags & CMF_ETHEREAL) != 0) && !((hc.flags & CF_UPGRADED) && (hm.meta_flags & CMF_UPG_NO_ETHEREAL)));
                         if (!has_local_eth) elig[ne++] = k;
                     }
-                    if (ne == 1) {
-                        s.player.hand.cards[elig[0]].flags |= CF_ETHEREAL;
-                    } else if (ne >= 2) {
+                    const int want = std::max<int>(1, static_cast<int>(magic)); // v0.115.0: 1 base, 2 upgraded!
+                    if (ne <= want) {
+                        for (uint8_t k = 0; k < ne; ++k) s.player.hand.cards[elig[k]].flags |= CF_ETHEREAL;
+                    } else if (is_auto_play) {
+                        s.card_select_rng.unstable_shuffle(elig, ne);
+                        for (int k = 0; k < want; ++k) s.player.hand.cards[elig[k]].flags |= CF_ETHEREAL;
+                    } else {
                         s.choice = ChoiceState{};
                         s.choice.mode = CHOICE_SCULPTING_STRIKE;
+                        s.choice.pending_draw = static_cast<uint8_t>(want);
                         s.choice.pending_card = c;
                         s.choice.pending_exhaust = should_exhaust ? 1 : 0;
                         s.choice.pending_rupture_str = rupture_deferred;
@@ -12015,6 +12059,7 @@ inline void execute_card_play_replays(
             s.choice.pending_afterimage = afterimage_before;
             s.choice.pending_serpent = serpent_before;
             s.choice.pending_play_ordinal = cur_play_ordinal;
+            s.choice.pending_melody_snap = melody_snap;
             s.choice.pending_stretch_tracked = track_stretch ? 1 : 0;
             s.choice.pending_encore_tracked = track_encore ? 1 : 0;
             s.choice.pending_stars_spent = static_cast<uint8_t>(std::clamp(stars_spent, 0, 255));
@@ -12061,6 +12106,7 @@ inline void execute_card_play_replays(
             ef.afterimage = afterimage_before;
             ef.serpent = serpent_before;
             ef.play_ordinal = cur_play_ordinal;
+            ef.melody_snap = melody_snap;
             ef.stretch_tracked = track_stretch ? 1 : 0;
             ef.encore_tracked = track_encore ? 1 : 0;
             ef.stars_spent = static_cast<uint8_t>(std::clamp(stars_spent, 0, 255));
@@ -12074,32 +12120,19 @@ inline void execute_card_play_replays(
             return;
         }
 
-        int32_t self_showoff_inc = 0;
-        if (c.id == CardId::SHOW_OFF && s.player.showoff_count > 0) {
-            for (int si = 0; si < s.player.showoff_count && si < MAX_SHOWOFF_SLOTS; ++si) {
-                if (s.player.showoff_slots[si].card_sort_key == c.sort_key) {
-                    self_showoff_inc += s.player.showoff_slots[si].aim_inc;
-                }
-            }
-        }
         const bool is_last_rep = (rep == play_count - 1);
         finish_single_card_play_after_onplay(
             s, c, meta, fizzle_target ? -1 : ti, target_ti_died || fizzle_target,
             afterimage_before, serpent_before, strangle_before, rep_juggling_trigger,
             is_dupe, rupture_deferred, depth, cur_play_ordinal, track_stretch, track_encore,
             oblivion_before, eff_paid, stars_spent, is_auto_play, is_last_rep, monologue_snap,
-            storm_before, subroutine_before);
+            storm_before, subroutine_before, melody_snap);
         // Melancholy stays in PileType.Play throughout OnPlay AND AfterCardPlayed (Juggernaut/LetterOpener/Panache/Inky)!
         if (c.id == CardId::MELANCHOLY) {
             uint8_t dd = static_cast<uint8_t>(s.combat_death_seq - mel_death_seq_before);
             if (dd > 0) {
                 c.cost_delta_combat = static_cast<int8_t>(std::max<int>(-30, static_cast<int>(c.cost_delta_combat) - static_cast<int>(dd)));
             }
-        }
-        // ShowOffPower.cs:30-38: if a Fatal kill happened during ShowOff's own AfterCardPlayed (e.g. Panache/SerpentForm),
-        // c is still local (not yet in exhaust) so trigger_showoff_on_fatal cleared showoff_count before seeing c!
-        if (c.id == CardId::SHOW_OFF && self_showoff_inc > 0 && s.player.showoff_count == 0) {
-            c.misc = static_cast<int16_t>(std::min<int32_t>(999, c.misc + self_showoff_inc));
         }
 
         if (check_combat_end(s)) {
@@ -13768,6 +13801,28 @@ inline bool step_choice_action(CombatState& s, int choice_arg) noexcept {
         if (target_slot < s.player.hand.count) {
             s.player.hand.cards[target_slot].flags |= CF_ETHEREAL;
         }
+        const uint8_t rem = (ch.pending_draw > 1) ? static_cast<uint8_t>(ch.pending_draw - 1) : 0;
+        if (rem > 0 && s.player.hand.count > 0) {
+            uint8_t elig[MAX_HAND];
+            uint8_t ne = 0;
+            for (uint8_t k = 0; k < s.player.hand.count && k < MAX_HAND; ++k) {
+                const CardInstance& hc = s.player.hand.cards[k];
+                const CardMeta hm = get_card_meta(hc.id);
+                const bool has_local_eth = ((hc.flags & CF_ETHEREAL) != 0) ||
+                                           (((hm.meta_flags & CMF_ETHEREAL) != 0) && !((hc.flags & CF_UPGRADED) && (hm.meta_flags & CMF_UPG_NO_ETHEREAL)));
+                if (!has_local_eth) elig[ne++] = k;
+            }
+            if (ne <= rem) {
+                for (uint8_t k = 0; k < ne; ++k) s.player.hand.cards[elig[k]].flags |= CF_ETHEREAL;
+            } else {
+                s.choice = ch;
+                s.choice.mode = CHOICE_SCULPTING_STRIKE;
+                s.choice.pending_draw = rem;
+                for (uint8_t k = 0; k < ne; ++k) s.choice.candidates[k] = elig[k];
+                s.choice.num_candidates = ne;
+                return true;
+            }
+        }
     } else if (ch.mode == CHOICE_SNAP_RETAIN) {
         if (target_slot < s.player.hand.count) {
             s.player.hand.cards[target_slot].flags |= CF_RETAIN;
@@ -14031,7 +14086,7 @@ inline bool step_choice_action(CombatState& s, int choice_arg) noexcept {
                 ef.stretch_tracked != 0, ef.encore_tracked != 0,
                 ef.oblivion, static_cast<int>(ef.eff_paid),
                 static_cast<int>(ef.stars_spent), ef.is_auto_play != 0,
-                ef.replays_left == 0, ef.monologue_cnt, ef.storm, ef.subroutine);
+                ef.replays_left == 0, ef.monologue_cnt, ef.storm, ef.subroutine, ef.melody_snap);
             if (s.player.relic_flags2 & RRF2_UNSETTLING_LAMP_ACT) {
                 s.player.relic_flags2 &= static_cast<uint8_t>(~RRF2_UNSETTLING_LAMP_ACT);
                 s.player.relic_flags2 |= RRF2_UNSETTLING_LAMP_USD;
@@ -14088,7 +14143,7 @@ inline bool step_choice_action(CombatState& s, int choice_arg) noexcept {
             ch.pending_stretch_tracked != 0, ch.pending_encore_tracked != 0,
             ch.pending_oblivion, static_cast<int>(ch.pending_eff_paid),
             static_cast<int>(ch.pending_stars_spent), ch.pending_is_auto_play != 0,
-            ch.pending_replays_left == 0, ch.pending_monologue_cnt, ch.pending_storm, ch.pending_subroutine);
+            ch.pending_replays_left == 0, ch.pending_monologue_cnt, ch.pending_storm, ch.pending_subroutine, ch.pending_melody_snap);
         if (s.player.relic_flags2 & RRF2_UNSETTLING_LAMP_ACT) {
             s.player.relic_flags2 &= static_cast<uint8_t>(~RRF2_UNSETTLING_LAMP_ACT);
             s.player.relic_flags2 |= RRF2_UNSETTLING_LAMP_USD;

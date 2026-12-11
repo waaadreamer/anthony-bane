@@ -867,9 +867,13 @@ struct PlayerState {
     uint8_t  arrow_slots_total = 0;       // Total arrow slots (1 for Fool, +1 per Quiver)
     uint8_t  arrow_slots_avail = 0;       // Available (Retrieved) arrow slots
     uint8_t  sadness_generated_combat = 0;// Total Sadness generated this combat (Anguish scaling, saturating 255)
-    uint8_t  wah_started_turn = 0;        // Wah cards started this turn (v0.114.0 CardPlaysStarted)
-    uint8_t  cho_started_turn = 0;        // Cho cards started this turn
-    uint8_t  ki_started_turn = 0;         // Ki cards started this turn
+    uint8_t  wah_started_turn = 0;        // Wah cards started in current melody epoch (since turn start or last LoseAll)
+    uint8_t  cho_started_turn = 0;        // Cho cards started in current melody epoch
+    uint8_t  ki_started_turn = 0;         // Ki cards started in current melody epoch
+    uint8_t  melody_reset_epoch = 0;      // Increments on MelodyCmd.LoseAll (SteadyCadence); reset on player turn start
+    uint16_t lullaby_paid_mask = 0;       // Bitmask of melody_reset_epoch values already paid/suppressed by LullabyPower
+    uint16_t baton_paid_mask = 0;         // Bitmask of melody_reset_epoch values already triggered by ConductorsBaton
+    uint8_t  in_arrow_shot_attack = 0;    // 1 during Shot card AttackCommand/RainShot splash (ShowOffPower kill gate)
     uint16_t melody_play_ordinal = 0;     // Monotonic per-turn play ordinal (1-based)
     uint16_t first_wah_ordinal = 0;       // First Wah play ordinal this turn (0 = none)
     uint16_t first_cho_ordinal = 0;       // First Cho play ordinal this turn (0 = none)
@@ -941,6 +945,7 @@ struct ChoiceState {
     int16_t pending_afterimage = 0;
     int16_t pending_serpent = 0;
     uint16_t pending_play_ordinal = 0;
+    uint8_t pending_melody_snap = 0; // bit0=first_w, bit1=first_c, bit2=first_k, bit3=all3, bits4..7=epoch
     uint8_t pending_stretch_tracked = 0;
     uint8_t pending_encore_tracked = 0;
     uint8_t pending_stars_spent = 0;
@@ -1021,6 +1026,7 @@ struct CombatState {
         int16_t      storm = 0;
         int16_t      subroutine = 0;
         uint16_t     play_ordinal = 0;
+        uint8_t      melody_snap = 0; // bit0=first_w, bit1=first_c, bit2=first_k, bit3=all3, bits4..7=epoch
         int16_t      strangle[MAX_ENEMIES] = {};
         int16_t      oblivion[MAX_ENEMIES] = {};
         CardInstance card{};

@@ -275,10 +275,13 @@ inline LoopSigV3 make_loop_sig(const RunState& r) noexcept {
         sig.relic_flags2 = p.relic_flags2;
         sig.arrow_slots_avail = p.arrow_slots_avail;
         sig.fool_turn_flags = p.fool_turn_flags;
+        const uint16_t ep_bit = static_cast<uint16_t>(1u << std::min<uint8_t>(15, p.melody_reset_epoch));
         sig.melody_mask = static_cast<uint8_t>(
             (p.wah_started_turn > 0 ? 1u : 0u) |
             (p.cho_started_turn > 0 ? 2u : 0u) |
-            (p.ki_started_turn > 0 ? 4u : 0u));
+            (p.ki_started_turn > 0 ? 4u : 0u) |
+            ((p.lullaby_paid_mask & ep_bit) ? 8u : 0u) |
+            ((p.baton_paid_mask & ep_bit) ? 16u : 0u));
         sig.orb_slot_count = p.orb_slot_count;
         sig.orb_count = p.orb_count;
         sig.defect_turn_flags = p.defect_turn_flags;

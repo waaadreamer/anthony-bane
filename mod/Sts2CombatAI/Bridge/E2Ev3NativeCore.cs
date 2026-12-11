@@ -1346,10 +1346,19 @@ public static unsafe partial class E2Ev3ModAdvisor
                 fx.arrow_slots_total = (byte)Math.Clamp(pcsF.Arrows.Count, 0, 20);
                 fx.arrow_slots_avail = (byte)Math.Clamp(pcsF.AvailableArrowCount, 0, 20);
 
-                int wahT = 0, choT = 0, kiT = 0, sadGen = 0;
+                int wahT = 0, choT = 0, kiT = 0, sadGen = 0, melodyEpoch = 0;
                 foreach (var h in CombatManager.Instance.History.Entries)
                 {
-                    if (h is MegaCrit.Sts2.Core.Combat.History.Entries.CardPlayStartedEntry cpsF &&
+                    if (h.GetType().Name == "MelodiesLostEntry" && h.HappenedThisTurn(csF))
+                    {
+                        var actorProp = h.GetType().GetProperty("Actor", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+                        if (actorProp != null && ReferenceEquals(actorProp.GetValue(h), me.Creature))
+                        {
+                            wahT = 0; choT = 0; kiT = 0;
+                            melodyEpoch++;
+                        }
+                    }
+                    else if (h is MegaCrit.Sts2.Core.Combat.History.Entries.CardPlayStartedEntry cpsF &&
                         cpsF.CardPlay.Card.Owner == me && cpsF.HappenedThisTurn(csF))
                     {
                         var ccF = cpsF.CardPlay.Card;
@@ -1373,21 +1382,25 @@ public static unsafe partial class E2Ev3ModAdvisor
                 {
                     if (pw is MegaCrit.Sts2.Core.Models.Powers.LullabyPower lp)
                     {
-                        var lf = lp.GetType().GetField("_proccdThisTurn", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-                        if (lf != null && lf.GetValue(lp) is bool lb && lb) ftf |= 1;
-                    }
-                    else if (pw is MegaCrit.Sts2.Core.Models.Powers.YahPower yp)
-                    {
+                        // v0.115.0: Data.paidCompletions (HashSet<int>) tracks per-epoch completions; fallback to legacy _proccdThisTurn
+                        bool lPaid = false;
                         try
                         {
-                            object? ydata = PowerInternalDataField?.GetValue(yp);
-                            if (ydata != null)
+                            object? ldata = PowerInternalDataField?.GetValue(lp);
+                            if (ldata != null)
                             {
-                                var tf = ydata.GetType().GetField("triggeredThisTurn", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
-                                if (tf != null && tf.GetValue(ydata) is bool tb && tb) ftf |= 2;
+                                var pcF = ldata.GetType().GetField("paidCompletions", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+                                if (pcF?.GetValue(ldata) is System.Collections.Generic.HashSet<int> paidSet && paidSet.Contains(melodyEpoch))
+                                    lPaid = true;
                             }
                         }
                         catch { }
+                        if (!lPaid)
+                        {
+                            var lf = lp.GetType().GetField("_proccdThisTurn", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+                            if (lf != null && lf.GetValue(lp) is bool lb && lb) lPaid = true;
+                        }
+                        if (lPaid) ftf |= 1;
                     }
                     else if (pw is MegaCrit.Sts2.Core.Models.Powers.EncorePower ep)
                     {
@@ -1421,8 +1434,21 @@ public static unsafe partial class E2Ev3ModAdvisor
                 {
                     if (rel is MegaCrit.Sts2.Core.Models.Relics.ConductorsBaton cbRel)
                     {
-                        var bf = cbRel.GetType().GetField("_triggeredThisTurn", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-                        if (bf != null && bf.GetValue(cbRel) is bool btb && btb) ftf |= 4;
+                        // v0.115.0: _triggeredCompletions (HashSet<int>) tracks per-epoch triggers; fallback to legacy _triggeredThisTurn
+                        bool bPaid = false;
+                        try
+                        {
+                            var tcF = cbRel.GetType().GetField("_triggeredCompletions", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+                            if (tcF?.GetValue(cbRel) is System.Collections.Generic.HashSet<int> trigSet && trigSet.Contains(melodyEpoch))
+                                bPaid = true;
+                        }
+                        catch { }
+                        if (!bPaid)
+                        {
+                            var bf = cbRel.GetType().GetField("_triggeredThisTurn", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+                            if (bf != null && bf.GetValue(cbRel) is bool btb && btb) bPaid = true;
+                        }
+                        if (bPaid) ftf |= 4;
                     }
                 }
                 fx.fool_turn_flags = ftf;

@@ -399,10 +399,13 @@ inline uint64_t hash_combat_state_full(const RunState& r) noexcept {
     if (p.character == CHAR_FOOL || p.arrow_slots_total > 0 || p.orb_slot_count > 0 || p.showoff_count > 0) {
         // At normal decision points (CHOICE_NONE), only melody presence (wah>0, cho>0, ki>0) affects future plays;
         // omit raw first_*_ordinal so transposed melody orders merge cleanly in the TT!
+        const uint16_t ep_bit = static_cast<uint16_t>(1u << std::min<uint8_t>(15, p.melody_reset_epoch));
         const uint8_t mel_bits = static_cast<uint8_t>(
             (p.wah_started_turn > 0 ? 1u : 0u) |
             (p.cho_started_turn > 0 ? 2u : 0u) |
-            (p.ki_started_turn > 0 ? 4u : 0u));
+            (p.ki_started_turn > 0 ? 4u : 0u) |
+            ((p.lullaby_paid_mask & ep_bit) ? 8u : 0u) |
+            ((p.baton_paid_mask & ep_bit) ? 16u : 0u));
         const uint64_t pf0 =
             static_cast<uint64_t>(p.fool_relic_mask) |
             (static_cast<uint64_t>(p.arrow_slots_total) << 16) |
@@ -424,7 +427,7 @@ inline uint64_t hash_combat_state_full(const RunState& r) noexcept {
                 (static_cast<uint64_t>(p.first_wah_ordinal) << 16) |
                 (static_cast<uint64_t>(p.first_cho_ordinal) << 32) |
                 (static_cast<uint64_t>(p.first_ki_ordinal) << 48);
-            hash_combine(h, pf_ch);
+            hash_combine(h, pf_ch ^ (static_cast<uint64_t>(s.choice.pending_melody_snap) << 56));
         }
         for (int si = 0; si < p.showoff_count && si < MAX_SHOWOFF_SLOTS; ++si) {
             const uint64_t sw = static_cast<uint64_t>(p.showoff_slots[si].deck_slot) |
@@ -588,10 +591,13 @@ inline uint64_t hash_lethal_state(const CombatState& s) noexcept {
     if (p.character == CHAR_FOOL || p.arrow_slots_total > 0 || p.orb_slot_count > 0 || p.showoff_count > 0) {
         // At normal decision points (CHOICE_NONE), only melody presence (wah>0, cho>0, ki>0) affects future plays;
         // omit raw first_*_ordinal so transposed melody orders merge cleanly in the TT!
+        const uint16_t ep_bit = static_cast<uint16_t>(1u << std::min<uint8_t>(15, p.melody_reset_epoch));
         const uint8_t mel_bits = static_cast<uint8_t>(
             (p.wah_started_turn > 0 ? 1u : 0u) |
             (p.cho_started_turn > 0 ? 2u : 0u) |
-            (p.ki_started_turn > 0 ? 4u : 0u));
+            (p.ki_started_turn > 0 ? 4u : 0u) |
+            ((p.lullaby_paid_mask & ep_bit) ? 8u : 0u) |
+            ((p.baton_paid_mask & ep_bit) ? 16u : 0u));
         const uint64_t pf0 =
             static_cast<uint64_t>(p.fool_relic_mask) |
             (static_cast<uint64_t>(p.arrow_slots_total) << 16) |
@@ -613,7 +619,7 @@ inline uint64_t hash_lethal_state(const CombatState& s) noexcept {
                 (static_cast<uint64_t>(p.first_wah_ordinal) << 16) |
                 (static_cast<uint64_t>(p.first_cho_ordinal) << 32) |
                 (static_cast<uint64_t>(p.first_ki_ordinal) << 48);
-            hash_combine(h, pf_ch);
+            hash_combine(h, pf_ch ^ (static_cast<uint64_t>(s.choice.pending_melody_snap) << 56));
         }
         for (int si = 0; si < p.showoff_count && si < MAX_SHOWOFF_SLOTS; ++si) {
             const uint64_t sw = static_cast<uint64_t>(p.showoff_slots[si].deck_slot) |

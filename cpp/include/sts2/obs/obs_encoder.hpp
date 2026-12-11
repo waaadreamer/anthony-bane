@@ -1810,7 +1810,6 @@ inline void encode_raw_active_obs(
             }
             if (c.id == CardId::STACK) base_blk = static_cast<int16_t>(base_blk + p.discard.count);
             else if (c.id == CardId::MIRAGE) base_blk = static_cast<int16_t>(std::min<int32_t>(30000, sum_enemy_poison));
-            else if (c.id == CardId::HARMONIC_SHIELD) base_blk = static_cast<int16_t>(base_blk + magic * melodies_this_turn(p));
             else if (c.id == CardId::BONE_SHARDS && !p.osty_alive) base_blk = 0;
             else if (c.id == CardId::SACRIFICE) base_blk = p.osty_alive ? static_cast<int16_t>(std::min<int32_t>(30000, static_cast<int32_t>(p.osty_max_hp) * 3)) : 0;
             else if (c.id == CardId::SOVEREIGN_BLADE && p_parry > 0) base_blk = p_parry;
@@ -1956,6 +1955,9 @@ inline void encode_raw_active_obs(
                     b = (p.arrow_slots_avail > 0) ? (b1 * 2) : b1;
                 } else if (c.id == CardId::CHO_LIMBS) {
                     b = calc_card_block(s, base_blk + calc_enchant_block_add(c), false, include_stretch) * 2;
+                } else if (c.id == CardId::HARMONIC_SHIELD) {
+                    // v0.115.0: separate GainBlock per held Melody (Stretch/Dex/Frail apply to each instance!)
+                    b = calc_card_block(s, base_blk + calc_enchant_block_add(c), false, include_stretch) * (1 + melodies_this_turn(p));
                 } else if (c.id == CardId::DEATHS_DOOR) {
                     int reps = 1 + ((p.necro_turn_flags & NTF_DOOM_APPLIED_TURN) ? static_cast<int>(magic) : 0);
                     b = calc_card_block(s, base_blk + calc_enchant_block_add(c), false, include_stretch) * reps;
@@ -3532,10 +3534,9 @@ inline void encode_obs(
                     // Signed facing encoding: +1 = facing Left (Crusher), -1 = facing Right (Rocket)
                     p_pwr_amts[pi] = (r.combat.player.facing_enemy == 0) ? 1 : -1;
                 } else if (pm.slots[pi].id == PowerId::LULLABY_POWER) {
-                    // Signed proc encoding: +amt = not yet triggered this turn, -amt = already triggered this turn
-                    p_pwr_amts[pi] = (r.combat.player.fool_turn_flags & FTF_LULLABY_PROCCD) ? static_cast<int16_t>(-pm.slots[pi].amount) : pm.slots[pi].amount;
-                } else if (pm.slots[pi].id == PowerId::YAH_POWER) {
-                    p_pwr_amts[pi] = (r.combat.player.fool_turn_flags & FTF_YAH_PROCCD) ? static_cast<int16_t>(-pm.slots[pi].amount) : pm.slots[pi].amount;
+                    // Signed proc encoding (v0.115.0): +amt = not yet triggered in current melody epoch, -amt = already triggered
+                    const uint16_t ep_bit = static_cast<uint16_t>(1u << std::min<uint8_t>(15, r.combat.player.melody_reset_epoch));
+                    p_pwr_amts[pi] = (r.combat.player.lullaby_paid_mask & ep_bit) ? static_cast<int16_t>(-pm.slots[pi].amount) : pm.slots[pi].amount;
                 } else if (pm.slots[pi].id == PowerId::ITERATION_POWER) {
                     p_pwr_amts[pi] = (r.combat.player.defect_turn_flags & DTF_STATUS_DRAWN_TURN) ? static_cast<int16_t>(-pm.slots[pi].amount) : pm.slots[pi].amount;
                 } else {

@@ -607,28 +607,42 @@ public static unsafe partial class E2Ev3ModAdvisor
         LiveSyncStateExt ext = default;
         FillCombat(s, me, cs, ref cb, ref ext, _handList, _enemyList);
         var selSet = new HashSet<CardModel>(alreadySelected, ReferenceEqualityComparer.Instance);
-        // Multi-select in-combat hand choices (GamblingChip/GamblersBrew/Ashwater/Purity):
-        // remove already-selected hand cards on picks 2..K so the net sees the updated remaining hand!
+        string srcPre = (ctx?.Source?.Id.Entry ?? "").ToUpperInvariant();
+        string pkPre = (ctx?.PromptKey ?? prefs.Prompt?.LocEntryKey ?? "").ToUpperInvariant();
+        bool isSculptingMulti = srcPre.Contains("SCULPTING_STRIKE") || pkPre.Contains("SCULPTING_STRIKE");
+        // Multi-select in-combat hand choices:
+        // - For SculptingStrike+ (v0.115.0), already-selected cards STAY in hand with CF_ETHEREAL (bit 1 = 2)!
+        // - For Discard/Exhaust multi-select (GamblingChip/GamblersBrew/Ashwater/Purity), remove already-selected cards!
         if (selSet.Count > 0 && _handList.Any(c => selSet.Contains(c)))
         {
-            var newHandList = new List<CardModel>(_handList.Count);
-            int w = 0;
-            for (int h0 = 0; h0 < _handList.Count && h0 < 10; h0++)
+            if (isSculptingMulti)
             {
-                if (selSet.Contains(_handList[h0])) continue;
-                newHandList.Add(_handList[h0]);
-                cb.hand_ids[w] = cb.hand_ids[h0];
-                cb.hand_flags[w] = cb.hand_flags[h0];
-                cb.hand_cost_override[w] = cb.hand_cost_override[h0];
-                ext.hand_cost_delta[w] = ext.hand_cost_delta[h0];
-                cb.hand_misc[w] = cb.hand_misc[h0];
-                cb.hand_afflictions[w] = cb.hand_afflictions[h0];
-                cb.hand_enchant[w] = cb.hand_enchant[h0];
-                w++;
+                for (int h0 = 0; h0 < _handList.Count && h0 < 10; h0++)
+                {
+                    if (selSet.Contains(_handList[h0])) cb.hand_flags[h0] |= 2; // CF_ETHEREAL
+                }
             }
-            _handList.Clear();
-            _handList.AddRange(newHandList);
-            cb.hand_count = (byte)w;
+            else
+            {
+                var newHandList = new List<CardModel>(_handList.Count);
+                int w = 0;
+                for (int h0 = 0; h0 < _handList.Count && h0 < 10; h0++)
+                {
+                    if (selSet.Contains(_handList[h0])) continue;
+                    newHandList.Add(_handList[h0]);
+                    cb.hand_ids[w] = cb.hand_ids[h0];
+                    cb.hand_flags[w] = cb.hand_flags[h0];
+                    cb.hand_cost_override[w] = cb.hand_cost_override[h0];
+                    ext.hand_cost_delta[w] = ext.hand_cost_delta[h0];
+                    cb.hand_misc[w] = cb.hand_misc[h0];
+                    cb.hand_afflictions[w] = cb.hand_afflictions[h0];
+                    cb.hand_enchant[w] = cb.hand_enchant[h0];
+                    w++;
+                }
+                _handList.Clear();
+                _handList.AddRange(newHandList);
+                cb.hand_count = (byte)w;
+            }
         }
         LiveRunSyncState r = default;
         FillRunBase(s, me, ref r, 0); // PHASE_COMBAT = 0
@@ -662,7 +676,10 @@ public static unsafe partial class E2Ev3ModAdvisor
         else if (src.Contains("THE_HERMIT") || src.Contains("HERMIT"))
             mode = 18; // CHOICE_HERMIT_HAND
         else if (src.Contains("SCULPTING_STRIKE") || pk.Contains("SCULPTING_STRIKE"))
-            mode = 23; // CHOICE_SCULPTING_STRIKE (add Ethereal)
+        {
+            mode = 23; // CHOICE_SCULPTING_STRIKE (add Ethereal; v0.115.0: upg selects 2 cards!)
+            pendingDraw = Math.Clamp(Math.Max(1, prefs.MaxSelect - alreadySelected.Count), 1, 10);
+        }
         else if (src == "SNAP" || src.Contains("SNAP") || pk.StartsWith("SNAP."))
             mode = 24; // CHOICE_SNAP_RETAIN (add Retain)
         else if (src.Contains("TRANSFIGURE") || pk.Contains("TRANSFIGURE"))
