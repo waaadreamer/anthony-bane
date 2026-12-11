@@ -90,6 +90,7 @@ def _ppo_v3_loss_impl(
     m_mcts_ovr: torch.Tensor | None = None,
     m_pi_mcts: torch.Tensor | None = None,
     mcts_kl_coef: torch.Tensor | float = 0.0,
+    m_critic_mask: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
     torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
@@ -125,14 +126,20 @@ def _ppo_v3_loss_impl(
         pg_loss = (torch.max(pg1, pg2) * pg_mask).sum() / pg_denom
 
     full_mask = 1.0 - m_is_prac
-    full_denom = full_mask.sum().clamp(min=1.0)
+    if m_critic_mask is not None:
+        vf_full_mask = full_mask * m_critic_mask
+        hp_mask_eff = m_hp_mask * m_critic_mask
+    else:
+        vf_full_mask = full_mask
+        hp_mask_eff = m_hp_mask
+    full_denom = vf_full_mask.sum().clamp(min=1.0)
     prac_denom = m_is_prac.sum().clamp(min=1.0)
 
     v_win_bce_per = F.binary_cross_entropy_with_logits(vw_f, mret_w, reduction="none")
-    v_win_loss = (v_win_bce_per * full_mask).sum() / full_denom
+    v_win_loss = (v_win_bce_per * vf_full_mask).sum() / full_denom
 
     v_mile_ce_per = twohot_ce_loss(vm_logits, mret_m, mile_min, mile_max, mile_bins)
-    v_mile_loss = (v_mile_ce_per * full_mask).sum() / full_denom
+    v_mile_loss = (v_mile_ce_per * vf_full_mask).sum() / full_denom
 
     v_combat_ce_per = twohot_ce_loss(vc_logits, mret_c, combat_min, combat_max, combat_bins)
     v_combat_loss = (v_combat_ce_per * m_is_prac).sum() / prac_denom
@@ -140,9 +147,9 @@ def _ppo_v3_loss_impl(
     vf_total = v_win_loss + 0.5 * v_mile_loss + 0.5 * v_combat_loss
 
     # Post-combat HP fraction auxiliary head (always keeps aux_hp_head in autograd graph when enabled)
-    hp_denom = m_hp_mask.sum().clamp(min=1.0)
+    hp_denom = hp_mask_eff.sum().clamp(min=1.0)
     aux_hp_per = F.binary_cross_entropy_with_logits(hp_f, m_hp_tgt, reduction="none")
-    aux_hp_loss = (aux_hp_per * m_hp_mask).sum() / hp_denom
+    aux_hp_loss = (aux_hp_per * hp_mask_eff).sum() / hp_denom
 
     c_mask = 1.0 - mmc
     ent_weights = mmc * ent_m_t + c_mask * ent_c_t
@@ -225,6 +232,7 @@ def _ppo_v3_loss_with_stats(
     m_mcts_ovr: torch.Tensor | None = None,
     m_pi_mcts: torch.Tensor | None = None,
     mcts_kl_coef: torch.Tensor | float = 0.0,
+    m_critic_mask: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compiled-friendly wrapper fusing all 12 detached metric scalars into one (12,) float64 vector."""
     (
@@ -251,6 +259,7 @@ def _ppo_v3_loss_with_stats(
         m_mcts_ovr=m_mcts_ovr,
         m_pi_mcts=m_pi_mcts,
         mcts_kl_coef=mcts_kl_coef,
+        m_critic_mask=m_critic_mask,
     )
     stats = torch.stack(
         [
@@ -311,6 +320,11 @@ def main() -> None:
     p.add_argument("--hard-seed-prob", type=float, default=0.0)
     p.add_argument("--hard-seed-unlock-wr", type=float, default=0.70)
     p.add_argument("--hard-seed-retries", type=int, default=2)
+    p.add_argument("--hard-seed-boundary-retries", type=int, default=6, help="v4.1 B-PPO: finite retries for promoted solvable boundary seeds (0<p<1)")
+    p.add_argument("--hard-seed-cooldown-end", type=float, default=-1.0, help="v4.1 B-PPO: if >=0 under WSD, linearly anneal hard_seed_prob to this value over cooldown_steps")
+    p.add_argument("--hard-seed-protect-critic", action="store_true", help="v4.1 B-PPO: mask vf_loss & aux_hp_loss strictly to fresh (was_hard_seed==0) steps so V_win stays calibrated")
+    p.add_argument("--hard-seed-separate-norm", action="store_true", help="v4.1 B-PPO: normalize fresh and hard-seed advantages separately to zero-mean/unit-std")
+    p.add_argument("--char-rank-counts", type=str, default="", help="Optional 6 comma-separated GPU rank counts for (defect,ironclad,silent,regent,necrobinder,fool) summing to world_size, e.g. 4,6,4,4,6,8")
     p.add_argument("--batch-stages", type=str, default="32768,65536,131072")
     p.add_argument("--batch-milestones", type=str, default="0,1500000000,3500000000")
     p.add_argument("--lr-stages", type=str, default="2e-4,1e-4,5e-5,2.5e-5,1e-5")
@@ -470,18 +484,33 @@ def main() -> None:
 
     MIXED_ALL_CHARS = ("defect", "ironclad", "silent", "regent", "necrobinder", "fool")
     per_rank_6char = bool(args.character == "mixed_all" and world >= len(MIXED_ALL_CHARS))
+    eval_char_slot_idx = 0
     if per_rank_6char:
-        # Exact 1/6 (16.67%) training balance for ANY world size (e.g. 32 = 5*6 + 2):
-        # First (world // 6) * 6 ranks get pure per-character envs; remainder ranks run uniform mixed_all!
-        n_balanced = (world // len(MIXED_ALL_CHARS)) * len(MIXED_ALL_CHARS)
-        rank_char = MIXED_ALL_CHARS[rank % len(MIXED_ALL_CHARS)] if rank < n_balanced else "mixed_all"
-        # For per-character parallel eval, assign remainder ranks to highest-variance chars (necrobinder/fool)
-        eval_rem_chars = ("necrobinder", "fool", "ironclad", "silent", "regent", "defect")
-        eval_char = (
-            MIXED_ALL_CHARS[rank % len(MIXED_ALL_CHARS)]
-            if rank < n_balanced
-            else eval_rem_chars[(rank - n_balanced) % len(eval_rem_chars)]
-        )
+        if args.char_rank_counts.strip():
+            cnts = [int(x.strip()) for x in args.char_rank_counts.split(",") if x.strip()]
+            if len(cnts) != len(MIXED_ALL_CHARS) or sum(cnts) != world or any(c < 1 for c in cnts):
+                raise ValueError(
+                    f"--char-rank-counts={args.char_rank_counts!r} must have 6 positive integers summing to world={world}"
+                )
+            rank_assign: list[str] = []
+            for ch, c_num in zip(MIXED_ALL_CHARS, cnts):
+                rank_assign.extend([ch] * c_num)
+            rank_char = rank_assign[rank]
+            eval_char = rank_char
+            eval_char_slot_idx = sum(1 for r_i in range(rank) if rank_assign[r_i] == eval_char)
+        else:
+            # Exact 1/6 (16.67%) training balance for ANY world size (e.g. 32 = 5*6 + 2):
+            # First (world // 6) * 6 ranks get pure per-character envs; remainder ranks run uniform mixed_all!
+            n_balanced = (world // len(MIXED_ALL_CHARS)) * len(MIXED_ALL_CHARS)
+            rank_char = MIXED_ALL_CHARS[rank % len(MIXED_ALL_CHARS)] if rank < n_balanced else "mixed_all"
+            # For per-character parallel eval, assign remainder ranks to highest-variance chars (necrobinder/fool)
+            eval_rem_chars = ("necrobinder", "fool", "ironclad", "silent", "regent", "defect")
+            eval_char = (
+                MIXED_ALL_CHARS[rank % len(MIXED_ALL_CHARS)]
+                if rank < n_balanced
+                else eval_rem_chars[(rank - n_balanced) % len(eval_rem_chars)]
+            )
+            eval_char_slot_idx = rank // len(MIXED_ALL_CHARS)
     else:
         rank_char = args.character
         eval_char = args.character
@@ -941,11 +970,12 @@ def main() -> None:
         b_vcombat_cpu = torch.zeros((T, N), dtype=torch.float32)
         b_lethal_ovr_cpu = torch.zeros((T, N), dtype=torch.uint8)
         b_lethal_fnd_cpu = torch.zeros((T, N), dtype=torch.uint8)
+        b_was_hard_cpu = torch.zeros((T, N), dtype=torch.uint8)
     else:
         b_is_macro_cpu = b_was_prac_cpu = b_dones_cpu = b_cend_cpu = b_cend_hp_cpu = None  # type: ignore[assignment]
         b_rew_win_cpu = b_rew_mile_cpu = b_rew_combat_cpu = None  # type: ignore[assignment]
         b_vwin_cpu = b_vmile_cpu = b_vcombat_cpu = None  # type: ignore[assignment]
-        b_lethal_ovr_cpu = b_lethal_fnd_cpu = None  # type: ignore[assignment]
+        b_lethal_ovr_cpu = b_lethal_fnd_cpu = b_was_hard_cpu = None  # type: ignore[assignment]
 
     acts_cpu_h = [eh.actions_buf for eh in env_halves]
     ones_priv_h = [torch.ones((s1 - s0,), dtype=torch.float32, device=device) for (s0, s1) in env_slices]
@@ -976,6 +1006,7 @@ def main() -> None:
         info_np_ep_act = info_views_cpu["ep_act"].numpy()
         info_np_lethal_ovr = info_views_cpu["lethal_overridden"].numpy()
         info_np_lethal_fnd = info_views_cpu["lethal_found"].numpy()
+        info_np_was_hard = info_views_cpu["was_hard_seed"].numpy()
 
         b_info_slabs_gpu_stor = torch.empty((n_halves, T, info_slab_i64), dtype=torch.int64, device=device)
         b_info_slabs_gpu = b_info_slabs_gpu_stor.view(torch.uint8)
@@ -1079,6 +1110,7 @@ def main() -> None:
         s_hp_m = torch.empty((B_flat,), dtype=torch.float32, device=buf_dev)
         s_is_prac = torch.empty((B_flat,), dtype=torch.uint8, device=buf_dev)
         s_lethal_ovr = torch.empty((B_flat,), dtype=torch.uint8, device=buf_dev)
+        s_critic_mask = torch.empty((B_flat,), dtype=torch.uint8, device=buf_dev)
         if emit_priv_train:
             s_pg = torch.empty((B_flat, env.priv_global_f), dtype=feat_dtype, device=buf_dev)
             s_ptt = torch.empty((B_flat, env.priv_max_tokens), dtype=torch.uint8, device=buf_dev)
@@ -1090,6 +1122,7 @@ def main() -> None:
         s_mc_f = torch.empty((B_flat,), dtype=torch.float32, device=buf_dev)
         s_is_prac_f = torch.empty((B_flat,), dtype=torch.float32, device=buf_dev)
         s_lethal_ovr_f = torch.empty((B_flat,), dtype=torch.float32, device=buf_dev)
+        s_critic_mask_f = torch.empty((B_flat,), dtype=torch.float32, device=buf_dev)
         if args.mcts_rollout:
             s_mcts_ovr: torch.Tensor | None = torch.empty((B_flat,), dtype=torch.uint8, device=buf_dev)
             s_mcts_ovr_f: torch.Tensor | None = torch.empty((B_flat,), dtype=torch.float32, device=buf_dev)
@@ -1211,7 +1244,7 @@ def main() -> None:
             combat_support=combat_support,
             eval_env=eval_env,
             target_episodes_global=eps_per_rank,
-            eval_seed=args.eval_seed + (rank // len(MIXED_ALL_CHARS)) * 100_000,
+            eval_seed=args.eval_seed + eval_char_slot_idx * 100_000,
             rank=0,
             world=1,
             device=device,
@@ -1413,6 +1446,7 @@ def main() -> None:
                     f"[AutoBan Upd {upd}] prob={cur_abp:.2f} k={args.auto_ban_k} | {auto_ban_mgr.summary_str()}",
                     flush=True,
                 )
+        hs_now = 0.0
         if isinstance(scheduler, AdaptivePhaseScheduler):
             ctrl = scheduler.get_env_controls()
             ent_c = ctrl["ent_coef_combat"]
@@ -1421,13 +1455,24 @@ def main() -> None:
             hs_now = ctrl["hard_seed_prob"]
             for eh in env_halves:
                 eh.set_curriculum(warmup_now, args.combat_practice_prob, args.ascension)
-                eh.set_hard_seed(hs_now, args.hard_seed_retries)
+                eh.set_hard_seed(hs_now, args.hard_seed_retries, boundary_retries=args.hard_seed_boundary_retries)
         else:
+            if args.hard_seed_prob > 0.0:
+                hs_now = args.hard_seed_prob if last_eval_wr >= args.hard_seed_unlock_wr else 0.0
+                if (
+                    args.schedule_mode == "wsd"
+                    and args.cooldown_steps > 0
+                    and args.hard_seed_cooldown_end >= 0.0
+                    and hs_now > 0.0
+                ):
+                    cd_start = max(0, args.total_steps - args.cooldown_steps)
+                    if global_steps >= cd_start:
+                        cd_frac = min(1.0, (global_steps - cd_start) / float(args.cooldown_steps))
+                        hs_now = args.hard_seed_prob + cd_frac * (args.hard_seed_cooldown_end - args.hard_seed_prob)
             for eh in env_halves:
                 eh.set_curriculum(warmup_now, args.combat_practice_prob, args.ascension)
                 if args.hard_seed_prob > 0.0:
-                    hs_now = args.hard_seed_prob if last_eval_wr >= args.hard_seed_unlock_wr else 0.0
-                    eh.set_hard_seed(hs_now, args.hard_seed_retries)
+                    eh.set_hard_seed(hs_now, args.hard_seed_retries, boundary_retries=args.hard_seed_boundary_retries)
                 if args.card_ban_prob > 0.0 and ban_card_groups:
                     eh.set_card_ban_groups(cur_cbp, ban_card_groups)
             ent_scale = args.ent_min_scale + (1.0 - args.ent_min_scale) * (1.0 - frac)
@@ -1588,12 +1633,15 @@ def main() -> None:
             raw_adv_full = gae_out_gpu["raw_adv_full"].view(B_flat)
             raw_adv_prac = gae_out_gpu["adv_prac"].view(B_flat)
             f_lethal_ovr = info_views_gpu["lethal_overridden"].reshape(B_flat)
+            f_was_hard = info_views_gpu["was_hard_seed"].reshape(B_flat)
+            f_critic_mask = (1 - f_was_hard) if args.hard_seed_protect_critic else torch.ones_like(f_is_prac)
             f_mcts_ovr = b_mcts_ovr.view(B_flat) if b_mcts_ovr is not None else None
-            if args.lethal_assist_prob > 0.0 or (mcts_roll_active_upd and f_mcts_ovr is not None):
+            use_sep_hard_norm = bool(args.hard_seed_separate_norm and args.hard_seed_prob > 0.0)
+            if args.lethal_assist_prob > 0.0 or (mcts_roll_active_upd and f_mcts_ovr is not None) or use_sep_hard_norm:
                 non_ovr_b = f_lethal_ovr.eq(0)
                 if mcts_roll_active_upd and f_mcts_ovr is not None:
                     non_ovr_b = non_ovr_b & f_mcts_ovr.eq(0)
-                mf_b = f_is_prac.eq(0) & non_ovr_b
+                mf_b = f_is_prac.eq(0) & non_ovr_b & (f_was_hard.eq(0) if use_sep_hard_norm else True)
                 mp_b = f_is_prac.ne(0) & non_ovr_b
                 mf_f = mf_b.float()
                 mp_f = mp_b.float()
@@ -1661,6 +1709,21 @@ def main() -> None:
                 raw_adv_full, raw_adv_prac, f_is_prac, b_adv_gpu,
                 mean_f, inv_std_f, valid_f, mean_p, inv_std_p, valid_p,
             )
+            if use_sep_hard_norm:
+                non_ovr_h = f_lethal_ovr.eq(0)
+                if mcts_roll_active_upd and f_mcts_ovr is not None:
+                    non_ovr_h = non_ovr_h & f_mcts_ovr.eq(0)
+                mh_b = f_is_prac.eq(0) & non_ovr_h & f_was_hard.ne(0)
+                mh_f = mh_b.float()
+                rh_m = raw_adv_full * mh_f
+                h_stats = torch.stack([rh_m.double().sum(), (rh_m * rh_m).double().sum(), mh_f.double().sum()])
+                if not per_rank_6char and world > 1 and dist.is_initialized():
+                    dist.all_reduce(h_stats, op=dist.ReduceOp.SUM)
+                s1_h, s2_h, cnt_h = h_stats.cpu().tolist()
+                if cnt_h >= 64.0:
+                    mean_h = s1_h / cnt_h
+                    inv_std_h = 1.0 / (math.sqrt(max(0.0, s2_h / cnt_h - mean_h * mean_h)) + 1e-8)
+                    f_adv = torch.where(f_is_prac.eq(0) & f_was_hard.ne(0), (raw_adv_full - mean_h) * inv_std_h, f_adv)
             f_ret_w = gae_out_gpu["ret_win"].view(B_flat)
             f_ret_m = gae_out_gpu["ret_mile"].view(B_flat)
             f_ret_c = gae_out_gpu["ret_combat"].view(B_flat)
@@ -1668,6 +1731,7 @@ def main() -> None:
             f_hp_m = gae_out_gpu["hp_mask"].view(B_flat)
             leth_ovr_frac = float(info_np_lethal_ovr.mean()) if args.lethal_assist_prob > 0.0 else 0.0
             leth_fnd_frac = float(info_np_lethal_fnd.mean()) if args.lethal_assist_prob > 0.0 else 0.0
+            hard_step_frac = float(info_np_was_hard.mean()) if args.hard_seed_prob > 0.0 else 0.0
 
             should_log = (args.log_every_updates > 0 and upd % args.log_every_updates == 0) or upd == total_updates
             if rank == 0 and should_log:
@@ -1706,6 +1770,7 @@ def main() -> None:
                 b_cend_hp_cpu[t_step, s0:s1].copy_(info["combat_end_hp_frac"])
                 b_lethal_ovr_cpu[t_step, s0:s1].copy_(info["lethal_overridden"])
                 b_lethal_fnd_cpu[t_step, s0:s1].copy_(info["lethal_found"])
+                b_was_hard_cpu[t_step, s0:s1].copy_(info["was_hard_seed"])
 
                 prac_dones = (info["dones"] == 1) & (info["was_practice"] == 1)
                 if prac_dones.any():
@@ -1947,11 +2012,22 @@ def main() -> None:
 
             f_prac_mask = b_was_prac_cpu.view(B_flat).ne(0)
             f_non_ovr = b_lethal_ovr_cpu.view(B_flat).eq(0)
+            f_was_hard_cpu = b_was_hard_cpu.view(B_flat)
             f_full_mask = (~f_prac_mask) & f_non_ovr
             f_prac_norm_mask = f_prac_mask & f_non_ovr
             raw_adv_full = (gae_out["adv_win"] + alpha_mile_now * gae_out["adv_mile"]).view(B_flat)
             raw_adv_prac = gae_out["adv_prac"].view(B_flat)
-            norm_adv_full = normalize_masked_global(raw_adv_full, f_full_mask, world, device)
+            if args.hard_seed_separate_norm and args.hard_seed_prob > 0.0:
+                f_fresh_m = f_full_mask & f_was_hard_cpu.eq(0)
+                f_hard_m = f_full_mask & f_was_hard_cpu.ne(0)
+                norm_adv_fresh = normalize_masked_global(raw_adv_full, f_fresh_m, world, device)
+                if int(f_hard_m.sum().item()) >= 64:
+                    norm_adv_hard = normalize_masked_global(raw_adv_full, f_hard_m, world, device)
+                    norm_adv_full = torch.where(f_was_hard_cpu.ne(0), norm_adv_hard, norm_adv_fresh)
+                else:
+                    norm_adv_full = norm_adv_fresh
+            else:
+                norm_adv_full = normalize_masked_global(raw_adv_full, f_full_mask, world, device)
             norm_adv_prac = normalize_masked_global(raw_adv_prac, f_prac_norm_mask, world, device)
             f_adv_cpu = torch.where(f_prac_mask, norm_adv_prac, norm_adv_full)
 
@@ -1963,9 +2039,12 @@ def main() -> None:
             f_hp_m = hp_mask_cpu.view(B_flat).to(buf_dev, non_blocking=use_gpu_buf)
             f_is_prac = b_was_prac_cpu.view(B_flat).to(buf_dev, non_blocking=use_gpu_buf)
             f_lethal_ovr = b_lethal_ovr_cpu.view(B_flat).to(buf_dev, non_blocking=use_gpu_buf)
+            f_critic_mask_cpu = (1 - f_was_hard_cpu) if args.hard_seed_protect_critic else torch.ones_like(f_was_hard_cpu)
+            f_critic_mask = f_critic_mask_cpu.to(buf_dev, non_blocking=use_gpu_buf)
             f_mcts_ovr = b_mcts_ovr.view(B_flat) if b_mcts_ovr is not None else None
             leth_ovr_frac = float(b_lethal_ovr_cpu.float().mean().item()) if args.lethal_assist_prob > 0.0 else 0.0
             leth_fnd_frac = float(b_lethal_fnd_cpu.float().mean().item()) if args.lethal_assist_prob > 0.0 else 0.0
+            hard_step_frac = float(b_was_hard_cpu.float().mean().item()) if args.hard_seed_prob > 0.0 else 0.0
 
         # ------------------------------------------------------------------
         # 2. Optional 1:1 Online MCTS Side-Stream Collection (wall-clock capped)
@@ -2065,13 +2144,13 @@ def main() -> None:
                 f_g, f_rl, f_at, f_ae, f_af, f_de, f_dc, f_dm, f_re,
                 f_ppi, f_ppa, f_ept, f_epi, f_epa,
                 f_cm, f_cs, f_cd, f_csem, f_cf, f_mc, f_ac, f_lp,
-                f_adv, f_ret_w, f_ret_m, f_ret_c, f_hp_t, f_hp_m, f_is_prac, f_lethal_ovr,
+                f_adv, f_ret_w, f_ret_m, f_ret_c, f_hp_t, f_hp_m, f_is_prac, f_lethal_ovr, f_critic_mask,
             ]
             shuf_all = [
                 s_g, s_rl, s_at, s_ae, s_af, s_de, s_dc, s_dm, s_re,
                 s_ppi, s_ppa, s_ept, s_epi, s_epa,
                 s_cm, s_cs, s_cd, s_csem, s_cf, s_mc, s_ac, s_lp,
-                s_adv, s_ret_w, s_ret_m, s_ret_c, s_hp_t, s_hp_m, s_is_prac, s_lethal_ovr,
+                s_adv, s_ret_w, s_ret_m, s_ret_c, s_hp_t, s_hp_m, s_is_prac, s_lethal_ovr, s_critic_mask,
             ]
             if emit_priv_train:
                 assert f_pg is not None and f_ptt is not None and f_pte is not None and f_ptf is not None
@@ -2093,6 +2172,7 @@ def main() -> None:
                 s_mc_f.copy_(s_mc)
                 s_is_prac_f.copy_(s_is_prac)
                 s_lethal_ovr_f.copy_(s_lethal_ovr)
+                s_critic_mask_f.copy_(s_critic_mask)
                 if args.mcts_rollout:
                     assert s_mcts_ovr_f is not None and s_mcts_ovr is not None
                     s_mcts_ovr_f.copy_(s_mcts_ovr)
@@ -2179,6 +2259,7 @@ def main() -> None:
                         mhpt, mhpm = s_hp_t[s0:s1], s_hp_m[s0:s1]
                         mpr = s_is_prac_f[s0:s1]
                         mlo = s_lethal_ovr_f[s0:s1]
+                        mcm_vf = s_critic_mask_f[s0:s1]
                         mmc = s_mc_f[s0:s1]
                         if emit_priv_train:
                             assert s_pg is not None and s_ptt is not None and s_pte is not None and s_ptf is not None
@@ -2213,6 +2294,7 @@ def main() -> None:
                         mhpt, mhpm = _get(f_hp_t), _get(f_hp_m)
                         mpr = _get(f_is_prac).float()
                         mlo = _get(f_lethal_ovr).float()
+                        mcm_vf = _get(f_critic_mask).float()
                         mmc = mmc_u8.float()
 
                         if emit_priv_train:
@@ -2259,6 +2341,7 @@ def main() -> None:
                             cfg.combat_min, cfg.combat_max, cfg.combat_bins,
                             args.macro_pg_weight,
                             mm_ovr, m_pi, mcts_kl_coef_t,
+                            mcm_vf,
                         )
                         loss.backward()
 
@@ -2308,7 +2391,44 @@ def main() -> None:
             if brake_msg and rank == 0:
                 print(f"[AdaptiveFSM Upd {upd}] {brake_msg}", flush=True)
 
-        if rank == 0 and ((args.log_every_updates > 0 and upd % args.log_every_updates == 0) or upd == total_updates):
+        should_log_upd = (args.log_every_updates > 0 and upd % args.log_every_updates == 0) or upd == total_updates
+        hs_str = ""
+        hs_log_dict: dict[str, Any] = {}
+        if should_log_upd and args.hard_seed_prob > 0.0:
+            hs_vec = torch.zeros((9,), dtype=torch.float64, device=device)
+            for eh in env_halves:
+                hst = eh.get_hard_seed_stats()
+                hs_vec[0] += float(hst["probe_pool"])
+                hs_vec[1] += float(hst["bnd_pool"])
+                hs_vec[2] += float(hst["fresh_wins"])
+                hs_vec[3] += float(hst["fresh_losses"])
+                hs_vec[4] += float(hst["probe_wins"])
+                hs_vec[5] += float(hst["probe_losses"])
+                hs_vec[6] += float(hst["bnd_wins"])
+                hs_vec[7] += float(hst["bnd_losses"])
+            hs_vec[8] = float(hard_step_frac)
+            if world > 1 and dist.is_initialized():
+                dist.all_reduce(hs_vec, op=dist.ReduceOp.SUM)
+            hv = hs_vec.cpu().tolist()
+            g_hfrac = hv[8] / float(max(1, world))
+            g_fwr = hv[2] / max(1.0, hv[2] + hv[3])
+            g_pwr = hv[4] / max(1.0, hv[4] + hv[5])
+            g_bwr = hv[6] / max(1.0, hv[6] + hv[7])
+            hs_str = (
+                f" hs=(p={hs_now:.2f} frac={g_hfrac*100:.1f}% pool=P:{int(hv[0])}/B:{int(hv[1])} "
+                f"fWR={g_fwr*100:.1f}% pWR={g_pwr*100:.1f}% bWR={g_bwr*100:.1f}%)"
+            )
+            hs_log_dict = {
+                "hs_prob": round(hs_now, 4),
+                "hs_step_frac": round(g_hfrac, 4),
+                "hs_probe_pool": int(hv[0]),
+                "hs_bnd_pool": int(hv[1]),
+                "hs_fresh_wr": round(g_fwr, 5),
+                "hs_probe_wr": round(g_pwr, 5),
+                "hs_bnd_wr": round(g_bwr, 5),
+            }
+
+        if rank == 0 and should_log_upd:
             elapsed = time.perf_counter() - t_start
             sps = (global_steps - session_start_steps) / max(1e-6, elapsed)
             wr = float(np.mean(ep_wins_window)) if ep_wins_window else 0.0
@@ -2353,7 +2473,7 @@ def main() -> None:
                 f"(roll={dt_roll:.2f}s opt={dt_opt:.2f}s vram={peak_gb:.1f}G B={eff_global_batch//1024}K) | "
                 f"WR={wr*100:.2f}% floor={fl:.1f} act={ac:.2f} | "
                 f"pg={pg_avg:.4f} vw={vw_avg:.4f} vm={vm_avg:.3f} vc={vc_avg:.3f} hp={hp_avg:.3f} evM={ev_mile:.3f} "
-                f"kl={kl_avg:.4f} clip={clip_avg*100:.1f}% entC={ent_c_avg:.3f} entM={ent_m_avg:.3f}{leth_str}{mcts_str} "
+                f"kl={kl_avg:.4f} clip={clip_avg*100:.1f}% entC={ent_c_avg:.3f} entM={ent_m_avg:.3f}{leth_str}{mcts_str}{hs_str} "
                 f"pWR={[round(float(x)*100, 1) for x in pool_wr]} lr={lr_now:.2e}",
                 flush=True,
             )
@@ -2370,6 +2490,7 @@ def main() -> None:
                     "dt_opt": round(dt_opt, 4),
                     "peak_vram_gb": round(peak_gb, 2),
                     "train_wr": round(wr, 5),
+                    **hs_log_dict,
                     "train_floor": round(fl, 3),
                     "train_act": round(ac, 3),
                     "pg_loss": round(pg_avg, 5),

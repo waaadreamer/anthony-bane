@@ -95,6 +95,15 @@ def bind_e2e_v3_api(lib: ctypes.CDLL) -> None:
     if hasattr(lib, "e2e_v3_vec_set_hard_seed"):
         lib.e2e_v3_vec_set_hard_seed.argtypes = [vp, f32, i32]
         lib.e2e_v3_vec_set_hard_seed.restype = None
+    if hasattr(lib, "e2e_v3_vec_set_hard_seed_v4"):
+        lib.e2e_v3_vec_set_hard_seed_v4.argtypes = [vp, f32, i32, i32]
+        lib.e2e_v3_vec_set_hard_seed_v4.restype = None
+    if hasattr(lib, "e2e_v3_vec_get_last_hard_seed_flags"):
+        lib.e2e_v3_vec_get_last_hard_seed_flags.argtypes = [vp, u8_p]
+        lib.e2e_v3_vec_get_last_hard_seed_flags.restype = None
+    if hasattr(lib, "e2e_v3_vec_get_hard_seed_stats"):
+        lib.e2e_v3_vec_get_hard_seed_stats.argtypes = [vp, ctypes.POINTER(ctypes.c_int64)]
+        lib.e2e_v3_vec_get_hard_seed_stats.restype = None
     if hasattr(lib, "e2e_v3_vec_drain_completed_runs"):
         lib.e2e_v3_vec_drain_completed_runs.argtypes = [vp, i32_p, u8_p, u8_p, u8_p, u16_p, i32]
         lib.e2e_v3_vec_drain_completed_runs.restype = i32
@@ -368,6 +377,7 @@ class E2Ev3VectorEnv:
             ("prac_double_boss_win", (self.n_envs,), torch.uint8),
             ("lethal_overridden", (self.n_envs,), torch.uint8),
             ("lethal_found", (self.n_envs,), torch.uint8),
+            ("was_hard_seed", (self.n_envs,), torch.uint8),
         ]
         self._info_slab_specs: list[tuple[str, int, int, tuple[int, ...], torch.dtype]] = []
         info_byte_off = 0
@@ -402,7 +412,9 @@ class E2Ev3VectorEnv:
         self.prac_double_boss_win = info_views["prac_double_boss_win"]
         self.lethal_overridden = info_views["lethal_overridden"]
         self.lethal_found = info_views["lethal_found"]
+        self.was_hard_seed = info_views["was_hard_seed"]
         self._lethal_enabled = False
+        self._hard_seed_ever_enabled = False
 
         # Zero-copy NumPy views for fast hot-loop checks & single-memcpy info capture
         self.info_slab_np = self.info_slab.numpy()
@@ -499,6 +511,7 @@ class E2Ev3VectorEnv:
         )
         self._p_l_ovr = ptr(self.lethal_overridden, u8_p)
         self._p_l_fnd = ptr(self.lethal_found, u8_p)
+        self._p_was_hard = ptr(self.was_hard_seed, u8_p)
         self.env_z = alloc((self.n_envs,), torch.uint8)
         self.env_z_np = self.env_z.numpy()
         self._p_env_z = ptr(self.env_z, u8_p)
@@ -618,6 +631,8 @@ class E2Ev3VectorEnv:
         )
         if self._lethal_enabled:
             self.lib.e2e_v3_vec_get_last_lethal_flags(self._vec, self._p_l_ovr, self._p_l_fnd)
+        if self._hard_seed_ever_enabled and hasattr(self.lib, "e2e_v3_vec_get_last_hard_seed_flags"):
+            self.lib.e2e_v3_vec_get_last_hard_seed_flags(self._vec, self._p_was_hard)
         if self._domino_enabled and hasattr(self.lib, "e2e_v3_vec_get_env_z"):
             self.lib.e2e_v3_vec_get_env_z(self._vec, self._p_env_z)
 
@@ -743,12 +758,32 @@ class E2Ev3VectorEnv:
             self._vec, float(prob), f_arr, s_arr, len(sizes), c_arr, len(crutch_ids)
         )
 
-    def set_hard_seed(self, prob: float, max_retries: int = 2) -> None:
+    def set_hard_seed(self, prob: float, max_retries: int = 2, boundary_retries: int | None = None) -> None:
+        if prob > 0.0:
+            self._hard_seed_ever_enabled = True
+        if boundary_retries is not None and hasattr(self.lib, "e2e_v3_vec_set_hard_seed_v4"):
+            self.lib.e2e_v3_vec_set_hard_seed_v4(self._vec, float(prob), int(max_retries), int(boundary_retries))
+            return
         if not hasattr(self.lib, "e2e_v3_vec_set_hard_seed"):
             if prob > 0.0:
                 raise RuntimeError("Loaded libsts2_env does not export e2e_v3_vec_set_hard_seed")
             return
         self.lib.e2e_v3_vec_set_hard_seed(self._vec, float(prob), int(max_retries))
+
+    def get_hard_seed_stats(self) -> dict[str, int]:
+        arr = np.zeros((8,), dtype=np.int64)
+        if hasattr(self.lib, "e2e_v3_vec_get_hard_seed_stats"):
+            self.lib.e2e_v3_vec_get_hard_seed_stats(self._vec, arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)))
+        return {
+            "probe_pool": int(arr[0]),
+            "bnd_pool": int(arr[1]),
+            "fresh_wins": int(arr[2]),
+            "fresh_losses": int(arr[3]),
+            "probe_wins": int(arr[4]),
+            "probe_losses": int(arr[5]),
+            "bnd_wins": int(arr[6]),
+            "bnd_losses": int(arr[7]),
+        }
 
     def drain_completed_runs(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         if not hasattr(self.lib, "e2e_v3_vec_drain_completed_runs"):
@@ -869,6 +904,8 @@ class E2Ev3VectorEnv:
         )
         if self._lethal_enabled:
             self.lib.e2e_v3_vec_get_last_lethal_flags(self._vec, self._p_l_ovr, self._p_l_fnd)
+        if self._hard_seed_ever_enabled and hasattr(self.lib, "e2e_v3_vec_get_last_hard_seed_flags"):
+            self.lib.e2e_v3_vec_get_last_hard_seed_flags(self._vec, self._p_was_hard)
         if self._domino_enabled and hasattr(self.lib, "e2e_v3_vec_get_env_z"):
             self.lib.e2e_v3_vec_get_env_z(self._vec, self._p_env_z)
         info = {
@@ -888,6 +925,7 @@ class E2Ev3VectorEnv:
             "prac_double_boss_win": self.prac_double_boss_win,
             "lethal_overridden": self.lethal_overridden,
             "lethal_found": self.lethal_found,
+            "was_hard_seed": self.was_hard_seed,
         }
         return self.obs_dict(), info
 

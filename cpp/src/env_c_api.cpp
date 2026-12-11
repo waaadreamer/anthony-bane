@@ -229,10 +229,15 @@ STS2_API E2Ev3VectorEnv* e2e_v3_vec_create(
     v->last_lethal_found.assign(n, 0);
     v->env_z.assign(n, 0);
     v->env_run_seed.assign(n, 0);
+    v->env_seed_tier.assign(n, 0);
+    v->step_was_hard_seed.assign(n, 0);
     v->step_completed.resize(n);
     v->step_has_completed.assign(n, 0);
-    v->step_failed_seed.assign(n, 0);
-    v->step_used_fail_idx.assign(n, -1);
+    v->step_done_seed.assign(n, 0);
+    v->step_done_tier.assign(n, 0);
+    v->step_done_won.assign(n, 0);
+    v->step_used_probe_idx.assign(n, -1);
+    v->step_used_bnd_idx.assign(n, -1);
     v->step_offered_ids.assign(n * MAX_CARD_REWARD_OPTS, 0);
     v->step_offered_cnt.assign(n, 0);
     v->step_picked_id.assign(n, 0);
@@ -290,6 +295,8 @@ STS2_API void e2e_v3_vec_set_character(E2Ev3VectorEnv* v, int32_t character_mode
             const uint8_t z_new = sample_domino_z_v32(*v, rseed);
             v->env_z[i] = z_new;
             v->env_run_seed[i] = rseed;
+            v->env_seed_tier[i] = 0;
+            v->step_was_hard_seed[i] = 0;
             run_reset(v->envs[i], rseed, v->ascension, v->warmup_inject_prob, resolve_env_character(v->character_mode, rseed), v->enable_allow_cross_class != 0);
             maybe_apply_card_bans(*v, v->envs[i], rseed, z_new);
             v->practice_pool_id[i] = -1;
@@ -385,6 +392,8 @@ STS2_API void e2e_v3_vec_reset_all(E2Ev3VectorEnv* v, uint64_t base_seed) {
             const uint8_t z_new = sample_domino_z_v32(*v, rseed);
             v->env_z[i] = z_new;
             v->env_run_seed[i] = rseed;
+            v->env_seed_tier[i] = 0;
+            v->step_was_hard_seed[i] = 0;
             run_reset(v->envs[i], rseed, v->ascension, v->warmup_inject_prob, resolve_env_character(v->character_mode, rseed), v->enable_allow_cross_class != 0);
             maybe_apply_card_bans(*v, v->envs[i], rseed, z_new);
             v->practice_pool_id[i] = -1;
@@ -476,7 +485,8 @@ STS2_API void e2e_v3_vec_step_batch(
         ? (static_cast<double>(v->combat_practice_prob) * std::min(1.0, active_w / 0.25))
         : 0.0;
 
-    const int n_fail_seeds = static_cast<int>(v->failed_seeds.size());
+    const int n_probe_seeds = static_cast<int>(v->probe_seeds.size());
+    const int n_bnd_seeds   = static_cast<int>(v->boundary_seeds.size());
 
     get_e2e_v3_pool().parallel_for(n, 64, [&](int s0, int e0) {
         for (int i = s0; i < e0; ++i) {
@@ -484,8 +494,11 @@ STS2_API void e2e_v3_vec_step_batch(
             v->harvest_pool[i] = -1;
             v->harvest_is_fail[i] = 0;
             v->step_has_completed[i] = 0;
-            v->step_failed_seed[i] = 0;
-            v->step_used_fail_idx[i] = -1;
+            v->step_done_seed[i] = 0;
+            v->step_done_tier[i] = 0;
+            v->step_done_won[i] = 0;
+            v->step_used_probe_idx[i] = -1;
+            v->step_used_bnd_idx[i] = -1;
             v->step_offered_cnt[i] = 0;
             v->step_picked_id[i] = 0;
 
@@ -502,8 +515,10 @@ STS2_API void e2e_v3_vec_step_batch(
 
             const uint8_t prev_phase = r.phase;
             const uint8_t prev_prac  = r.is_combat_practice;
+            const uint8_t prev_tier  = v->env_seed_tier[i];
             const uint8_t prev_room_type = r.current_room_type;
             const int8_t  cur_pool   = v->practice_pool_id[i];
+            v->step_was_hard_seed[i] = (!prev_prac && prev_tier > 0) ? 1 : 0;
 
             // v3.2 Online Card Offer/Pick tracking on real Full-Run card rewards
             if (!prev_prac && prev_phase == PHASE_CARD_REWARD && r.num_card_offers > 0 && !r.done) {
@@ -704,8 +719,10 @@ STS2_API void e2e_v3_vec_step_batch(
                 }
                 rec.deck_len = dlen;
                 v->step_has_completed[i] = 1;
-                if (!r.won && v->env_run_seed[i] != 0) {
-                    v->step_failed_seed[i] = v->env_run_seed[i];
+                if (v->env_run_seed[i] != 0) {
+                    v->step_done_seed[i] = v->env_run_seed[i];
+                    v->step_done_tier[i] = prev_tier;
+                    v->step_done_won[i]  = r.won ? 1 : 0;
                 }
             }
 
@@ -727,23 +744,43 @@ STS2_API void e2e_v3_vec_step_batch(
                         chosen_p = p;
                         if (u2 <= acc) break;
                     }
+                    v->env_seed_tier[i] = 0;
                     spawn_from_pool_v3(*v, i, chosen_p, sd);
                 } else {
                     uint64_t run_sd = sd;
-                    if (v->hard_seed_prob > 0.0f && n_fail_seeds > 0) {
+                    uint8_t new_tier = 0;
+                    if (v->hard_seed_prob > 0.0f && (n_bnd_seeds > 0 || n_probe_seeds > 0)) {
                         uint64_t hs_tmp = sd ^ 0x3C6EF372FE94F82BULL;
                         const double uhs = static_cast<double>(Rng::splitmix64(hs_tmp) >> 11) * (1.0 / 9007199254740992.0);
                         if (uhs < static_cast<double>(v->hard_seed_prob)) {
-                            const int fidx = static_cast<int>(Rng::splitmix64(hs_tmp) % static_cast<uint64_t>(n_fail_seeds));
-                            if (v->failed_seeds[fidx].retries > 0 && v->failed_seeds[fidx].seed != 0) {
-                                run_sd = v->failed_seeds[fidx].seed;
-                                v->step_used_fail_idx[i] = fidx;
+                            bool pick_bnd = false;
+                            if (n_bnd_seeds > 0 && n_probe_seeds > 0) {
+                                const double ub = static_cast<double>(Rng::splitmix64(hs_tmp) >> 11) * (1.0 / 9007199254740992.0);
+                                pick_bnd = (ub < 0.65);
+                            } else {
+                                pick_bnd = (n_bnd_seeds > 0);
+                            }
+                            if (pick_bnd) {
+                                const int bidx = static_cast<int>(Rng::splitmix64(hs_tmp) % static_cast<uint64_t>(n_bnd_seeds));
+                                if (v->boundary_seeds[bidx].retries > 0 && v->boundary_seeds[bidx].seed != 0) {
+                                    run_sd = v->boundary_seeds[bidx].seed;
+                                    new_tier = 2;
+                                    v->step_used_bnd_idx[i] = bidx;
+                                }
+                            } else {
+                                const int pidx = static_cast<int>(Rng::splitmix64(hs_tmp) % static_cast<uint64_t>(n_probe_seeds));
+                                if (v->probe_seeds[pidx].retries > 0 && v->probe_seeds[pidx].seed != 0) {
+                                    run_sd = v->probe_seeds[pidx].seed;
+                                    new_tier = 1;
+                                    v->step_used_probe_idx[i] = pidx;
+                                }
                             }
                         }
                     }
                     const uint8_t z_new = sample_domino_z_v32(*v, sd);
                     v->env_z[i] = z_new;
                     v->env_run_seed[i] = run_sd;
+                    v->env_seed_tier[i] = new_tier;
                     run_reset(r, run_sd, v->ascension, v->warmup_inject_prob, resolve_env_character(v->character_mode, run_sd), v->enable_allow_cross_class != 0);
                     maybe_apply_card_bans(*v, r, sd, z_new);
                     v->practice_pool_id[i] = -1;
@@ -810,20 +847,75 @@ STS2_API void e2e_v3_vec_step_batch(
                 v->completed_runs.push_back(v->step_completed[i]);
             }
         }
-        const int32_t ufi = v->step_used_fail_idx[i];
-        if (ufi >= 0 && ufi < static_cast<int32_t>(v->failed_seeds.size())) {
-            if (v->failed_seeds[ufi].retries > 0) v->failed_seeds[ufi].retries--;
+        const int32_t upi = v->step_used_probe_idx[i];
+        if (upi >= 0 && upi < static_cast<int32_t>(v->probe_seeds.size())) {
+            if (v->probe_seeds[upi].retries > 0) v->probe_seeds[upi].retries--;
         }
-        const uint64_t fsd = v->step_failed_seed[i];
-        if (fsd != 0 && v->hard_seed_max_retries > 0) {
-            if (static_cast<int>(v->failed_seeds.size()) < E2Ev3VectorEnv::kFailSeedCap) {
-                v->failed_seeds.push_back({fsd, v->hard_seed_max_retries});
+        const int32_t ubi = v->step_used_bnd_idx[i];
+        if (ubi >= 0 && ubi < static_cast<int32_t>(v->boundary_seeds.size())) {
+            if (v->boundary_seeds[ubi].retries > 0) v->boundary_seeds[ubi].retries--;
+        }
+        const uint64_t dsd = v->step_done_seed[i];
+        if (dsd != 0) {
+            const uint8_t dtier = v->step_done_tier[i];
+            const uint8_t dwon  = v->step_done_won[i];
+            if (dtier == 0) {
+                if (dwon) {
+                    v->hs_fresh_wins++;
+                } else {
+                    v->hs_fresh_losses++;
+                    if (v->hard_seed_probe_retries > 0) {
+                        if (static_cast<int>(v->probe_seeds.size()) < E2Ev3VectorEnv::kProbeSeedCap) {
+                            v->probe_seeds.push_back({dsd, v->hard_seed_probe_retries});
+                        } else {
+                            v->probe_seeds[v->probe_seed_head] = {dsd, v->hard_seed_probe_retries};
+                            v->probe_seed_head = (v->probe_seed_head + 1) % E2Ev3VectorEnv::kProbeSeedCap;
+                        }
+                    }
+                }
+            } else if (dtier == 1) {
+                if (dwon) {
+                    v->hs_probe_wins++;
+                    // Certified solvable boundary seed (0 < p < 1): promote once to boundary_seeds!
+                    if (v->hard_seed_boundary_retries > 0) {
+                        bool dup = false;
+                        const int bsz = static_cast<int>(v->boundary_seeds.size());
+                        for (int bk = std::max(0, bsz - 64); bk < bsz; ++bk) {
+                            if (v->boundary_seeds[bk].seed == dsd) { dup = true; break; }
+                        }
+                        if (!dup) {
+                            if (bsz < E2Ev3VectorEnv::kBoundarySeedCap) {
+                                v->boundary_seeds.push_back({dsd, v->hard_seed_boundary_retries});
+                            } else {
+                                v->boundary_seeds[v->bnd_seed_head] = {dsd, v->hard_seed_boundary_retries};
+                                v->bnd_seed_head = (v->bnd_seed_head + 1) % E2Ev3VectorEnv::kBoundarySeedCap;
+                            }
+                        }
+                    }
+                } else {
+                    v->hs_probe_losses++;
+                }
             } else {
-                v->failed_seeds[v->fail_seed_head] = {fsd, v->hard_seed_max_retries};
-                v->fail_seed_head = (v->fail_seed_head + 1) % E2Ev3VectorEnv::kFailSeedCap;
+                if (dwon) v->hs_bnd_wins++;
+                else      v->hs_bnd_losses++;
             }
         }
     }
+    // Compact exhausted entries (retries == 0) so every pool slot is 100% active on next step!
+    auto compact_pool = [](std::vector<E2Ev3VectorEnv::SeedPoolEntry>& pool, int& head) {
+        size_t w = 0;
+        for (size_t r_idx = 0; r_idx < pool.size(); ++r_idx) {
+            if (pool[r_idx].retries > 0 && pool[r_idx].seed != 0) {
+                if (w != r_idx) pool[w] = pool[r_idx];
+                ++w;
+            }
+        }
+        pool.resize(w);
+        if (w == 0) head = 0;
+        else if (head >= static_cast<int>(w)) head %= static_cast<int>(w);
+    };
+    compact_pool(v->probe_seeds, v->probe_seed_head);
+    compact_pool(v->boundary_seeds, v->bnd_seed_head);
 
     if (v->combat_practice_prob > 0.0f && n > 0 &&
         (v->pools[1].count < 256 || v->pools[2].count < 256 || v->pools[3].count < 256)) {
@@ -1032,8 +1124,34 @@ STS2_API void e2e_v3_vec_set_combo_packs(
 
 STS2_API void e2e_v3_vec_set_hard_seed(E2Ev3VectorEnv* v, float prob, int32_t max_retries) {
     if (!v) return;
-    v->hard_seed_prob = std::clamp(prob, 0.0f, 0.60f);
-    v->hard_seed_max_retries = static_cast<uint8_t>(std::clamp(max_retries, 0, 8));
+    v->hard_seed_prob = std::clamp(prob, 0.0f, 0.75f);
+    v->hard_seed_probe_retries = static_cast<uint8_t>(std::clamp(max_retries, 0, 8));
+}
+
+STS2_API void e2e_v3_vec_set_hard_seed_v4(
+    E2Ev3VectorEnv* v, float prob, int32_t probe_retries, int32_t boundary_retries)
+{
+    if (!v) return;
+    v->hard_seed_prob = std::clamp(prob, 0.0f, 0.75f);
+    v->hard_seed_probe_retries = static_cast<uint8_t>(std::clamp(probe_retries, 0, 8));
+    v->hard_seed_boundary_retries = static_cast<uint8_t>(std::clamp(boundary_retries, 0, 12));
+}
+
+STS2_API void e2e_v3_vec_get_last_hard_seed_flags(const E2Ev3VectorEnv* v, uint8_t* out_was_hard) {
+    if (!v || !out_was_hard) return;
+    std::memcpy(out_was_hard, v->step_was_hard_seed.data(), v->step_was_hard_seed.size());
+}
+
+STS2_API void e2e_v3_vec_get_hard_seed_stats(const E2Ev3VectorEnv* v, int64_t* out_stats_8) {
+    if (!v || !out_stats_8) return;
+    out_stats_8[0] = static_cast<int64_t>(v->probe_seeds.size());
+    out_stats_8[1] = static_cast<int64_t>(v->boundary_seeds.size());
+    out_stats_8[2] = static_cast<int64_t>(v->hs_fresh_wins);
+    out_stats_8[3] = static_cast<int64_t>(v->hs_fresh_losses);
+    out_stats_8[4] = static_cast<int64_t>(v->hs_probe_wins);
+    out_stats_8[5] = static_cast<int64_t>(v->hs_probe_losses);
+    out_stats_8[6] = static_cast<int64_t>(v->hs_bnd_wins);
+    out_stats_8[7] = static_cast<int64_t>(v->hs_bnd_losses);
 }
 
 STS2_API int32_t e2e_v3_vec_drain_completed_runs(

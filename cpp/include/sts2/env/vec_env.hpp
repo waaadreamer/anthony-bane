@@ -154,16 +154,34 @@ struct E2Ev3VectorEnv {
     uint8_t crutch_count = 0;
     CardId  crutch_cards[MAX_CRUTCH_CARDS] = {};
 
-    // v3.2 Module C2: Hard-Seed Ring Buffer (Failed Full-Run Replay)
-    struct FailedSeedEntry {
+    // v4.1 B-PPO: Two-Tier Online Boundary-Seed Filter (Probe -> Boundary)
+    // - Tier 0 (Fresh): authentic random seed; on LOSS, enters probe_seeds (retries = hard_seed_probe_retries).
+    // - Tier 1 (Probe): on ANY WIN, promoted once to boundary_seeds (retries = hard_seed_boundary_retries);
+    //   if all probe retries fail (0/3), permanently dropped (zero unwinnable-seed poison!).
+    // - Tier 2 (Boundary): certified solvable boundary seed (0 < p < 1); strictly finite retries, never re-enqueued.
+    struct SeedPoolEntry {
         uint64_t seed = 0;
         uint8_t  retries = 0;
     };
-    static constexpr int kFailSeedCap = 2048;
-    std::vector<FailedSeedEntry> failed_seeds;
-    int     fail_seed_head = 0;
+    static constexpr int kProbeSeedCap    = 2048;
+    static constexpr int kBoundarySeedCap = 2048;
+    std::vector<SeedPoolEntry> probe_seeds;
+    std::vector<SeedPoolEntry> boundary_seeds;
+    int     probe_seed_head = 0;
+    int     bnd_seed_head   = 0;
     float   hard_seed_prob = 0.0f;
-    uint8_t hard_seed_max_retries = 2;
+    uint8_t hard_seed_probe_retries    = 2;
+    uint8_t hard_seed_boundary_retries = 6;
+    std::vector<uint8_t>  env_seed_tier;       // n: 0=fresh, 1=probe, 2=boundary (active run)
+    std::vector<uint8_t>  step_was_hard_seed;  // n: 1 if transition just stepped belonged to tier > 0
+    std::vector<uint64_t> step_done_seed;      // n: seed of completed full-run (0 if not done/prac)
+    std::vector<uint8_t>  step_done_tier;      // n: tier of completed full-run
+    std::vector<uint8_t>  step_done_won;       // n: 1 if completed full-run won
+    std::vector<int32_t>  step_used_probe_idx; // n: index into probe_seeds drawn on reset (-1 if none)
+    std::vector<int32_t>  step_used_bnd_idx;   // n: index into boundary_seeds drawn on reset (-1 if none)
+    uint64_t hs_fresh_wins = 0, hs_fresh_losses = 0;
+    uint64_t hs_probe_wins = 0, hs_probe_losses = 0;
+    uint64_t hs_bnd_wins   = 0, hs_bnd_losses   = 0;
 
     // v3.2 Completed Full-Run Deck Drain & Online Card Offer/Pick Counters (lock-free staging)
     struct CompletedRunRecord {
@@ -175,8 +193,6 @@ struct E2Ev3VectorEnv {
     };
     std::vector<CompletedRunRecord> step_completed;
     std::vector<uint8_t>            step_has_completed;
-    std::vector<uint64_t>           step_failed_seed;
-    std::vector<int32_t>            step_used_fail_idx;
     std::vector<CompletedRunRecord> completed_runs;
     std::vector<uint16_t>           step_offered_ids;   // n * 8
     std::vector<uint8_t>            step_offered_cnt;   // n
