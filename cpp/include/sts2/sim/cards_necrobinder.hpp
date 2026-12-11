@@ -45,18 +45,18 @@ static constexpr CardId kAllNecroCards[86] = {
 };
 static constexpr int kNumNecroCards = 86;
 
-// Generatable in-combat Necrobinder Attacks (32 cards: 12 Common + 12 Uncommon + 8 Rare; excludes Basic & Ancient!)
-static constexpr CardId kNecroAttackCards[32] = {
+// Generatable in-combat Necrobinder Attacks (31 cards: 11 Common + 12 Uncommon + 8 Rare; excludes Basic & Ancient!)
+static constexpr CardId kNecroAttackCards[31] = {
     CardId::BANSHEES_CRY,     CardId::BLIGHT_STRIKE,    CardId::BONE_SHARDS,      CardId::BURY,
     CardId::DEATH_MARCH,      CardId::DEBILITATE,       CardId::DEFILE,           CardId::DRAIN_POWER,
-    CardId::ERADICATE,        CardId::FEAR,             CardId::FETCH,            CardId::FLATTEN,
-    CardId::GRAVEBLAST,       CardId::HANG,             CardId::HIGH_FIVE,        CardId::MISERY,
-    CardId::POKE,             CardId::PULL_FROM_BELOW,  CardId::RATTLE,           CardId::REAP,
-    CardId::REAVE,            CardId::RIGHT_HAND_HAND,  CardId::SCULPTING_STRIKE, CardId::SEVERANCE,
-    CardId::SIC_EM,           CardId::SNAP,             CardId::SOUL_STORM,       CardId::SOW,
-    CardId::SQUEEZE,          CardId::THE_SCYTHE,       CardId::TIMES_UP,         CardId::VEILPIERCER,
+    CardId::ERADICATE,        CardId::FETCH,            CardId::FLATTEN,          CardId::GRAVEBLAST,
+    CardId::HANG,             CardId::HIGH_FIVE,        CardId::MISERY,           CardId::POKE,
+    CardId::PULL_FROM_BELOW,  CardId::RATTLE,           CardId::REAP,             CardId::REAVE,
+    CardId::RIGHT_HAND_HAND,  CardId::SCULPTING_STRIKE, CardId::SEVERANCE,        CardId::SIC_EM,
+    CardId::SNAP,             CardId::SOUL_STORM,       CardId::SOW,              CardId::SQUEEZE,
+    CardId::THE_SCYTHE,       CardId::TIMES_UP,         CardId::VEILPIERCER,
 };
-static constexpr int kNumNecroAttacks = 32;
+static constexpr int kNumNecroAttacks = 31;
 
 // Generatable in-combat Necrobinder Powers (17 cards: 9 Uncommon + 8 Rare; excludes Ancient ForbiddenGrimoire!)
 static constexpr CardId kNecroPowerCards[17] = {
@@ -68,19 +68,19 @@ static constexpr CardId kNecroPowerCards[17] = {
 };
 static constexpr int kNumNecroPowers = 17;
 
-// Generatable in-combat Necrobinder Skills (29 cards: 8 Common + 14 Uncommon + 7 Rare;
+// Generatable in-combat Necrobinder Skills (30 cards: 9 Common + 14 Uncommon + 7 Rare;
 // excludes Basic DefendNecrobinder/Bodyguard and CanBeGeneratedInCombat=false Eidolon/Transfigure!)
-static constexpr CardId kNecroSkillCards[29] = {
+static constexpr CardId kNecroSkillCards[30] = {
     CardId::AFTERLIFE,        CardId::BORROWED_TIME,    CardId::CAPTURE_SPIRIT,   CardId::CLEANSE,
     CardId::DEATHBRINGER,     CardId::DEATHS_DOOR,      CardId::DEFY,             CardId::DELAY,
     CardId::DIRGE,            CardId::DREDGE,           CardId::END_OF_DAYS,      CardId::ENFEEBLING_TOUCH,
-    CardId::GRAVE_WARDEN,     CardId::INVOKE,           CardId::MELANCHOLY,       CardId::NEGATIVE_PULSE,
-    CardId::NO_ESCAPE,        CardId::OBLIVION,         CardId::PARSE,            CardId::PULL_AGGRO,
-    CardId::PUTREFY,          CardId::REANIMATE,        CardId::SACRIFICE,        CardId::SCOURGE,
-    CardId::SEANCE,           CardId::SHARED_FATE,      CardId::SPUR,             CardId::UNDEATH,
-    CardId::WISP,
+    CardId::FEAR,             CardId::GRAVE_WARDEN,     CardId::INVOKE,           CardId::MELANCHOLY,
+    CardId::NEGATIVE_PULSE,   CardId::NO_ESCAPE,        CardId::OBLIVION,         CardId::PARSE,
+    CardId::PULL_AGGRO,       CardId::PUTREFY,          CardId::REANIMATE,        CardId::SACRIFICE,
+    CardId::SCOURGE,          CardId::SEANCE,           CardId::SHARED_FATE,      CardId::SPUR,
+    CardId::UNDEATH,          CardId::WISP,
 };
-static constexpr int kNumNecroSkills = 29;
+static constexpr int kNumNecroSkills = 30;
 
 // Generatable Necrobinder card helper (78 cards: 32 Attacks + 17 Powers + 29 Skills)
 static constexpr int kNumNecroGeneratable = kNumNecroAttacks + kNumNecroPowers + kNumNecroSkills;
@@ -99,13 +99,13 @@ static constexpr CardId kNecroEtherealCards[8] = {
 };
 static constexpr int kNumNecroEthereal = 8;
 
-// 0-cost non-X generatable Necrobinder cards (9 cards, for Jackpot / InfestedAutomaton TouchCore)
-static constexpr CardId kNecroZeroCostCards[9] = {
-    CardId::FETCH,            CardId::MISERY,           CardId::NEUROSURGE,       CardId::OBLIVION,
-    CardId::POKE,             CardId::RIGHT_HAND_HAND,  CardId::SHARED_FATE,      CardId::UNDEATH,
-    CardId::WISP,
+// 0-cost non-X generatable Necrobinder cards (10 cards, for Jackpot / InfestedAutomaton TouchCore)
+static constexpr CardId kNecroZeroCostCards[10] = {
+    CardId::DEATH_MARCH,      CardId::FETCH,            CardId::MISERY,           CardId::NEUROSURGE,
+    CardId::OBLIVION,         CardId::POKE,             CardId::RIGHT_HAND_HAND,  CardId::SHARED_FATE,
+    CardId::UNDEATH,          CardId::WISP,
 };
-static constexpr int kNumNecroZeroCost = 9;
+static constexpr int kNumNecroZeroCost = 10;
 
 // Draftable Necrobinder cards by rarity (20 Common, 35 Uncommon, 25 Rare)
 static constexpr CardId kDraftNecroCommon[20] = {
@@ -141,13 +141,13 @@ static constexpr CardId kDraftNecroRare[25] = {
 };
 static constexpr int kNum_kDraftNecroRare = 25;
 
-// Shop & typed draft pools for Necrobinder (exact STS2 v0.114.0 rarity x type splits)
-static constexpr CardId kNecroAtkCommon[12] = {
-    CardId::BLIGHT_STRIKE,    CardId::DEFILE,           CardId::DRAIN_POWER,      CardId::FEAR,
-    CardId::FLATTEN,          CardId::GRAVEBLAST,       CardId::POKE,             CardId::REAP,
-    CardId::REAVE,            CardId::SCULPTING_STRIKE, CardId::SNAP,             CardId::SOW,
+// Shop & typed draft pools for Necrobinder (exact STS2 v0.115.0 rarity x type splits)
+static constexpr CardId kNecroAtkCommon[11] = {
+    CardId::BLIGHT_STRIKE,    CardId::DEFILE,           CardId::DRAIN_POWER,      CardId::FLATTEN,
+    CardId::GRAVEBLAST,       CardId::POKE,             CardId::REAP,             CardId::REAVE,
+    CardId::SCULPTING_STRIKE, CardId::SNAP,             CardId::SOW,
 };
-static constexpr int kNum_kNecroAtkCommon = 12;
+static constexpr int kNum_kNecroAtkCommon = 11;
 
 static constexpr CardId kNecroAtkUncommon[12] = {
     CardId::BONE_SHARDS,      CardId::BURY,             CardId::DEATH_MARCH,      CardId::DEBILITATE,
@@ -162,11 +162,12 @@ static constexpr CardId kNecroAtkRare[8] = {
 };
 static constexpr int kNum_kNecroAtkRare = 8;
 
-static constexpr CardId kNecroSklCommon[8] = {
-    CardId::AFTERLIFE,        CardId::DEFY,             CardId::GRAVE_WARDEN,     CardId::INVOKE,
-    CardId::NEGATIVE_PULSE,   CardId::PULL_AGGRO,       CardId::SCOURGE,          CardId::WISP,
+static constexpr CardId kNecroSklCommon[9] = {
+    CardId::AFTERLIFE,        CardId::DEFY,             CardId::FEAR,             CardId::GRAVE_WARDEN,
+    CardId::INVOKE,           CardId::NEGATIVE_PULSE,   CardId::PULL_AGGRO,       CardId::SCOURGE,
+    CardId::WISP,
 };
-static constexpr int kNum_kNecroSklCommon = 8;
+static constexpr int kNum_kNecroSklCommon = 9;
 
 static constexpr CardId kNecroSklUncommon[14] = {
     CardId::BORROWED_TIME,    CardId::CAPTURE_SPIRIT,   CardId::CLEANSE,          CardId::DEATHBRINGER,

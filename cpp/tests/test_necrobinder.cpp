@@ -1089,6 +1089,97 @@ static bool test_12_round3_regressions() {
     return true;
 }
 
+static bool test_13_v0115_updates() {
+    // 1. Fear rework: Common Skill (no attack damage), Cost 1, Ethereal, 2(3) Vuln; in Skill pools NOT Attack pools!
+    {
+        CardMeta fm = get_card_meta(CardId::FEAR);
+        CHECK(fm.type == CT_SKILL && fm.cost == 1 && fm.base_dmg == 0 && fm.base_magic == 2 && fm.upg_magic == 3 && (fm.meta_flags & CMF_ETHEREAL),
+              "Fear is v0.115.0 Skill (0 dmg, 2/3 Vuln, Ethereal)");
+        bool in_atk = false, in_skl = false;
+        for (int i = 0; i < kNumNecroAttacks; ++i) if (kNecroAttackCards[i] == CardId::FEAR) in_atk = true;
+        for (int i = 0; i < kNumNecroSkills; ++i) if (kNecroSkillCards[i] == CardId::FEAR) in_skl = true;
+        CHECK(!in_atk && in_skl, "Fear migrated from kNecroAttackCards to kNecroSkillCards");
+
+        CombatState s{};
+        setup_necro_combat(s, {mk_card(CardId::FEAR, true)}, {}, 1, 50, 0, 3, 0);
+        CHECK(step_action(s, 1 + 0 * 6 + 0), "Play Fear+");
+        CHECK(s.enemies[0].hp == 50 && s.enemies[0].powers.get(PowerId::VULNERABLE_POWER) == 3,
+              "Fear+ deals 0 dmg and applies 3 Vulnerable");
+    }
+
+    // 2. DeathMarch (0-cost, 4/6 base), BlightStrike (9/11), Sow (2-cost, 12/16 AoE)
+    {
+        CardMeta dm = get_card_meta(CardId::DEATH_MARCH);
+        CHECK(dm.cost == 0 && dm.base_dmg == 4 && dm.upg_dmg == 6, "DeathMarch v0.115.0: cost 0, base 4/6");
+        bool dm_zero = false;
+        for (int i = 0; i < kNumNecroZeroCost; ++i) if (kNecroZeroCostCards[i] == CardId::DEATH_MARCH) dm_zero = true;
+        CHECK(dm_zero, "DeathMarch added to kNecroZeroCostCards");
+        CHECK(get_card_meta(CardId::BLIGHT_STRIKE).base_dmg == 9 && get_card_meta(CardId::BLIGHT_STRIKE).upg_dmg == 11,
+              "BlightStrike v0.115.0: 9/11 dmg");
+        CHECK(get_card_meta(CardId::SOW).cost == 2 && get_card_meta(CardId::SOW).base_dmg == 12 && get_card_meta(CardId::SOW).upg_dmg == 16,
+              "Sow v0.115.0: cost 2, 12/16 AoE");
+    }
+
+    // 3. SculptingStrike+ selects 2 cards in hand to gain Ethereal (2-step CHOICE_SCULPTING_STRIKE)
+    {
+        CombatState s{};
+        setup_necro_combat(s, {mk_card(CardId::SCULPTING_STRIKE, true), mk_card(CardId::STRIKE_NECROBINDER), mk_card(CardId::DEFEND_NECROBINDER), mk_card(CardId::BODYGUARD)},
+                           {}, 1, 50, 0, 3, 0);
+        CHECK(step_action(s, 1 + 0 * 6 + 0), "Play SculptingStrike+ with 3 non-Ethereal cards in hand");
+        CHECK(s.choice.mode == CHOICE_SCULPTING_STRIKE && s.choice.pending_draw == 2 && s.choice.num_candidates == 3,
+              "SculptingStrike+ opens 2-pick CHOICE_SCULPTING_STRIKE");
+        CHECK(step_combat_env_action(s, ACT_EXT_CHOICE_START + 0), "Pick 1st card for Ethereal");
+        CHECK(s.choice.mode == CHOICE_SCULPTING_STRIKE && s.choice.pending_draw == 1 && s.choice.num_candidates == 2,
+              "SculptingStrike+ continues to 2nd pick with 2 remaining candidates");
+        CHECK(step_combat_env_action(s, ACT_EXT_CHOICE_START + 1), "Pick 2nd card for Ethereal");
+        CHECK(s.choice.mode == CHOICE_NONE, "SculptingStrike+ completes after 2nd pick");
+        int eth_cnt = 0;
+        for (int i = 0; i < s.player.hand.count; ++i)
+            if (s.player.hand.cards[i].flags & CF_ETHEREAL) eth_cnt++;
+        CHECK(eth_cnt == 2, "Exactly 2 hand cards gained CF_ETHEREAL");
+    }
+
+    // 4. Fossil Stalker SuckPower (v0.115.0): damage to Osty does NOT grant Strength; direct damage to Player DOES!
+    {
+        CombatState s{};
+        setup_necro_combat(s, {}, {}, 1, 50, 0, 3, 20); // Osty HP = 20
+        s.enemies[0].id = MonsterId::FOSSIL_STALKER;
+        s.enemies[0].powers.set(PowerId::SUCK_POWER, 3);
+        s.enemies[0].move_state = 1; // LATCH_MOVE (12x1)
+        s.enemies[0].intent_type = INTENT_ATTACK;
+        s.enemies[0].intent_dmg = 12;
+        s.enemies[0].intent_hits = 1;
+        // Simulate enemy attack via exact_execute_enemy_move: 12 dmg fully absorbed by Osty (20 -> 8), Player HP untouched!
+        int16_t p_hp0 = s.player.hp;
+        exact_execute_enemy_move(s, 0);
+        CHECK(s.player.hp == p_hp0 && s.player.osty_hp < 20, "Osty intercepted Fossil Stalker attack");
+        CHECK(s.enemies[0].powers.get(PowerId::STRENGTH_POWER) == 0,
+              "SuckPower does NOT gain Strength when damaging Osty");
+        // Now kill Osty and let Fossil Stalker hit Player directly -> +3 Strength!
+        s.player.osty_alive = 0;
+        s.player.osty_hp = 0;
+        s.player.block = 0;
+        s.enemies[0].move_state = 1;
+        s.enemies[0].intent_dmg = 12;
+        s.enemies[0].intent_hits = 1;
+        exact_execute_enemy_move(s, 0);
+        CHECK(s.player.hp < p_hp0 && s.enemies[0].powers.get(PowerId::STRENGTH_POWER) == 3,
+              "SuckPower DOES gain +3 Strength when damaging Player directly");
+    }
+
+    // 5. TaintedPower (v0.115.0): cleared on Extra Turn (BeforeSideTurnStart)!
+    {
+        CombatState s{};
+        setup_necro_combat(s, {}, {mk_card(CardId::STRIKE_NECROBINDER)}, 1, 50, 0, 3, 0);
+        s.player.powers.set(PowerId::TAINTED_POWER, 4);
+        s.player.powers.set(PowerId::EXTRA_TURN_POWER, 1);
+        CHECK(step_action(s, 0), "End turn with ExtraTurnPower + TaintedPower(4)");
+        CHECK(s.player.powers.get(PowerId::TAINTED_POWER) == 0,
+              "TaintedPower cleared at start of Extra Turn");
+    }
+    return true;
+}
+
 int main() {
     std::printf("=== Necrobinder Full C++20 Verification Suite ===\n");
     run_test("1. Starter kit, Ancients, Eternal & pool isolation", test_1_starter_ancients_and_pools);
@@ -1103,6 +1194,7 @@ int main() {
     run_test("10. Obs encoder, TT hash, LoopSigV3 & Lethal solver", test_10_obs_tt_loop_and_lethal);
     run_test("11. Audit P0/P1 regression lock (SicEm/Intangible/ReaperForm/BorrowedTime/Osty/Eidolon/Grimoire)", test_11_audit_p0_p1_regressions);
     run_test("12. Round-3 audit regression lock (SleightOfFlesh/Axebot/Eidolon/Snecko/Mask/OstyEOT/Misery/Melancholy)", test_12_round3_regressions);
+    run_test("13. STS2 v0.115.0 updates (Fear/DeathMarch/BlightStrike/Sow/SculptingStrike+/SuckPower/Tainted)", test_13_v0115_updates);
     std::printf("\nSummary: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

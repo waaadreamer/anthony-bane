@@ -416,7 +416,7 @@ static bool test_4_melody_wah_cho_ki_and_kiverse_encore() {
     CHECK(step_action(s_lul, 1 + 0 * 6), "Play WahChoKi (3 melodies)");
     CHECK(melodies_this_turn(s_lul.player) == 3, "WahChoKi gives all 3 melodies");
     CHECK(step_action(s_lul, 1 + 0 * 6), "Play Lullaby after 3 melodies");
-    CHECK((s_lul.player.fool_turn_flags & FTF_LULLABY_PROCCD) != 0, "Lullaby AfterApplied marks proccd when melodies>=3");
+    CHECK((s_lul.player.lullaby_paid_mask & 1u) != 0, "Lullaby AfterApplied marks current epoch paid when melodies>=3");
 
     // EncorePower caps remaining plays
     CombatState s_enc{};
@@ -581,13 +581,13 @@ static bool test_6_modal_choices_determinize_and_showoff() {
     r_so.phase = PHASE_COMBAT;
     CardInstance so_ci = mk_card(CardId::SHOW_OFF);
     so_ci.deck_slot = static_cast<uint8_t>(so_slot);
-    setup_fool_combat(r_so.combat, {so_ci, mk_card(CardId::STRIKE_FOOL)}, {}, 1, 6, 0, 10, 1);
+    setup_fool_combat(r_so.combat, {so_ci, mk_card(CardId::FOOLISH_SHOT)}, {}, 1, 15, 0, 10, 1);
     CHECK(step_action(r_so.combat, 1 + 0 * 6), "Play ShowOff");
     CHECK(r_so.combat.player.showoff_count == 1, "ShowOff slot registered");
-    CHECK(step_action(r_so.combat, 1 + 0 * 6 + 0), "Kill enemy with StrikeFool");
-    CHECK(r_so.combat.done && r_so.combat.won, "Combat won via Fatal kill");
+    CHECK(step_action(r_so.combat, 1 + 0 * 6 + 0), "Kill enemy with FoolishShot");
+    CHECK(r_so.combat.done && r_so.combat.won, "Combat won via Shot kill");
     sync_combat_to_run_counters(r_so);
-    CHECK(r_so.deck[so_slot].misc == 2, "ShowOff permanent Aim (+2) synced to master deck!");
+    CHECK(r_so.deck[so_slot].misc == 3, "ShowOff permanent Aim (+3 in v0.115.0) synced to master deck!");
 
     return true;
 }
@@ -859,11 +859,11 @@ static bool test_8_relics_potions_obs_search_and_lethal() {
     r_so_leth.phase = PHASE_COMBAT;
     setup_fool_combat(
         r_so_leth.combat,
-        {mk_card(CardId::STRIKE_FOOL), mk_card(CardId::SHOW_OFF)},
+        {mk_card(CardId::FOOLISH_SHOT), mk_card(CardId::SHOW_OFF)},
         {},
-        1, 6, 0, 3, 1); // StrikeFool alone kills, but playing ShowOff first earns permanent +2 Aim!
+        1, 15, 0, 3, 1); // FoolishShot alone kills, but playing ShowOff first earns permanent +3 Aim!
     int32_t so_leth_act = search::solve_deterministic_lethal_1turn(r_so_leth);
-    CHECK(so_leth_act == 1 + 1 * 6 + 0, "Lethal solver preserves 0-cost ShowOff before fatal kill");
+    CHECK(so_leth_act == 1 + 1 * 6 + 0, "Lethal solver preserves 0-cost ShowOff before Shot kill");
 
     return true;
 }
@@ -971,9 +971,9 @@ static bool test_9_round2_audit_regressions() {
     setup_fool_combat(r_fo.combat, {mk_card(CardId::FLORESCENCE, true), mk_card(CardId::DEFEND_FOOL), mk_card(CardId::STRIKE_FOOL)}, {}, 1, 100, 0, 5, 1);
     r_fo.combat.player.powers.set(PowerId::ENCORE_POWER, 6);
     r_fo.combat.player.encore_played_since = 2;
-    r_fo.combat.player.powers.set(PowerId::LULLABY_POWER, 12);
+    r_fo.combat.player.powers.set(PowerId::LULLABY_POWER, 16);
     r_fo.combat.player.powers.set(PowerId::YAH_POWER, 1);
-    r_fo.combat.player.fool_turn_flags |= (FTF_LULLABY_PROCCD | FTF_YAH_PROCCD);
+    r_fo.combat.player.lullaby_paid_mask |= 1u;
     r_fo.combat.player.ennui_sadness_amt = 2;
     CHECK(step_action(r_fo.combat, 1 + 0 * 6), "Play Florescence+ for obs check");
     float g_fo[OBS_GLOBAL_F] = {};
@@ -995,12 +995,12 @@ static bool test_9_round2_audit_regressions() {
                cm_fo, cs_fo, cd_fo, csem_fo, cf_fo, cea_fo, &is_macro_fo,
                nullptr, nullptr, nullptr, nullptr);
     CHECK(g_fo[97] > 0.4f && g_fo[116] > 0.35f, "Obs encodes p_encore remaining (g[97]) and ennui_sadness_amt (g[116]) without collision");
-    bool saw_neg_lullaby = false, saw_neg_yah = false;
+    bool saw_neg_lullaby = false, saw_pos_yah = false;
     for (int pi = 0; pi < OBS_MAX_POWERS; ++pi) {
-        if (ppid_fo[pi] == static_cast<int16_t>(PowerId::LULLABY_POWER) && ppamt_fo[pi] == -12) saw_neg_lullaby = true;
-        if (ppid_fo[pi] == static_cast<int16_t>(PowerId::YAH_POWER) && ppamt_fo[pi] == -1) saw_neg_yah = true;
+        if (ppid_fo[pi] == static_cast<int16_t>(PowerId::LULLABY_POWER) && ppamt_fo[pi] == -16) saw_neg_lullaby = true;
+        if (ppid_fo[pi] == static_cast<int16_t>(PowerId::YAH_POWER) && ppamt_fo[pi] == 1) saw_pos_yah = true;
     }
-    CHECK(saw_neg_lullaby && saw_neg_yah, "Obs encodes FTF_LULLABY_PROCCD and FTF_YAH_PROCCD via signed p_pwr_amts");
+    CHECK(saw_neg_lullaby && saw_pos_yah, "Obs encodes Lullaby current-epoch paid (-amt) and uncapped YahPower (+amt)");
     CHECK(cm_fo[0] && cf_fo[0 * OBS_CAND_F + 4] > 0.5f, "CHOICE_FLORESCENCE encodes upgraded pending_str in cf[4]");
 
     // 6. clone_determinized canonical pre-sort invariance across permuted draw piles!
@@ -1020,6 +1020,192 @@ static bool test_9_round2_audit_regressions() {
     return true;
 }
 
+static bool test_10_v0115_updates() {
+    // 1. SteadyCadence rework: 0-cost Skill, draws MelodyCount, LoseAll Melodies, Exhaust (upg removes Exhaust),
+    //    AND all 7 Melody listeners re-trigger in the new epoch on the same turn!
+    {
+        CombatState s{};
+        setup_fool_combat(
+            s,
+            {mk_card(CardId::WAH_CHO_KI), mk_card(CardId::STEADY_CADENCE), mk_card(CardId::WAH_CHO_KI)},
+            {mk_card(CardId::STRIKE_FOOL), mk_card(CardId::STRIKE_FOOL), mk_card(CardId::STRIKE_FOOL)},
+            2, 200, 0, 10, 1);
+        s.player.powers.set(PowerId::SONG_PATH_POWER, 4);
+        s.player.powers.set(PowerId::VIOLENT_CHORD_POWER, 7);
+        s.player.powers.set(PowerId::TUNE_POWER, 8);
+        s.player.powers.set(PowerId::LULLABY_POWER, 16);
+        s.player.fool_relic_mask |= FRF_CONDUCTORS_BATON;
+        CHECK(step_action(s, 1 + 0 * 6 + 0), "Play 1st WahChoKi (epoch 0)");
+        // Epoch 0: SongPath(+4) + WahChoKi(+8) + Lullaby(+16) = 28 blk; Tune(+8 Aim); ViolentChord(7 to ONE random enemy, NOT AoE!)
+        CHECK(s.player.block == 28, "Epoch 0 block = WahChoKi(8) + SongPath(4) + Lullaby(16) = 28");
+        CHECK(s.player.powers.get(PowerId::AIM_POWER) == 8, "TunePower grants +8 Aim on 1st Ki");
+        CHECK(s.player.powers.get(PowerId::CONDUCTORS_BATON_POWER) == 1, "ConductorsBaton procs in epoch 0");
+        int32_t vc_tot_dmg = (200 - s.enemies[0].hp) + (200 - s.enemies[1].hp) - 8; // minus WahChoKi 8 dmg
+        CHECK(vc_tot_dmg == 7, "ViolentChord deals 7 to ONE random enemy (not 14 AoE!)");
+
+        // Play SteadyCadence (0-cost Skill, now at hand idx 0): draws 3 (melodies=3), LoseAll, Exhausts!
+        CHECK(step_action(s, 1 + 0 * 6), "Play SteadyCadence");
+        CHECK(melodies_this_turn(s.player) == 0 && s.player.melody_reset_epoch == 1,
+              "SteadyCadence clears held Melodies and advances epoch 0 -> 1");
+        CHECK(s.player.exhaust.count == 1 && s.player.exhaust.cards[0].id == CardId::STEADY_CADENCE,
+              "Unupgraded SteadyCadence exhausts");
+        // Clear single-stack ConductorsBatonPower before epoch 1 to verify epoch 1 re-applies it!
+        s.player.powers.set(PowerId::CONDUCTORS_BATON_POWER, 0);
+        // Play 2nd WahChoKi (epoch 1) -> ALL listeners re-trigger!
+        int wc_idx = -1;
+        for (int i = 0; i < s.player.hand.count; ++i)
+            if (s.player.hand.cards[i].id == CardId::WAH_CHO_KI) { wc_idx = i; break; }
+        CHECK(wc_idx >= 0 && step_action(s, 1 + wc_idx * 6 + 0), "Play 2nd WahChoKi (epoch 1)");
+        CHECK(s.player.block == 28 + 28, "Epoch 1 re-triggers SongPath + Lullaby (+28 blk)");
+        CHECK(s.player.powers.get(PowerId::AIM_POWER) == 16, "Epoch 1 re-triggers TunePower (+8 Aim -> 16)");
+        CHECK(s.player.powers.get(PowerId::CONDUCTORS_BATON_POWER) == 1 && s.player.baton_paid_mask == 3u,
+              "Epoch 1 re-triggers ConductorsBaton (paid_mask=0b11, single-stack power re-applied)");
+
+        // SteadyCadence+ does NOT exhaust!
+        CombatState s2{};
+        setup_fool_combat(s2, {mk_card(CardId::STEADY_CADENCE, true)}, {}, 1, 50, 0, 3, 1);
+        CHECK(step_action(s2, 1 + 0 * 6), "Play SteadyCadence+");
+        CHECK(s2.player.exhaust.count == 0 && s2.player.discard.count == 1, "SteadyCadence+ does not exhaust");
+    }
+
+    // 2. HarmonicShield v0.115.0: 5(7) base block, separate GainBlock per held Melody (Stretch applies to EACH!) + Obs match
+    {
+        RunState r{};
+        run_reset(r, 11501ULL, 10, 0.0f, CHAR_FOOL);
+        r.phase = PHASE_COMBAT;
+        setup_fool_combat(r.combat, {mk_card(CardId::WAH_CHO_KI), mk_card(CardId::HARMONIC_SHIELD)}, {}, 1, 100, 0, 5, 1);
+        CHECK(step_action(r.combat, 1 + 0 * 6 + 0), "Play WahChoKi -> 3 melodies");
+        r.combat.player.block = 0;
+        r.combat.player.powers.set(PowerId::STRETCH_POWER, 4);
+        // Check obs 1-ply block prediction: (5 + 4) * (1 + 3) = 36!
+        float g[OBS_GLOBAL_F] = {}, rb[OBS_RELIC_BITS] = {}, af[OBS_MAX_ACTIVE * OBS_TOKEN_F] = {}, cf[OBS_MAX_CANDS * OBS_CAND_F] = {};
+        int32_t at[OBS_MAX_ACTIVE] = {}, ae[OBS_MAX_ACTIVE] = {}, reid[OBS_MAX_RELIC_BAG] = {}, deid[OBS_MAX_DECK_BAG] = {}, cea[OBS_MAX_CANDS] = {};
+        int16_t ppid[OBS_MAX_POWERS] = {}, ppamt[OBS_MAX_POWERS] = {}, epid[OBS_MAX_ENEMIES * OBS_MAX_POWERS] = {}, epamt[OBS_MAX_ENEMIES * OBS_MAX_POWERS] = {};
+        int16_t cs[OBS_MAX_CANDS] = {}, cd[OBS_MAX_CANDS] = {}, csem[OBS_MAX_CANDS] = {};
+        uint8_t dcnt[OBS_MAX_DECK_BAG * 3] = {}, dmeta[OBS_MAX_DECK_BAG * 2] = {}, ept[OBS_MAX_ENEMIES] = {}, cm[OBS_MAX_CANDS] = {}, is_m = 0;
+        encode_obs(r, g, rb, at, ae, af, deid, dcnt, dmeta, reid, ppid, ppamt, ept, epid, epamt, cm, cs, cd, csem, cf, cea, &is_m, nullptr, nullptr, nullptr, nullptr);
+        bool obs_ok = false;
+        for (int c = 0; c < OBS_MAX_CANDS; ++c) {
+            if (cm[c] && cea[c] == 1) {
+                obs_ok = std::fabs(cf[c * OBS_CAND_F + 11] - (36.0f / 30.0f)) < 1e-4f;
+            }
+        }
+        CHECK(obs_ok, "Obs predicts HarmonicShield + Stretch(4) + 3 melodies = 36 Block");
+        CHECK(step_action(r.combat, 1 + 0 * 6), "Play HarmonicShield");
+        CHECK(r.combat.player.block == 36, "HarmonicShield gains (5+4)*4 = 36 Block with Stretch(4)!");
+    }
+
+    // 3. ShowOffPower v0.115.0: persists across turns, 0-arrow Shot doesn't consume, non-Shot kill doesn't trigger,
+    //    Shot non-kill consumes, Shot kill on Minion DOES trigger (+3/+4), Illusion does NOT trigger!
+    {
+        CombatState s{};
+        setup_fool_combat(s, {mk_card(CardId::SHOW_OFF, true), mk_card(CardId::STRIKE_FOOL)},
+                          {mk_card(CardId::FOOLISH_SHOT), mk_card(CardId::DEFEND_FOOL), mk_card(CardId::DEFEND_FOOL), mk_card(CardId::DEFEND_FOOL), mk_card(CardId::DEFEND_FOOL)},
+                          3, 200, 0, 5, 1);
+        s.enemies[0].hp = 6; // killed by StrikeFool (non-Shot)
+        s.enemies[1].hp = 15;
+        s.enemies[1].powers.set(PowerId::MINION_POWER, 1);
+        // Enemy 2 stays alive (200 HP leader) so killing Enemy 0 does not cascade-kill Minion 1 or end combat!
+        CHECK(step_action(s, 1 + 0 * 6), "Play ShowOff+ (+4 inc)");
+        CHECK(step_action(s, 1 + 0 * 6 + 0), "Kill enemy 0 with StrikeFool (non-Shot)");
+        CHECK(s.player.showoff_count == 1 && s.player.exhaust.cards[0].misc == 0,
+              "Non-Shot kill does NOT trigger or consume ShowOffPower");
+        CHECK(step_action(s, 0), "End Turn -> ShowOffPower persists to Turn 2!");
+        CHECK(s.player.showoff_count == 1 && s.player.powers.get(PowerId::SHOW_OFF_POWER) == 4,
+              "ShowOffPower persists across turns");
+        // Kill Minion enemy 1 with FoolishShot -> triggers ShowOff+ (+4)!
+        int fs_idx = -1;
+        for (int i = 0; i < s.player.hand.count; ++i)
+            if (s.player.hand.cards[i].id == CardId::FOOLISH_SHOT) { fs_idx = i; break; }
+        CHECK(fs_idx >= 0 && step_action(s, 1 + fs_idx * 6 + 1), "Kill Minion with FoolishShot");
+        CHECK(s.player.exhaust.cards[0].misc == 4, "Shot kill on Minion triggers ShowOff+ (+4 Aim)");
+
+        // Non-kill Shot consumes ShowOffPower without bumping misc
+        CombatState s_nk{};
+        setup_fool_combat(s_nk, {mk_card(CardId::SHOW_OFF), mk_card(CardId::FOOLISH_SHOT)}, {}, 1, 100, 0, 5, 1);
+        CHECK(step_action(s_nk, 1 + 0 * 6), "Play ShowOff");
+        CHECK(step_action(s_nk, 1 + 0 * 6 + 0), "Play FoolishShot (non-kill)");
+        CHECK(s_nk.player.showoff_count == 0 && s_nk.player.powers.get(PowerId::SHOW_OFF_POWER) == 0 &&
+              s_nk.player.exhaust.cards[0].misc == 0,
+              "Non-kill Shot consumes ShowOffPower without increasing Aim");
+
+        // 0-arrow Shot play does NOT consume ShowOffPower!
+        CombatState s_0a{};
+        setup_fool_combat(s_0a, {mk_card(CardId::SHOW_OFF), mk_card(CardId::FOOLISH_SHOT)}, {}, 1, 100, 0, 5, 1);
+        s_0a.player.arrow_slots_avail = 0;
+        CHECK(step_action(s_0a, 1 + 0 * 6), "Play ShowOff");
+        CHECK(step_action(s_0a, 1 + 0 * 6 + 0), "Play FoolishShot with 0 arrows");
+        CHECK(s_0a.player.showoff_count == 1 && s_0a.player.powers.get(PowerId::SHOW_OFF_POWER) == 3,
+              "0-arrow Shot does NOT consume ShowOffPower");
+    }
+
+    // 4. DislikeYouPower & KiVersePower persist across turns; DislikeYou consumed after Shot (before RainShot splash!)
+    {
+        CombatState s{};
+        setup_fool_combat(s, {mk_card(CardId::DISLIKE_YOU), mk_card(CardId::KI_VERSE)},
+                          {mk_card(CardId::RAIN_SHOT), mk_card(CardId::DEFEND_FOOL), mk_card(CardId::DEFEND_FOOL), mk_card(CardId::DEFEND_FOOL), mk_card(CardId::DEFEND_FOOL)},
+                          2, 100, 0, 5, 1);
+        CHECK(step_action(s, 1 + 0 * 6 + 0), "Play DislikeYou on enemy 0");
+        CHECK(step_action(s, 1 + 0 * 6), "Play KiVerse");
+        CHECK(step_action(s, 0), "End Turn");
+        CHECK(s.enemies[0].powers.get(PowerId::DISLIKE_YOU_POWER) == 50, "DislikeYouPower persists across turns");
+        CHECK(s.player.powers.get(PowerId::KI_VERSE_POWER) == 1, "KiVersePower persists across turns");
+        int rs_idx = -1;
+        for (int i = 0; i < s.player.hand.count; ++i)
+            if (s.player.hand.cards[i].id == CardId::RAIN_SHOT) { rs_idx = i; break; }
+        CHECK(rs_idx >= 0 && step_action(s, 1 + rs_idx * 6 + 0), "Play RainShot on enemy 0");
+        CHECK(s.enemies[0].powers.get(PowerId::DISLIKE_YOU_POWER) == 0, "DislikeYouPower removed after RainShot primary hit");
+    }
+
+    // 5. YahPower uncapped Energy on multiple dislodges + Yah+ costs 0; Optimism non-exhaust & 2x draw+; LockedIn 0-cost Exhaust
+    {
+        CombatState s{};
+        setup_fool_combat(s, {mk_card(CardId::YAH, true), mk_card(CardId::RECALL)}, {}, 1, 100, 0, 0, 3);
+        s.enemies[0].impaled_arrows = 2;
+        s.enemies[0].impaled_hit_ctr = 3;
+        s.player.arrow_slots_avail = 1;
+        CHECK(get_card_cost_in_combat(s, s.player.hand.cards[0]) == 0, "Yah+ costs 0 in v0.115.0");
+        CHECK(step_action(s, 1 + 0 * 6), "Play Yah+ for 0E");
+        CHECK(step_action(s, 1 + 0 * 6 + 0), "Play Recall dislodging 2 arrows");
+        CHECK(s.player.energy == 2, "YahPower grants +1E per arrow dislodged with NO per-turn cap (2 arrows -> 2E)");
+
+        CombatState s_opt{};
+        setup_fool_combat(s_opt, {mk_card(CardId::OPTIMISM, true), mk_card(CardId::SADNESS), mk_card(CardId::SADNESS)},
+                          {mk_card(CardId::STRIKE_FOOL), mk_card(CardId::STRIKE_FOOL), mk_card(CardId::STRIKE_FOOL), mk_card(CardId::STRIKE_FOOL)},
+                          1, 100, 0, 3, 1);
+        CHECK(step_action(s_opt, 1 + 0 * 6), "Play Optimism+ with 2 Sadness");
+        CHECK(s_opt.player.hand.count == 4 && s_opt.player.discard.count == 1 && s_opt.player.discard.cards[0].id == CardId::OPTIMISM,
+              "Optimism+ draws 2x2=4 cards and does NOT exhaust");
+
+        CardMeta li_m = get_card_meta(CardId::LOCKED_IN);
+        CHECK(li_m.cost == 0 && (li_m.meta_flags & CMF_EXHAUST) && (li_m.meta_flags & CMF_UPG_NO_EXHAUST),
+              "LockedIn is 0-cost Exhaust and upgrade removes Exhaust");
+        CHECK(get_card_meta(CardId::SIMPLETON).cost == 1 && get_card_meta(CardId::VIOLENT_CHORD).cost == 0 &&
+              get_card_meta(CardId::CHO_CHORUS).cost == 2 && get_card_meta(CardId::TUNE).cost == 2 &&
+              get_card_meta(CardId::CODA).base_dmg == 45 && get_card_meta(CardId::NAIL).base_dmg == 25,
+              "v0.115.0 Fool cost/numeric metadata updated");
+    }
+
+    // 6. Cross-turn ShowOffPower in LethalSolver: when ShowOff is already exhausted (Turn 2+) with showoff_count>0,
+    //    LethalSolver prefers Shot lethal (slot 1: FoolishShot) over non-Shot lethal (slot 0: StrikeFool) to earn +3 Aim!
+    {
+        RunState r_ct{};
+        run_reset(r_ct, 11506ULL, 10, 0.0f, CHAR_FOOL);
+        r_ct.phase = PHASE_COMBAT;
+        setup_fool_combat(r_ct.combat, {mk_card(CardId::STRIKE_FOOL), mk_card(CardId::FOOLISH_SHOT)}, {}, 1, 6, 0, 3, 1);
+        CardInstance ex_so = mk_card(CardId::SHOW_OFF);
+        ex_so.sort_key = 777;
+        r_ct.combat.player.exhaust.push_back(ex_so);
+        r_ct.combat.player.showoff_slots[0] = ShowOffSlot{777, 0xFF, 3};
+        r_ct.combat.player.showoff_count = 1;
+        r_ct.combat.player.powers.set(PowerId::SHOW_OFF_POWER, 3);
+        int32_t act = search::solve_deterministic_lethal_1turn(r_ct);
+        CHECK(act == 1 + 1 * 6 + 0, "LethalSolver prefers FoolishShot over StrikeFool when cross-turn ShowOffPower is active");
+    }
+
+    return true;
+}
+
 int main() {
     run_test("1. Fool starter kit, Ancients (Orobas/ArchaicTooth/DustyTome) & pool isolation", test_1_starter_ancients_and_pools);
     run_test("2. Arrow lifecycle, 3-hit Impaled FIFO dislodge, Quiver, ExplosiveArrows, EpicRetrieval, Recall", test_2_arrows_impaled_dislodge_and_quiver);
@@ -1030,6 +1216,7 @@ int main() {
     run_test("7. Death DoomPower EOT kill, Judgement execute, TheMagician Orbs, TheHermit, TheTower", test_7_mythic_form_tarots_doom_and_orbs);
     run_test("8. WhittlingKnife, 3 Fool potions, Obs 1-ply preview, TT hash, LoopSigV3 & Lethal solver", test_8_relics_potions_obs_search_and_lethal);
     run_test("9. Round-2 audit regressions (WaterfallGiant, LoopSigV3, MourningBlow, Orbs Focus, Obs, Determinize)", test_9_round2_audit_regressions);
+    run_test("10. STS2 v0.115.0 updates (Melody LoseAll epochs, 5 Power reworks, 23 Fool cards)", test_10_v0115_updates);
 
     std::printf("\n=== Fool Test Suite: %d passed, %d failed ===\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
