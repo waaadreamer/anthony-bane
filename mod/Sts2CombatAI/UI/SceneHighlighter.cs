@@ -743,6 +743,8 @@ public sealed class SceneHighlighter
                 {
                     ctrl = mpNode;
                     pad = 8f;
+                    if (opt.Label.Contains("飞鞋") || opt.Label.Contains("Wing Boots"))
+                        customBadge = E2Ev3Loc.T($"★ 飞鞋 ({opt.Prob:P0})", $"★ Wing Boots ({opt.Prob:P0})");
                     return true;
                 }
             }

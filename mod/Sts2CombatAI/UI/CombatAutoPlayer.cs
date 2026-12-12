@@ -160,6 +160,10 @@ public sealed class CombatAutoPlayer
     static readonly FieldInfo? FMapStartNode = typeof(NMapScreen).GetField("_startingPointNode", BF);
     static readonly FieldInfo? FAncientDialogueHitbox = typeof(NAncientEventLayout).GetField("_dialogueHitbox", BF);
     static readonly PropertyInfo? PEventBtnIndex = typeof(NEventOptionButton).GetProperty("Index", BF);
+    static readonly FieldInfo? FActionQueues = typeof(MegaCrit.Sts2.Core.GameActions.Multiplayer.ActionQueueSet).GetField("_actionQueues", BF);
+    static FieldInfo? _fAqOwnerId;
+    static FieldInfo? _fAqActions;
+    static FieldInfo? _fAqPaused;
 
     // Continuous auto-restart loop (GameOver -> Timeline -> MainMenu -> CharacterSelect -> Embark)
     static readonly FieldInfo? FGameOverContinue = typeof(NGameOverScreen).GetField("_continueButton", BF);
@@ -324,10 +328,10 @@ public sealed class CombatAutoPlayer
 
         if (Mode == AutoPlayMode.Idle) return false;
 
-        // Handle Game Over / Victory screen: stop normally, or auto-continue & restart if ContinuousLoop is ON!
+        // Handle Game Over / Victory screen: stop normally, or auto-continue & restart if ContinuousLoop is ON (singleplayer only)!
         if (topOverlay is NGameOverScreen goScr)
         {
-            if (!ContinuousLoop)
+            if (!ContinuousLoop || s.Players.Count > 1)
             {
                 Stop(E2Ev3Loc.T("对局结束，已停止托管", "Run ended, auto-play stopped"));
                 return false;
@@ -426,7 +430,7 @@ public sealed class CombatAutoPlayer
                 return false;
             }
 
-            if (cm.IsEnemyTurnStarted || cm.EndingPlayerTurnPhaseOne || cm.EndingPlayerTurnPhaseTwo || cm.IsPlayerReadyToEndTurn(me))
+            if (me.Creature.IsDead || cm.IsEnemyTurnStarted || cm.EndingPlayerTurnPhaseOne || cm.EndingPlayerTurnPhaseTwo || cm.IsPlayerReadyToEndTurn(me))
                 return false;
             if (cs.CurrentSide != CombatSide.Player)
                 return false;
@@ -434,7 +438,7 @@ public sealed class CombatAutoPlayer
             // A3. Normal combat play
             if (cm.PlayerActionsDisabled) { LogWaitDiag("cm.PlayerActionsDisabled"); return false; }
             var aqs = RunManager.Instance?.ActionQueueSet;
-            if (aqs != null && !aqs.IsEmpty) { LogWaitDiag("combat ActionQueueSet not empty"); return false; }
+            if (IsLocalActionQueueBusy(aqs, s, me)) { LogWaitDiag("local ActionQueue busy"); return false; }
             if (hand != null && (FHandIsDisabled?.GetValue(hand) is true || hand.InCardPlay))
             {
                 LogWaitDiag("hand disabled or in card play");
@@ -461,10 +465,14 @@ public sealed class CombatAutoPlayer
                 return false;
             }
 
+            if (mctsSims > 0 && !E2Ev3ModAdvisor.EnsureCombatMctsReadyOrStart(s, me, cs, mctsSims))
+            {
+                // Non-blocking wait while background MCTS finishes (zero main-thread NN contention, 60 FPS!)
+                return false;
+            }
             var res = E2Ev3ModAdvisor.EvaluateCurrent(s, me, null, hand, mctsSims);
             if (mctsSims > 0 && E2Ev3ModAdvisor.IsMctsComputingFor(s, me, cs, mctsSims))
             {
-                // Non-blocking wait while background MCTS finishes (~100-250ms) so Godot stays at 60 FPS!
                 return false;
             }
             if (res == null || res.Options.Count == 0)
@@ -524,8 +532,13 @@ public sealed class CombatAutoPlayer
         {
             if (hand != null && hand.GetCardHolder(opt.Card) == null)
                 return false;
-            Creature? tgt = opt.Card.TargetType == TargetType.AnyEnemy ? opt.Target : null;
-            if (opt.Card.TargetType == TargetType.AnyEnemy && (tgt == null || !tgt.IsAlive))
+            Creature? tgt = opt.Card.TargetType switch
+            {
+                TargetType.AnyEnemy => opt.Target,
+                TargetType.AnyAlly => E2Ev3ModAdvisor.GetAliveAllyTarget(me, cs),
+                _ => null,
+            };
+            if (opt.Card.TargetType is TargetType.AnyEnemy or TargetType.AnyAlly && (tgt == null || !tgt.IsAlive))
                 return false;
             return opt.Card.TryManualPlay(tgt);
         }
@@ -541,10 +554,11 @@ public sealed class CombatAutoPlayer
             Creature? tgt = pot.TargetType switch
             {
                 TargetType.AnyEnemy => opt.Target,
+                TargetType.AnyAlly => E2Ev3ModAdvisor.GetAliveAllyTarget(me, cs),
                 TargetType.Self or TargetType.AnyPlayer or TargetType.AllAllies => me.Creature,
                 _ => null,
             };
-            if (pot.TargetType == TargetType.AnyEnemy && (tgt == null || !tgt.IsAlive))
+            if (pot.TargetType is TargetType.AnyEnemy or TargetType.AnyAlly && (tgt == null || !tgt.IsAlive))
                 return false;
             if (!pot.IsValidTarget(tgt))
             {
@@ -907,6 +921,13 @@ public sealed class CombatAutoPlayer
         // B. Map Screen (STRICTLY guarded: never travel during room/Act transitions or unfinished Ancient/Event rooms!)
         if (IsMapReadyToTravel(s) && NMapScreen.Instance is { } mapScr)
         {
+            // In co-op, once the local player has voted for a map node, wait cleanly for teammates instead of re-clicking!
+            if (s.Players.Count > 1 && RunManager.Instance?.MapSelectionSynchronizer?.GetVote(me).HasValue == true)
+            {
+                StatusText = E2Ev3Loc.T("已投票选路，等待队友...", "Map vote cast, waiting for teammate...");
+                _cooldown = 0.40;
+                return false;
+            }
             foreach (var opt in res.Options)
             {
                 if (opt.EnvActId >= 400 && opt.EnvActId <= 404 && opt.PotionSlot >= 0)
@@ -1086,6 +1107,19 @@ public sealed class CombatAutoPlayer
         if (s.CurrentRoom is EventRoom && NEventRoom.Instance is { } evRoom &&
             GodotObject.IsInstanceValid(evRoom) && evRoom.IsVisibleInTree())
         {
+            // In co-op shared events, once local player has cast a vote for this page, wait cleanly for teammates!
+            if (s.Players.Count > 1 && RunManager.Instance?.EventSynchronizer is { } evSync)
+            {
+                bool alreadyVoted = false;
+                try { alreadyVoted = evSync.IsShared && evSync.GetPlayerVote(me).HasValue; } catch { }
+                if (alreadyVoted)
+                {
+                    StatusText = E2Ev3Loc.T("已投票事件，等待队友...", "Event vote cast, waiting for teammate...");
+                    _cooldown = 0.40;
+                    return false;
+                }
+            }
+
             // Ancient rooms show a dialogue box before the 3 relic option buttons appear — advance dialogue automatically!
             if (evRoom.Layout is NAncientEventLayout ancLayout &&
                 FAncientDialogueHitbox?.GetValue(ancLayout) is NClickableControl dlgBox &&
@@ -1120,6 +1154,19 @@ public sealed class CombatAutoPlayer
         // G. Treasure Room (NTreasureRoom)
         if (s.CurrentRoom is TreasureRoom)
         {
+            // In co-op shared treasure rooms, once local player has voted for a relic (or skip), wait cleanly for teammates!
+            if (s.Players.Count > 1 && RunManager.Instance?.TreasureRoomRelicSynchronizer is { CurrentRelics.Count: > 0 } trSync)
+            {
+                bool alreadyVoted = false;
+                try { alreadyVoted = trSync.GetPlayerVote(me)?.voteReceived == true; } catch { }
+                if (alreadyVoted)
+                {
+                    StatusText = E2Ev3Loc.T("已选择遗物，等待队友...", "Relic vote cast, waiting for teammate...");
+                    _cooldown = 0.40;
+                    return false;
+                }
+            }
+
             var trRoom = NRun.Instance?.TreasureRoom;
             if (trRoom == null || !GodotObject.IsInstanceValid(trRoom) || !trRoom.IsVisibleInTree())
                 trRoom = NGame.Instance != null ? FindDescendant<NTreasureRoom>(NGame.Instance, t => t.IsVisibleInTree()) : null;
@@ -1507,6 +1554,35 @@ public sealed class CombatAutoPlayer
         return true;
     }
 
+    static bool IsLocalActionQueueBusy(MegaCrit.Sts2.Core.GameActions.Multiplayer.ActionQueueSet? aqs, RunState s, Player me)
+    {
+        if (aqs == null || aqs.IsEmpty) return false;
+        if (s.Players.Count <= 1) return true;
+        try
+        {
+            if (aqs.ActionQueueIsPaused(me.NetId)) return true;
+            if (FActionQueues?.GetValue(aqs) is IEnumerable list)
+            {
+                foreach (var q in list)
+                {
+                    if (q == null) continue;
+                    var qt = q.GetType();
+                    _fAqOwnerId ??= qt.GetField("ownerId", BF);
+                    _fAqActions ??= qt.GetField("actions", BF);
+                    _fAqPaused ??= qt.GetField("isPaused", BF);
+                    if (_fAqOwnerId?.GetValue(q) is ulong oid && oid == me.NetId)
+                    {
+                        bool paused = _fAqPaused?.GetValue(q) is true;
+                        int cnt = (_fAqActions?.GetValue(q) as ICollection)?.Count ?? 0;
+                        return paused || cnt > 0;
+                    }
+                }
+            }
+        }
+        catch { }
+        return !aqs.IsEmpty;
+    }
+
     static bool IsMapReadyToTravel(RunState s)
     {
         if (RunManager.Instance?.IsChangingRooms == true || s.CurrentRoom == null)
@@ -1518,11 +1594,13 @@ public sealed class CombatAutoPlayer
 
         // Never travel off an unfinished Ancient/Event room!
         // (During Act 1 -> Act 2 transition, NMapScreen can momentarily have IsOpen && IsTravelEnabled before Ancient loads.)
+        // In co-op, evRoom.IsPreFinished waits for ALL players to finish Ancient, so also check localEv.IsFinished!
         if (s.CurrentRoom is EventRoom evRoom && !evRoom.IsPreFinished)
         {
             var localEv = RunManager.Instance?.EventSynchronizer?.GetLocalEvent() ?? evRoom.LocalMutableEvent;
-            if (evRoom.CanonicalEvent is MegaCrit.Sts2.Core.Models.AncientEventModel ||
-                (localEv?.CurrentOptions != null && localEv.CurrentOptions.Any(o => !o.IsProceed && !o.IsLocked)))
+            if (localEv?.IsFinished != true &&
+                (evRoom.CanonicalEvent is MegaCrit.Sts2.Core.Models.AncientEventModel ||
+                 (localEv?.CurrentOptions != null && localEv.CurrentOptions.Any(o => !o.IsProceed && !o.IsLocked))))
                 return false;
         }
         return true;

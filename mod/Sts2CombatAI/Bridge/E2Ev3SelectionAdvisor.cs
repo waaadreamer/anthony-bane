@@ -1076,10 +1076,12 @@ public static unsafe partial class E2Ev3ModAdvisor
         }
 
         ranked.Sort((a, b) => b.Score.CompareTo(a.Score));
+        bool isSplash = src.Contains("SPLASH") || pk.Contains("SPLASH");
         string tag = isQuasar ? E2Ev3Loc.T("类星体(3选1)", "Quasar (1 of 3)")
+            : (isSplash ? E2Ev3Loc.T("溅射(3选1)", "Splash (1 of 3)")
             : (isToolbox ? E2Ev3Loc.T("工具箱(3选1)", "Toolbox (1 of 3)")
             : (isParadox ? E2Ev3Loc.T("选择悖论(5选1)", "Choices Paradox (1 of 5)")
-            : (isExhume ? E2Ev3Loc.T("发掘", "Exhume") : E2Ev3Loc.T("战斗发现", "Discover"))));
+            : (isExhume ? E2Ev3Loc.T("发掘", "Exhume") : E2Ev3Loc.T("战斗发现", "Discover")))));
         string topDesc = ranked.Count > 0 ? $"{ranked[0].Label} ({ranked[0].Prob:P0})" : E2Ev3Loc.T("无候选", "None");
         return new AdviceResult(tag, vWinOut, $"{E2Ev3Loc.T("推荐", "Best")}: {topDesc} | {E2Ev3Loc.T("胜率", "Win")}={vWinOut:P1}", ranked);
     }

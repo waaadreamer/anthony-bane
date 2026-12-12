@@ -5,6 +5,8 @@ using System.Threading.Tasks;
 using HarmonyLib;
 using MegaCrit.Sts2.Core.CardSelection;
 using MegaCrit.Sts2.Core.Commands;
+using MegaCrit.Sts2.Core.Context;
+using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Models.Relics;
 
@@ -77,8 +79,23 @@ public static class E2Ev3ScreenHooks
         }
     }
 
+    static bool IsLocalArgs(object[]? args)
+    {
+        if (args == null) return true;
+        foreach (var a in args)
+        {
+            if (a is Player p)
+                return LocalContext.IsMe(p) || !LocalContext.NetId.HasValue;
+        }
+        return true;
+    }
+
+    static bool IsMineOrSingleplayer(PotionModel p) => !LocalContext.NetId.HasValue || LocalContext.IsMine(p);
+    static bool IsMineOrSingleplayer(RelicModel r) => !LocalContext.NetId.HasValue || LocalContext.IsMine(r);
+
     static void OnSelectPrefsStart(object[] __args, MethodBase __originalMethod)
     {
+        if (!IsLocalArgs(__args)) return;
         var prefs = __args.FirstOrDefault(a => a is CardSelectorPrefs) is CardSelectorPrefs pr ? pr : default;
         var ps = __originalMethod.GetParameters();
         int si = Array.FindIndex(ps, q => q.Name == "source");
@@ -99,6 +116,7 @@ public static class E2Ev3ScreenHooks
 
     static void OnHandUpgradeStart(object[] __args, MethodBase __originalMethod)
     {
+        if (!IsLocalArgs(__args)) return;
         var ps = __originalMethod.GetParameters();
         int si = Array.FindIndex(ps, q => q.Name == "source");
         var src = (si >= 0 && si < __args.Length ? __args[si] as AbstractModel : null)
@@ -114,20 +132,23 @@ public static class E2Ev3ScreenHooks
             false);
     }
 
-    static void OnChooseCardStart()
+    static void OnChooseCardStart(object[] __args)
     {
+        if (!IsLocalArgs(__args)) return;
         var src = (AbstractModel?)ActiveRelic ?? ActivePotion;
         CurrentSelect = new ActiveSelectContext(null, null, nameof(CardSelectCmd.FromChooseACardScreen), null, src, 0, false);
     }
 
-    static void OnChooseBundleStart()
+    static void OnChooseBundleStart(object[] __args)
     {
+        if (!IsLocalArgs(__args)) return;
         var src = (AbstractModel?)ActiveRelic ?? ActivePotion;
         CurrentSelect = new ActiveSelectContext(null, null, nameof(CardSelectCmd.FromChooseABundleScreen), null, src, 0, false);
     }
 
-    static void OnSelectTaskWrap(object? __result)
+    static void OnSelectTaskWrap(object[] __args, object? __result)
     {
+        if (!IsLocalArgs(__args)) return;
         if (__result is Task t)
         {
             var captured = CurrentSelect;
@@ -146,16 +167,32 @@ public static class E2Ev3ScreenHooks
         }
     }
 
-    static void OnPotionStart(PotionModel __instance) => ActivePotion = __instance;
-    static void OnPotionWrap(PotionModel __instance, ref Task __result) => __result = PotionDone(__instance, __result);
+    static void OnPotionStart(PotionModel __instance)
+    {
+        if (IsMineOrSingleplayer(__instance))
+            ActivePotion = __instance;
+    }
+    static void OnPotionWrap(PotionModel __instance, ref Task __result)
+    {
+        if (IsMineOrSingleplayer(__instance))
+            __result = PotionDone(__instance, __result);
+    }
     static async Task PotionDone(PotionModel p, Task t)
     {
         try { await t; }
         finally { if (ReferenceEquals(ActivePotion, p)) ActivePotion = null; }
     }
 
-    static void OnRelicStart(RelicModel __instance) => ActiveRelic = __instance;
-    static void OnRelicWrap(RelicModel __instance, ref Task __result) => __result = RelicDone(__instance, __result);
+    static void OnRelicStart(RelicModel __instance)
+    {
+        if (IsMineOrSingleplayer(__instance))
+            ActiveRelic = __instance;
+    }
+    static void OnRelicWrap(RelicModel __instance, ref Task __result)
+    {
+        if (IsMineOrSingleplayer(__instance))
+            __result = RelicDone(__instance, __result);
+    }
     static async Task RelicDone(RelicModel r, Task t)
     {
         try { await t; }

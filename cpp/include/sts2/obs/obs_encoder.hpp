@@ -2868,8 +2868,9 @@ inline void encode_raw_active_obs(
                     ef[3] = (r.phase == PHASE_ANCIENT) ? 1.0f : 0.0f;
                     ef[4] = static_cast<float>(r.event_combat_tag) / 7.0f;
                 }
-                // ScrollBoxes (cur_event_id == 61): emit all 6 cards of the 2 disjoint bundles so the policy sees every card in both bundles!
-                if (r.phase == PHASE_EVENT && r.cur_event_id == 61) {
+                // ScrollBoxes (cur_event_id == 61, effect_kind == EVFX_SCROLL_BUNDLE): emit all 6 cards of the 2 disjoint bundles so the policy sees every card in both bundles!
+                // Note: ColorfulPhilosophers also uses cur_event_id == 61 (EVFX_STAT_TRADE, sub_param == 11) and must fall through to is_colorful_phil below.
+                if (r.phase == PHASE_EVENT && r.cur_event_id == 61 && r.num_event_opts > 0 && r.event_opts[0].effect_kind == EVFX_SCROLL_BUNDLE) {
                     for (int b = 0; b < 2; ++b) {
                         int16_t b_src = 0, b_dst = 0;
                         for (int k = 0; k < 3; ++k) {

@@ -638,12 +638,13 @@ public sealed class AdvisorOverlay
         _prevF10 = f10;
     }
 
-    static bool IsCombatPlayPhase(RunState s)
+    static bool IsCombatPlayPhase(RunState s, Player me)
     {
         if (!CombatManager.Instance.IsInProgress) return true;
         try
         {
-            if (CombatManager.Instance.IsEnemyTurnStarted) return false;
+            if (me.Creature.IsDead) return false;
+            if (CombatManager.Instance.IsEnemyTurnStarted || CombatManager.Instance.IsPlayerReadyToEndTurn(me)) return false;
             var cs = (s.CurrentRoom as CombatRoom)?.CombatState ?? CombatManager.Instance.DebugOnlyGetState();
             if (cs != null && cs.CurrentSide != CombatSide.Player) return false;
             return true;
@@ -666,6 +667,16 @@ public sealed class AdvisorOverlay
         hc.Add(topOverlay != null ? topOverlay.GetInstanceId() : 0UL);
         hc.Add(E2Ev3ModAdvisor.GetOverlaySelectionFingerprint(topOverlay));
         hc.Add(NMapScreen.Instance is { IsOpen: true, IsTravelEnabled: true });
+        if (s.Players.Count > 1)
+        {
+            try
+            {
+                var mv = RunManager.Instance?.MapSelectionSynchronizer?.GetVote(me);
+                hc.Add(mv.HasValue);
+                if (mv.HasValue) { hc.Add(mv.Value.coord.row); hc.Add(mv.Value.coord.col); }
+            }
+            catch { }
+        }
         hc.Add(me.Creature.CurrentHp);
         hc.Add(me.Creature.MaxHp);
         hc.Add(me.Creature.Block);
@@ -776,8 +787,19 @@ public sealed class AdvisorOverlay
         }
         else if (s.CurrentRoom is EventRoom evRoom)
         {
-            var localEv = RunManager.Instance.EventSynchronizer?.GetLocalEvent() ?? evRoom.LocalMutableEvent;
+            var evSync = RunManager.Instance?.EventSynchronizer;
+            var localEv = evSync?.GetLocalEvent() ?? evRoom.LocalMutableEvent;
             hc.Add(localEv?.GetType().Name ?? "");
+            hc.Add(localEv?.IsFinished == true);
+            if (s.Players.Count > 1 && evSync != null)
+            {
+                try
+                {
+                    if (evSync.IsShared)
+                        hc.Add(evSync.GetPlayerVote(me));
+                }
+                catch { }
+            }
             if (localEv?.CurrentOptions != null)
             {
                 hc.Add(localEv.CurrentOptions.Count);
@@ -786,7 +808,7 @@ public sealed class AdvisorOverlay
             if (localEv is MegaCrit.Sts2.Core.Models.Events.FakeMerchant fmEv)
             {
                 hc.Add(fmEv.StartedFight);
-                var finv = fmEv.Inventory ?? RunManager.Instance.MerchantSynchronizer?.GetLocalInventory();
+                var finv = fmEv.Inventory ?? RunManager.Instance?.MerchantSynchronizer?.GetLocalInventory();
                 hc.Add(finv != null);
                 if (finv != null)
                 {
@@ -810,7 +832,7 @@ public sealed class AdvisorOverlay
         else if (s.CurrentRoom is MerchantRoom)
         {
             hc.Add(NMerchantRoom.Instance?.Inventory?.IsOpen == true);
-            var inv = RunManager.Instance.MerchantSynchronizer?.GetLocalInventory();
+            var inv = RunManager.Instance?.MerchantSynchronizer?.GetLocalInventory();
             hc.Add(inv != null);
             if (inv != null)
             {
@@ -820,7 +842,18 @@ public sealed class AdvisorOverlay
         }
         else if (s.CurrentRoom is TreasureRoom)
         {
-            hc.Add(RunManager.Instance?.TreasureRoomRelicSynchronizer?.CurrentRelics?.Count ?? 0);
+            var trSync = RunManager.Instance?.TreasureRoomRelicSynchronizer;
+            hc.Add(trSync?.CurrentRelics?.Count ?? 0);
+            if (s.Players.Count > 1 && trSync?.CurrentRelics is { Count: > 0 })
+            {
+                try
+                {
+                    var tv = trSync.GetPlayerVote(me);
+                    hc.Add(tv?.voteReceived == true);
+                    hc.Add(tv?.index);
+                }
+                catch { }
+            }
             var trNode = MegaCrit.Sts2.Core.Nodes.NRun.Instance?.TreasureRoom;
             hc.Add(trNode != null);
             hc.Add(E2Ev3ModAdvisor.IsTreasureChestUnopened(trNode));
@@ -860,12 +893,11 @@ public sealed class AdvisorOverlay
             if (_autoBar != null && GodotObject.IsInstanceValid(_autoBar))
                 _autoBar.Visible = inRunNow || _autoPlayer.ContinuousLoop;
 
-            if (inRunNow && E2Ev3ModAdvisor.IsReady && runForAuto?.Players is { Count: > 0 } autoPlayers)
+            if (inRunNow && E2Ev3ModAdvisor.IsReady && E2Ev3ModAdvisor.GetLocalPlayer(runForAuto) is { } meAuto)
             {
-                var meAuto = autoPlayers[0];
                 Control? topOvAuto = GetVisibleTopOverlay();
                 NPlayerHand? handAuto = (NCombatRoom.Instance ?? NEventRoom.Instance?.EmbeddedCombatRoom)?.Ui?.Hand;
-                if (_autoPlayer.Update(dt, runForAuto, meAuto, topOvAuto, handAuto, _mctsSims))
+                if (_autoPlayer.Update(dt, runForAuto!, meAuto, topOvAuto, handAuto, _mctsSims))
                 {
                     _forceRefresh = true;
                     _lastPollMs = 0;
@@ -953,10 +985,11 @@ public sealed class AdvisorOverlay
             _panel.Visible = true;
             _winChart.RootControl.Visible = true;
             EnsureDefaultRightPosition();
-            var me = s.Players[0];
+            var me = E2Ev3ModAdvisor.GetLocalPlayer(s);
+            if (me == null) return;
             Control? topOverlay = GetVisibleTopOverlay();
             NPlayerHand? hand = (NCombatRoom.Instance ?? NEventRoom.Instance?.EmbeddedCombatRoom)?.Ui?.Hand;
-            bool isPlayPhase = IsCombatPlayPhase(s);
+            bool isPlayPhase = IsCombatPlayPhase(s, me);
 
             long fp = ComputeStateFingerprint(s, me, topOverlay, hand, _mctsSims, _expanded, isPlayPhase);
             bool overlayMultiSelect = topOverlay != null;
@@ -970,12 +1003,25 @@ public sealed class AdvisorOverlay
             string charStr = E2Ev3ModAdvisor.GetCharacterLabel(me);
             if (_titleLbl.Text != charStr) _titleLbl.Text = charStr;
 
-            // Quiet mode during enemy turn in combat (keep chart steady, never jump!)
+            // Quiet mode during enemy turn or while waiting for co-op teammate (keep chart steady, never jump!)
             if (CombatManager.Instance?.IsInProgress == true && topOverlay == null && !isPlayPhase)
             {
                 _winChart.Record(s, me, null);
                 HideAllRows();
-                _statusLbl.Visible = false;
+                if (s.Players.Count > 1 && me.Creature.IsDead)
+                {
+                    _statusLbl.Visible = true;
+                    _statusLbl.Text = E2Ev3Loc.T("已阵亡，等待队友...", "Downed, waiting for teammate...");
+                }
+                else if (s.Players.Count > 1 && CombatManager.Instance.IsPlayerReadyToEndTurn(me) && !CombatManager.Instance.IsEnemyTurnStarted)
+                {
+                    _statusLbl.Visible = true;
+                    _statusLbl.Text = E2Ev3Loc.T("已结束回合，等待队友...", "Turn ended, waiting for teammate...");
+                }
+                else
+                {
+                    _statusLbl.Visible = false;
+                }
                 _highlighter.Clear();
                 return;
             }

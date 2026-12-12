@@ -6,6 +6,7 @@ using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
 using MegaCrit.Sts2.Core.Combat;
+using MegaCrit.Sts2.Core.Context;
 using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Entities.Creatures;
 using MegaCrit.Sts2.Core.Entities.Merchant;
@@ -512,7 +513,7 @@ public static unsafe partial class E2Ev3ModAdvisor
         ["POTION_COURIER"] = 51, ["PUNCH_OFF"] = 52, ["WATERFALL_OF_OBVIOUS_SECRETS"] = 53,
         ["THE_FUTURE_OF_POTIONS"] = 54, ["BATTLEWORN_DUMMY"] = 55, ["CRYSTAL_SPHERE"] = 56,
         ["FAKE_MERCHANT"] = 57, ["THE_LANTERN_KEY"] = 58, ["WAR_HISTORIAN_REPY"] = 59,
-        ["THERMAE_NONUPEIPE"] = 60,
+        ["THERMAE_NONUPEIPE"] = 60, ["COLORFUL_PHILOSOPHERS"] = 61,
         ["NEOW"] = 100, ["OROBAS"] = 101, ["PAEL"] = 102, ["TEZCATARA"] = 103,
         ["NONUPEIPE"] = 104, ["TANX"] = 105, ["VAKUU"] = 106, ["DARV"] = 107,
     };
@@ -646,6 +647,30 @@ public static unsafe partial class E2Ev3ModAdvisor
         }
         catch { }
         return 0;
+    }
+
+    public static Player? GetLocalPlayer(RunState? s)
+    {
+        if (s?.Players == null || s.Players.Count == 0) return null;
+        if (s.Players.Count == 1) return s.Players[0];
+        try
+        {
+            var local = LocalContext.GetMe(s);
+            if (local != null) return local;
+        }
+        catch { }
+        return s.Players[0];
+    }
+
+    public static Creature? GetAliveAllyTarget(Player me, CombatState? cs)
+    {
+        if (cs?.PlayerCreatures == null) return null;
+        foreach (var c in cs.PlayerCreatures)
+        {
+            if (c != null && c != me.Creature && c.IsAlive)
+                return c;
+        }
+        return null;
     }
 
     static int CardIdOf(CardModel? c) => c != null && E2Ev3Ids.Cards.TryGetValue(c.Id.Entry, out int id) ? id : 0;
@@ -2068,7 +2093,7 @@ public static unsafe partial class E2Ev3ModAdvisor
                         if (AfflictionFlagsOf(card) == 1) boundPlayed++;
                     }
                 }
-                else if (h is MegaCrit.Sts2.Core.Combat.History.Entries.PowerReceivedEntry pr && inCardPlayHist && pr.Actor != me.Creature && pr.Power.Type == MegaCrit.Sts2.Core.Entities.Powers.PowerType.Debuff)
+                else if (h is MegaCrit.Sts2.Core.Combat.History.Entries.PowerReceivedEntry pr && inCardPlayHist && pr.Actor != me.Creature && pr.Actor.Side != me.Creature.Side && pr.Power.Type == MegaCrit.Sts2.Core.Entities.Powers.PowerType.Debuff)
                 {
                     anyEnemyDebuffByCardCombat = true;
                 }

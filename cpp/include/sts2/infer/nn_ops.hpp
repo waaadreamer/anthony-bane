@@ -4,6 +4,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -215,22 +216,33 @@ struct PackedLinearI8 {
     }
 };
 
-// Race-free, lock-free, zero-allocation spin-wait pool tuned to 8 P-cores on i9-14900KF
+// Race-free, dynamic work-stealing, hybrid spin-then-CV pool.
+// Dynamic atomic work-stealing eliminates P-core/E-core stragglers on hybrid CPUs (e.g. i9-14900KF),
+// and condition_variable sleep gives 0% idle CPU + ~15us OS wakeup (vs 1-15ms Windows sleep_for jitter).
 class FastGemmPool {
 public:
     explicit FastGemmPool(int n_threads) : n_threads_(std::max(1, n_threads)) {
         if (n_threads_ > 1) {
-            workers_.reserve(n_threads_ - 1);
+            workers_.reserve(static_cast<size_t>(n_threads_ - 1));
             for (int t = 1; t < n_threads_; ++t) {
-                workers_.emplace_back([this, t]() { worker_loop(t); });
+                workers_.emplace_back([this]() { worker_loop(); });
             }
         }
     }
 
     ~FastGemmPool() {
+#ifdef _WIN32
         stop_.store(true, std::memory_order_release);
-        gen_.fetch_add(1, std::memory_order_acq_rel);
         for (auto& w : workers_) if (w.joinable()) w.detach();
+#else
+        {
+            std::lock_guard<std::mutex> lk(cv_mu_);
+            stop_.store(true, std::memory_order_release);
+            gen_.fetch_add(1, std::memory_order_acq_rel);
+        }
+        cv_start_.notify_all();
+        for (auto& w : workers_) if (w.joinable()) w.join();
+#endif
     }
 
     template <typename Fn>
@@ -241,26 +253,27 @@ public:
         }
         std::lock_guard<std::mutex> lock(run_mu_);
         using FnT = std::remove_reference_t<Fn>;
-        struct JobCtx {
-            const FnT* fn_ptr;
-            int total;
-            int active;
-        };
-        JobCtx ctx{&fn, total_tasks, std::min(n_threads_, total_tasks)};
-        auto trampoline = [](void* raw, int tid) {
-            auto* c = static_cast<JobCtx*>(raw);
-            if (tid >= c->active) return;
-            int chunk = (c->total + c->active - 1) / c->active;
-            int s = tid * chunk;
-            int e = std::min(c->total, s + chunk);
-            for (int i = s; i < e; ++i) (*c->fn_ptr)(i);
+        auto trampoline = [](void* raw, int idx) {
+            (*static_cast<const FnT*>(raw))(idx);
         };
         cur_trampoline_ = trampoline;
-        cur_ctx_ = &ctx;
+        cur_ctx_ = const_cast<FnT*>(&fn);
+        total_tasks_ = total_tasks;
+        next_task_.store(0, std::memory_order_relaxed);
         done_count_.store(0, std::memory_order_relaxed);
-        gen_.fetch_add(1, std::memory_order_release);
 
-        trampoline(&ctx, 0);
+        gen_.fetch_add(1, std::memory_order_release);
+        if (sleepers_.load(std::memory_order_seq_cst) > 0) {
+            std::lock_guard<std::mutex> lk(cv_mu_);
+            cv_start_.notify_all();
+        }
+
+        // Main thread participates in dynamic work stealing
+        for (;;) {
+            const int i = next_task_.fetch_add(1, std::memory_order_relaxed);
+            if (i >= total_tasks) break;
+            fn(i);
+        }
 
         const int target = n_threads_ - 1;
         while (done_count_.load(std::memory_order_acquire) < target) {
@@ -269,42 +282,71 @@ public:
     }
 
 private:
-    void worker_loop(int tid) {
+    static constexpr int kSpinIters = 4000;
+
+    void worker_loop() {
         uint64_t last_gen = 0;
         while (true) {
             uint64_t g = gen_.load(std::memory_order_acquire);
             if (g == last_gen) {
-                int spins = 0;
-                while ((g = gen_.load(std::memory_order_acquire)) == last_gen) {
-                    if (++spins < 2500) {
-                        cpu_pause();
-                    } else if (spins < 5000) {
-                        std::this_thread::yield();
-                    } else {
-                        std::this_thread::sleep_for(std::chrono::microseconds(50));
-                    }
+                for (int sp = 0; sp < kSpinIters; ++sp) {
+                    cpu_pause();
+                    g = gen_.load(std::memory_order_acquire);
+                    if (g != last_gen) break;
                 }
+            }
+            if (g == last_gen) {
+                std::unique_lock<std::mutex> lk(cv_mu_);
+                sleepers_.fetch_add(1, std::memory_order_seq_cst);
+                cv_start_.wait(lk, [&]() {
+                    return stop_.load(std::memory_order_acquire) ||
+                           gen_.load(std::memory_order_seq_cst) != last_gen;
+                });
+                sleepers_.fetch_sub(1, std::memory_order_seq_cst);
+                g = gen_.load(std::memory_order_acquire);
             }
             if (stop_.load(std::memory_order_acquire)) return;
             last_gen = g;
-            cur_trampoline_(cur_ctx_, tid);
+
+            auto tramp = cur_trampoline_;
+            void* ctx = cur_ctx_;
+            const int tot = total_tasks_;
+            for (;;) {
+                const int i = next_task_.fetch_add(1, std::memory_order_relaxed);
+                if (i >= tot) break;
+                tramp(ctx, i);
+            }
             done_count_.fetch_add(1, std::memory_order_release);
         }
     }
 
     int n_threads_ = 1;
     std::mutex run_mu_;
+    std::mutex cv_mu_;
+    std::condition_variable cv_start_;
     std::vector<std::thread> workers_;
-    std::atomic<uint64_t> gen_{0};
-    std::atomic<int> done_count_{0};
-    std::atomic<bool> stop_{false};
+    alignas(64) std::atomic<uint64_t> gen_{0};
+    alignas(64) std::atomic<int> next_task_{0};
+    alignas(64) std::atomic<int> done_count_{0};
+    alignas(64) std::atomic<int> sleepers_{0};
+    alignas(64) std::atomic<bool> stop_{false};
     void (*cur_trampoline_)(void*, int) = nullptr;
     void* cur_ctx_ = nullptr;
+    int total_tasks_ = 0;
 };
 
 inline FastGemmPool& get_gemm_pool() {
-    // Strictly 8 P-core threads on i9-14900KF avoids E-core barrier stragglers!
-    static FastGemmPool pool(std::min<int>(8, std::max<int>(1, static_cast<int>(std::thread::hardware_concurrency()))));
+    // Dynamic work-stealing unlocks both P-cores and E-cores without barrier stragglers,
+    // while leaving a few logical threads free for Godot rendering & OS responsiveness.
+    static FastGemmPool pool([]() {
+        const int hw = std::max<int>(1, static_cast<int>(std::thread::hardware_concurrency()));
+        int def = (hw > 12) ? std::min<int>(20, hw - 4) : std::min<int>(8, hw);
+        if (const char* env = std::getenv("STS2_GEMM_THREADS")) {
+            int parsed = std::atoi(env);
+            if (parsed >= 1 && parsed <= 64) def = parsed;
+        }
+        return std::max<int>(1, std::min<int>(def, hw));
+    }());
     return pool;
 }
 
@@ -475,75 +517,79 @@ static inline void gemm_vnni_block(
     const float* Wsum = lin.w_sum_sc.data();
     const float* B = lin.bias.data();
 #if defined(__AVX2__)
+    // Tile M into 48-row blocks so Au8[48 x K] (~36 KB) and Y[48 x 32] (~6 KB) stay resident in L1!
+    static constexpr int32_t kTileM = 48;
+    for (int32_t m0 = 0; m0 < M; m0 += kTileM) {
+        const int32_t m_end = std::min(M, m0 + kTileM);
+        for (int32_t o = o_start; o < o_end; o += 4) {
+            const int8_t* w0 = W + static_cast<size_t>(o + 0) * K;
+            const int8_t* w1 = W + static_cast<size_t>(o + 1) * K;
+            const int8_t* w2 = W + static_cast<size_t>(o + 2) * K;
+            const int8_t* w3 = W + static_cast<size_t>(o + 3) * K;
 
-    for (int32_t o = o_start; o < o_end; o += 4) {
-        const int8_t* w0 = W + static_cast<size_t>(o + 0) * K;
-        const int8_t* w1 = W + static_cast<size_t>(o + 1) * K;
-        const int8_t* w2 = W + static_cast<size_t>(o + 2) * K;
-        const int8_t* w3 = W + static_cast<size_t>(o + 3) * K;
+            const __m128 vwsc = _mm_loadu_ps(Wsc + o);
+            const __m128 vwsum = _mm_loadu_ps(Wsum + o);
+            const __m128 vb = _mm_loadu_ps(B + o);
 
-        const __m128 vwsc = _mm_loadu_ps(Wsc + o);
-        const __m128 vwsum = _mm_loadu_ps(Wsum + o);
-        const __m128 vb = _mm_loadu_ps(B + o);
+            auto finish_row = [&](int32_t r, __m128i d4) {
+                __m128 df = _mm_cvtepi32_ps(d4);
+                __m128 vasc = _mm_set1_ps(Ascale[r]);
+                __m128 vamin = _mm_set1_ps(Amin[r]);
+                __m128 y = _mm_fmadd_ps(df, _mm_mul_ps(vasc, vwsc), _mm_fmadd_ps(vamin, vwsum, vb));
+                if constexpr (ApplyGelu) {
+                    __m256 y8 = _mm256_castps128_ps256(y);
+                    y = _mm256_castps256_ps128(fast_gelu_avx2(y8));
+                }
+                float* yr = Y + static_cast<size_t>(r) * ldY + o;
+                if constexpr (AddResidual) {
+                    y = _mm_add_ps(y, _mm_loadu_ps(yr));
+                }
+                _mm_storeu_ps(yr, y);
+            };
 
-        auto finish_row = [&](int32_t r, __m128i d4) {
-            __m128 df = _mm_cvtepi32_ps(d4);
-            __m128 vasc = _mm_set1_ps(Ascale[r]);
-            __m128 vamin = _mm_set1_ps(Amin[r]);
-            __m128 y = _mm_fmadd_ps(df, _mm_mul_ps(vasc, vwsc), _mm_fmadd_ps(vamin, vwsum, vb));
-            if constexpr (ApplyGelu) {
-                __m256 y8 = _mm256_castps128_ps256(y);
-                y = _mm256_castps256_ps128(fast_gelu_avx2(y8));
+            int32_t m = m0;
+            for (; m + 2 < m_end; m += 3) {
+                const uint8_t* a0 = Au8 + static_cast<size_t>(m + 0) * K;
+                const uint8_t* a1 = Au8 + static_cast<size_t>(m + 1) * K;
+                const uint8_t* a2 = Au8 + static_cast<size_t>(m + 2) * K;
+
+                __m256i c00 = _mm256_setzero_si256(), c01 = _mm256_setzero_si256(), c02 = _mm256_setzero_si256(), c03 = _mm256_setzero_si256();
+                __m256i c10 = _mm256_setzero_si256(), c11 = _mm256_setzero_si256(), c12 = _mm256_setzero_si256(), c13 = _mm256_setzero_si256();
+                __m256i c20 = _mm256_setzero_si256(), c21 = _mm256_setzero_si256(), c22 = _mm256_setzero_si256(), c23 = _mm256_setzero_si256();
+
+                for (int32_t k = 0; k < K; k += 32) {
+                    __m256i va0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(a0 + k));
+                    __m256i va1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(a1 + k));
+                    __m256i va2 = _mm256_load_si256(reinterpret_cast<const __m256i*>(a2 + k));
+
+                    __m256i vw;
+                    vw = _mm256_load_si256(reinterpret_cast<const __m256i*>(w0 + k));
+                    c00 = dpbusd_avx2(c00, va0, vw); c10 = dpbusd_avx2(c10, va1, vw); c20 = dpbusd_avx2(c20, va2, vw);
+                    vw = _mm256_load_si256(reinterpret_cast<const __m256i*>(w1 + k));
+                    c01 = dpbusd_avx2(c01, va0, vw); c11 = dpbusd_avx2(c11, va1, vw); c21 = dpbusd_avx2(c21, va2, vw);
+                    vw = _mm256_load_si256(reinterpret_cast<const __m256i*>(w2 + k));
+                    c02 = dpbusd_avx2(c02, va0, vw); c12 = dpbusd_avx2(c12, va1, vw); c22 = dpbusd_avx2(c22, va2, vw);
+                    vw = _mm256_load_si256(reinterpret_cast<const __m256i*>(w3 + k));
+                    c03 = dpbusd_avx2(c03, va0, vw); c13 = dpbusd_avx2(c13, va1, vw); c23 = dpbusd_avx2(c23, va2, vw);
+                }
+
+                finish_row(m + 0, hsum_4x_epi32(c00, c01, c02, c03));
+                finish_row(m + 1, hsum_4x_epi32(c10, c11, c12, c13));
+                finish_row(m + 2, hsum_4x_epi32(c20, c21, c22, c23));
             }
-            float* yr = Y + static_cast<size_t>(r) * ldY + o;
-            if constexpr (AddResidual) {
-                y = _mm_add_ps(y, _mm_loadu_ps(yr));
+
+            for (; m < m_end; ++m) {
+                const uint8_t* am = Au8 + static_cast<size_t>(m) * K;
+                __m256i c0 = _mm256_setzero_si256(), c1 = _mm256_setzero_si256(), c2 = _mm256_setzero_si256(), c3 = _mm256_setzero_si256();
+                for (int32_t k = 0; k < K; k += 32) {
+                    __m256i va = _mm256_load_si256(reinterpret_cast<const __m256i*>(am + k));
+                    c0 = dpbusd_avx2(c0, va, _mm256_load_si256(reinterpret_cast<const __m256i*>(w0 + k)));
+                    c1 = dpbusd_avx2(c1, va, _mm256_load_si256(reinterpret_cast<const __m256i*>(w1 + k)));
+                    c2 = dpbusd_avx2(c2, va, _mm256_load_si256(reinterpret_cast<const __m256i*>(w2 + k)));
+                    c3 = dpbusd_avx2(c3, va, _mm256_load_si256(reinterpret_cast<const __m256i*>(w3 + k)));
+                }
+                finish_row(m, hsum_4x_epi32(c0, c1, c2, c3));
             }
-            _mm_storeu_ps(yr, y);
-        };
-
-        int32_t m = 0;
-        for (; m + 2 < M; m += 3) {
-            const uint8_t* a0 = Au8 + static_cast<size_t>(m + 0) * K;
-            const uint8_t* a1 = Au8 + static_cast<size_t>(m + 1) * K;
-            const uint8_t* a2 = Au8 + static_cast<size_t>(m + 2) * K;
-
-            __m256i c00 = _mm256_setzero_si256(), c01 = _mm256_setzero_si256(), c02 = _mm256_setzero_si256(), c03 = _mm256_setzero_si256();
-            __m256i c10 = _mm256_setzero_si256(), c11 = _mm256_setzero_si256(), c12 = _mm256_setzero_si256(), c13 = _mm256_setzero_si256();
-            __m256i c20 = _mm256_setzero_si256(), c21 = _mm256_setzero_si256(), c22 = _mm256_setzero_si256(), c23 = _mm256_setzero_si256();
-
-            for (int32_t k = 0; k < K; k += 32) {
-                __m256i va0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(a0 + k));
-                __m256i va1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(a1 + k));
-                __m256i va2 = _mm256_load_si256(reinterpret_cast<const __m256i*>(a2 + k));
-
-                __m256i vw;
-                vw = _mm256_load_si256(reinterpret_cast<const __m256i*>(w0 + k));
-                c00 = dpbusd_avx2(c00, va0, vw); c10 = dpbusd_avx2(c10, va1, vw); c20 = dpbusd_avx2(c20, va2, vw);
-                vw = _mm256_load_si256(reinterpret_cast<const __m256i*>(w1 + k));
-                c01 = dpbusd_avx2(c01, va0, vw); c11 = dpbusd_avx2(c11, va1, vw); c21 = dpbusd_avx2(c21, va2, vw);
-                vw = _mm256_load_si256(reinterpret_cast<const __m256i*>(w2 + k));
-                c02 = dpbusd_avx2(c02, va0, vw); c12 = dpbusd_avx2(c12, va1, vw); c22 = dpbusd_avx2(c22, va2, vw);
-                vw = _mm256_load_si256(reinterpret_cast<const __m256i*>(w3 + k));
-                c03 = dpbusd_avx2(c03, va0, vw); c13 = dpbusd_avx2(c13, va1, vw); c23 = dpbusd_avx2(c23, va2, vw);
-            }
-
-            finish_row(m + 0, hsum_4x_epi32(c00, c01, c02, c03));
-            finish_row(m + 1, hsum_4x_epi32(c10, c11, c12, c13));
-            finish_row(m + 2, hsum_4x_epi32(c20, c21, c22, c23));
-        }
-
-        for (; m < M; ++m) {
-            const uint8_t* am = Au8 + static_cast<size_t>(m) * K;
-            __m256i c0 = _mm256_setzero_si256(), c1 = _mm256_setzero_si256(), c2 = _mm256_setzero_si256(), c3 = _mm256_setzero_si256();
-            for (int32_t k = 0; k < K; k += 32) {
-                __m256i va = _mm256_load_si256(reinterpret_cast<const __m256i*>(am + k));
-                c0 = dpbusd_avx2(c0, va, _mm256_load_si256(reinterpret_cast<const __m256i*>(w0 + k)));
-                c1 = dpbusd_avx2(c1, va, _mm256_load_si256(reinterpret_cast<const __m256i*>(w1 + k)));
-                c2 = dpbusd_avx2(c2, va, _mm256_load_si256(reinterpret_cast<const __m256i*>(w2 + k)));
-                c3 = dpbusd_avx2(c3, va, _mm256_load_si256(reinterpret_cast<const __m256i*>(w3 + k)));
-            }
-            finish_row(m, hsum_4x_epi32(c0, c1, c2, c3));
         }
     }
 #else
@@ -577,10 +623,11 @@ static inline void run_linear_i8_mt(
         gemm_vnni_block<AddResidual, ApplyGelu>(Au8, Ascale, Amin, M, K, lin, Y, ldY, 0, N);
         return;
     }
-    int32_t n_chunks = (N + 31) / 32; // 32 output cols per task
+    const int32_t chunk_n = (N <= 1024) ? 16 : 32;
+    const int32_t n_chunks = (N + chunk_n - 1) / chunk_n;
     get_gemm_pool().run(n_chunks, [&](int c) {
-        int32_t o0 = c * 32;
-        int32_t o1 = std::min(N, o0 + 32);
+        int32_t o0 = c * chunk_n;
+        int32_t o1 = std::min(N, o0 + chunk_n);
         gemm_vnni_block<AddResidual, ApplyGelu>(Au8, Ascale, Amin, M, K, lin, Y, ldY, o0, o1);
     });
 }
