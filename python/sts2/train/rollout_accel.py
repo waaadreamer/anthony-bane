@@ -682,6 +682,7 @@ class CUDAGraphRolloutEngine:
         ema_chunk_sz: int,
         device: torch.device,
         capture_mcts_root: bool = False,
+        ev_explore_eps_t: torch.Tensor | None = None,
     ) -> None:
         self.orig_model = orig_model
         self.ema_model = ema_model
@@ -705,6 +706,7 @@ class CUDAGraphRolloutEngine:
         self.ema_chunk_sz = int(ema_chunk_sz)
         self.device = device
         self.capture_mcts_root = bool(capture_mcts_root)
+        self.ev_explore_eps_t = ev_explore_eps_t
 
         half_n = int(env_halves[0].n_envs)
         max_cands = int(env_halves[0].max_cands)
@@ -764,6 +766,7 @@ class CUDAGraphRolloutEngine:
             dst_act: torch.Tensor, dst_lp: torch.Tensor, dst_vw: torch.Tensor, dst_vm: torch.Tensor, dst_vc: torch.Tensor,
             out_act: torch.Tensor, t_idx: torch.Tensor,
             out_logits: torch.Tensor | None, out_top1: torch.Tensor | None, out_vw: torch.Tensor | None,
+            ev_explore_eps: torch.Tensor | None,
         ) -> None:
             g = raw_g.to(feat_dtype)
             rl = raw_rl.to(torch.uint8)
@@ -833,7 +836,19 @@ class CUDAGraphRolloutEngine:
                 v_combat = (F.softmax(vc_l.float(), dim=-1) * combat_support).sum(dim=-1)
                 log_probs = F.log_softmax(logits_f, dim=-1)
                 probs = log_probs.exp()
-                actions = torch.multinomial(probs, num_samples=1).squeeze(-1)
+                if ev_explore_eps is not None:
+                    # Targeted deadlock-breaker ONLY for WuppyInTrouble (ent_event(21)=1301)
+                    # and FakeShop holding FoulPotion (ent_event(120)=1400 with legal CSEM_EVENT_OPT=9).
+                    is_ev_ctx = raw_at.eq(11)
+                    is_wuppy = (is_ev_ctx & raw_ae.eq(1301)).any(dim=-1)
+                    is_fake_fight = (is_ev_ctx & raw_ae.eq(1400)).any(dim=-1) & (raw_cm.ne(0) & raw_csem.eq(9)).any(dim=-1)
+                    eps_m = (is_wuppy | is_fake_fight).unsqueeze(-1).float() * ev_explore_eps
+                    legal_f = raw_cm.ne(0).float()
+                    unif = legal_f / legal_f.sum(dim=-1, keepdim=True).clamp_min(1.0)
+                    probs_sample = probs * (1.0 - eps_m) + unif * eps_m
+                else:
+                    probs_sample = probs
+                actions = torch.multinomial(probs_sample, num_samples=1).squeeze(-1)
                 logp = log_probs.gather(-1, actions.unsqueeze(-1)).squeeze(-1)
                 actions_i32 = actions.to(torch.int32)
                 dst_act.index_copy_(0, t_idx, actions_i32.unsqueeze(0))
@@ -977,6 +992,7 @@ class CUDAGraphRolloutEngine:
             b["actions"][h], b["logp"][h], b["vwin"][h], b["vmile"][h], b["vcombat"][h],
             self.out_acts_gpu_h[h], self.t_idx_h[h],
             self.out_logits_gpu_h[h], self.out_top1_gpu_h[h], self.out_vw_gpu_h[h],
+            self.ev_explore_eps_t,
         )
 
     def _boot_args(self, h: int) -> tuple[Any, ...]:

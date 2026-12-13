@@ -441,6 +441,11 @@ inline uint64_t hash_combat_state_full(const RunState& r) noexcept {
             hash_combine(h, ow ^ (static_cast<uint64_t>(oi + 1) * 0x517CC1B727220A95ULL));
         }
     }
+    if (p.wuppy_max_hp > 0 || p.wuppy_hp > 0) {
+        const uint64_t pw = static_cast<uint64_t>(static_cast<uint16_t>(p.wuppy_hp)) |
+                           (static_cast<uint64_t>(static_cast<uint16_t>(p.wuppy_max_hp)) << 16);
+        hash_combine(h, pw ^ 0xA54FF53A5F1D36F1ULL);
+    }
     if (p.character == CHAR_NECROBINDER || p.osty_ever_summoned || p.osty_alive || p.necro_relic_mask != 0 ||
         p.necro_turn_flags != 0 || p.ethereal_played_combat > 0 || p.osty_attacks_turn > 0 ||
         s.eidolon_rem_cnt > 0 || s.eidolon_fin_cnt > 0 || p.powers.get(PowerId::LETHALITY_POWER) > 0) {
@@ -632,6 +637,11 @@ inline uint64_t hash_lethal_state(const CombatState& s) noexcept {
                                 (static_cast<uint64_t>(static_cast<uint16_t>(p.orbs[oi].charge)) << 8);
             hash_combine(h, ow ^ (static_cast<uint64_t>(oi + 1) * 0x517CC1B727220A95ULL));
         }
+    }
+    if (p.wuppy_max_hp > 0 || p.wuppy_hp > 0) {
+        const uint64_t pw = static_cast<uint64_t>(static_cast<uint16_t>(p.wuppy_hp)) |
+                           (static_cast<uint64_t>(static_cast<uint16_t>(p.wuppy_max_hp)) << 16);
+        hash_combine(h, pw ^ 0xA54FF53A5F1D36F1ULL);
     }
     if (p.character == CHAR_NECROBINDER || p.osty_ever_summoned || p.osty_alive || p.necro_relic_mask != 0 ||
         p.necro_turn_flags != 0 || p.ethereal_played_combat > 0 || p.osty_attacks_turn > 0 ||

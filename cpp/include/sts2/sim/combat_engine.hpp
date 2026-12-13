@@ -1262,8 +1262,22 @@ inline void deal_damage_to_player(
     int16_t* rupture_deferred = nullptr) noexcept
 {
     auto& p = s.player;
-    // ThornsPower (BeforeDamageReceived): fires BEFORE attack damage, even if dmg == 0!
-    if (is_powered_attack && attacker != nullptr && attacker->alive) {
+    // Exact sts2.dll WuppysLoyaltyPower.ModifyPreBlockDamageTarget (CreatureCmd::GetDamageResults):
+    // Powered attacks hitting Player redirect PRE-BLOCK damage to alive Wuppy; if Wuppy absorbs 100%, Player is NOT hit!
+    bool wuppy_fully_absorbed = false;
+    bool wuppy_died_deferred = false;
+    if (is_powered_attack && dmg > 0 && p.wuppy_hp > 0) {
+        if (p.powers.get(PowerId::INTANGIBLE_POWER) > 0 && dmg > 1) dmg = 1;
+        int32_t wuppy_take = std::min<int32_t>(dmg, static_cast<int32_t>(p.wuppy_hp));
+        p.wuppy_hp = static_cast<int16_t>(p.wuppy_hp - wuppy_take);
+        wuppy_died_deferred = (wuppy_take > 0 && p.wuppy_hp == 0);
+        dmg -= wuppy_take;
+        if (dmg <= 0) {
+            wuppy_fully_absorbed = true;
+        }
+    }
+    // ThornsPower (BeforeDamageReceived): fires BEFORE attack damage on Player (skipped if Wuppy fully absorbed hit)!
+    if (is_powered_attack && !wuppy_fully_absorbed && attacker != nullptr && attacker->alive) {
         int a_idx = static_cast<int>(attacker - s.enemies);
         if (a_idx >= 0 && a_idx < s.num_enemies) {
             int16_t th = p.powers.get(PowerId::THORNS_POWER);
@@ -1274,7 +1288,7 @@ inline void deal_damage_to_player(
     }
     int32_t blocked_amt = 0;
     if (dmg > 0) {
-        // Exact sts2.dll IntangiblePower.ModifyDamageCap: runs in Hook.ModifyDamage BEFORE Block and BEFORE DieForYou (Osty)!
+        // Exact sts2.dll IntangiblePower.ModifyDamageCap: runs in Hook.ModifyDamage BEFORE Block and BEFORE Osty!
         if (p.powers.get(PowerId::INTANGIBLE_POWER) > 0 && dmg > 1) {
             dmg = 1;
         }
@@ -1389,10 +1403,13 @@ inline void deal_damage_to_player(
             on_any_creature_died_melancholy(s);
         }
     }
+    if (wuppy_died_deferred && p.hp > 0 && !s.done) {
+        on_any_creature_died_melancholy(s);
+    }
     // FlameBarrierPower & ReflectPower (AfterDamageReceived):
-    //   - FlameBarrier fires even on 0-dmg powered enemy attacks (only if player alive)
+    //   - FlameBarrier fires even on 0-dmg powered enemy attacks hitting Player (skipped if Wuppy fully absorbed hit!)
     //   - ReflectPower deals blocked_amt unpowered dmg back to attacker when blocked_amt > 0 (stacking extends turns, not dmg!)
-    if (is_powered_attack && p.hp > 0 && !s.done && attacker != nullptr && attacker->alive) {
+    if (is_powered_attack && !wuppy_fully_absorbed && p.hp > 0 && !s.done && attacker != nullptr && attacker->alive) {
         int a_idx = static_cast<int>(attacker - s.enemies);
         if (a_idx >= 0 && a_idx < s.num_enemies) {
             int16_t fb = p.powers.get(PowerId::FLAME_BARRIER_POWER);
@@ -8109,15 +8126,40 @@ inline void execute_card_play_replays(
                 break;
             }
             case CardId::SPLASH: {
-                if (s.player.hand.count < MAX_HAND) {
-                    const uint8_t orig_ch = s.player.character;
-                    s.player.character = static_cast<uint8_t>(s.combat_rng.next_int(6));
-                    const CardId* ap = nullptr; int an = 0; char_attack_pool(s, ap, an);
-                    s.player.character = orig_ch;
-                    CardId gen_id = ap[s.combat_rng.next_int(an)];
-                    CardInstance gen = make_generated_card(s, gen_id, /*free_this_turn=*/true);
-                    if (upg) upgrade_card_in_place(gen);
-                    s.player.hand.push_back(gen);
+                // Exact sts2.dll v0.115.0 Splash::OnPlay:
+                // Remove player's own character pool, pool all Attacks across the 5 other characters,
+                // pick 3 distinct Attacks (upgraded if Splash+), show 3-choice modal, chosen card SetToFreeThisTurn -> Hand!
+                CardId splash_pool[256];
+                int sn = 0;
+                const uint8_t orig_ch = s.player.character;
+                for (uint8_t ch = 0; ch < 6; ++ch) {
+                    if (ch == orig_ch) continue;
+                    s.player.character = ch;
+                    const CardId* ap = nullptr; int an = 0;
+                    char_attack_pool(s, ap, an);
+                    for (int k = 0; k < an && sn < 256; ++k) splash_pool[sn++] = ap[k];
+                }
+                s.player.character = orig_ch;
+                if (sn > 0) {
+                    if (is_auto_play) {
+                        CardId gen_id = splash_pool[s.combat_rng.next_int(sn)];
+                        CardInstance gen = make_generated_card(s, gen_id, /*free_this_turn=*/true, /*trigger_gen_hook=*/false);
+                        if (upg) upgrade_card_in_place(gen);
+                        if (s.player.hand.count < MAX_HAND) s.player.hand.push_back(gen);
+                        else if (s.player.discard.count < MAX_PILE) s.player.discard.push_back(gen);
+                        on_card_generated_by_player(s, depth + 1);
+                    } else {
+                        s.choice = ChoiceState{};
+                        s.choice.mode = CHOICE_DISCOVER_CARD;
+                        s.choice.pending_draw = 0; // 0 = SetToFreeThisTurn
+                        s.choice.pending_exhaust = static_cast<uint8_t>((upg ? 1 : 0) | (should_exhaust ? 2 : 0)); // bit0=upgrade picked, bit1=pending_card exhausts
+                        s.choice.pending_rupture_str = rupture_deferred;
+                        s.choice.pending_card = c;
+                        pick_3_distinct_discover_cards(s, splash_pool, sn, s.choice.discover_ids);
+                        s.choice.num_candidates = 3;
+                        for (uint8_t k = 0; k < 3; ++k) s.choice.candidates[k] = k;
+                        entered_choice = true;
+                    }
                 }
                 break;
             }

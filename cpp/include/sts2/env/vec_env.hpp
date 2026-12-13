@@ -183,6 +183,11 @@ struct E2Ev3VectorEnv {
     uint64_t hs_probe_wins = 0, hs_probe_losses = 0;
     uint64_t hs_bnd_wins   = 0, hs_bnd_losses   = 0;
 
+    // Stage 8 training-only targeted v0.115.0 event curriculum (default 0.0f = strictly authentic!)
+    float event_curric_prob = 0.0f;
+    std::vector<uint8_t> env_event_curric_bucket; // n: 0=authentic, 1..4=targeted bucket
+    std::vector<uint8_t> step_was_event_curric;   // n: 1 if transition just stepped belonged to bucket > 0
+
     // v3.2 Completed Full-Run Deck Drain & Online Card Offer/Pick Counters (lock-free staging)
     struct CompletedRunRecord {
         int32_t  env_idx = 0;

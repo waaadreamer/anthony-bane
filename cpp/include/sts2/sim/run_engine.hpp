@@ -68,6 +68,8 @@ constexpr int32_t ACT_EXT_COMBAT_POT_START      = 420; // 420..449 (combat potio
 constexpr int32_t ACT_EXT_OOC_DISCARD_START     = 450; // 450..459 (out-of-combat discard potion slot 0..9)
 constexpr int32_t ACT_EXT_POT_REW_REPLACE_START = 460; // 460..469 (potion reward take/replace slot 0..9)
 constexpr int32_t ACT_EXT_CARD_TAKE_START       = 470; // 470..477 (card reward take offer 0..7)
+constexpr int32_t ACT_EXT_REST_RESTORE          = 413; // Rest Site Restore option (Wuppy -> full MaxHp)
+constexpr int32_t ACT_EXT_FAKE_MERCHANT_FIGHT   = 414; // FakeMerchant mid-shop throw FoulPotion -> fight FakeMerchantMonster
 
 // Master deck card record (persistent across combats & acts)
 struct MasterCard {
@@ -300,21 +302,38 @@ struct RunState {
     ActMapState map;
 
     // Active sub-phase state
-    // Card reward queue (for PrayerWheel / Orrery / WhiteStar / GlassEye / Kaleidoscope / LostCoffer)
+    // Structured Card Reward Queue (eliminates scalar flag clobbering across NeowsBones / SeaGlass / Kaleidoscope / ColorfulPhilosophers / Driftwood!)
+    struct PendingCardReward {
+        uint8_t odds_mode = 255;     // 255=infer from room, 0=Reg, 1=Elite, 2=Boss, 4=MandatorySelect, 5=DreamCatcher, 6=CancelableSelect
+        uint8_t force_rare = 0;
+        uint8_t force_colorless = 0;
+        uint8_t char_override = 255; // 255=own, 0..5=specific char, 254=3 distinct off-classes (Kaleidoscope)
+        uint8_t offer_count = 0;     // 0=default (3 or 4 w/ LastingCandy), else explicit
+        uint8_t force_rarity = 0;    // 0=roll odds, 2=Common, 3=Uncommon, 4=Rare
+        uint8_t flags = 0;           // bit0=allow_lasting_candy, bit1=no_pool_mod, bit2=multi_pick_any, bit3=is_glass_eye, bit4=use_lava_lamp
+    };
+    static constexpr int MAX_PENDING_CR_Q = 10;
+    PendingCardReward pending_cr_q[MAX_PENDING_CR_Q] = {};
+    uint8_t   pending_cr_cnt = 0;
     uint8_t   reward_return_phase = PHASE_MAP; // PHASE_SHOP for mid-shop Orrery/Cauldron, else PHASE_MAP
-    uint8_t   pending_card_rewards = 0;
-    uint8_t   extra_rare_card_rewards = 0; // WhiteStar: extra Boss-pool Rare card reward after Elite
+    uint8_t   pending_card_rewards = 0;        // Mirror of pending_cr_cnt for diagnostics/legacy checks
+    uint8_t   extra_rare_card_rewards = 0;     // WhiteStar: extra Boss-pool Rare card reward after Elite
     uint8_t   card_reward_is_rare = 0;
-    uint8_t   card_reward_is_colorless = 0; // LeadPaperweight: 2 Colorless choices
-    uint8_t   card_reward_char_override = 255; // 255=own character, 0..5=specific char pool, 254=random off-class
+    uint8_t   card_reward_is_colorless = 0;    // LeadPaperweight: 2 Colorless choices
+    uint8_t   card_reward_char_override = 255; // Active/last override (255=own, 0..5=char, 254=3 distinct off-classes)
     uint8_t   allow_cross_class = 0;           // v4.0 runtime toggle: unlock PrismaticGem/Kaleidoscope/SeaGlass/ColorfulPhilosophers/Splash
-    uint8_t   card_reward_offer_count = 0;  // 0 = default (3, or 4 w/ LastingCandy)
-    uint8_t   card_reward_odds_mode = 255;  // 255 = infer from current_room_type, else 0/1/2/4/5/6
-    uint8_t   card_reward_picks_left = 1;   // Multi-pick CardSelectCmd (RoomFullOfCheese Gorge: pick 2 of 8 distinct Commons)
+    uint8_t   card_reward_offer_count = 0;     // 0 = default (3, or 4 w/ LastingCandy)
+    uint8_t   card_reward_odds_mode = 255;     // 255 = infer from current_room_type, else 0/1/2/4/5/6
+    uint8_t   card_reward_picks_left = 1;      // Multi-pick CardSelectCmd (RoomFullOfCheese: 2 of 8, SeaGlass: 0..5 per batch)
     uint8_t   num_card_offers = 0;
     CardOffer card_offers[MAX_CARD_REWARD_OPTS];
     uint8_t   pending_scroll_boxes = 0;     // ScrollBoxes: pending 2-bundle interactive choice
     CardId    scroll_box_bundles[2][3] = {}; // 2 disjoint 3-card bundles (2 distinct Commons + 1 distinct Uncommon each)
+
+    // Wuppy pet relic persistent HP (0/0 when unowned; 60/60 HelpImmediately or 30/30 BeCautious)
+    int16_t   wuppy_hp = 0;
+    int16_t   wuppy_max_hp = 0;
+    uint8_t   has_hatched_byrdpip = 0; // Set on Rest Site Hatch (ByrdonisEgg -> Byrdpip pet) for Player::HasEventPet()!
 
     // Pending interactive deck selection queued by Ancient/Shop relics (Pomander/PreciseScissors/NewLeaf/DollysMirror/etc.)
     uint8_t   pending_deck_sel_purpose = DSEL_NONE;
@@ -330,8 +349,8 @@ struct RunState {
     uint16_t  offered_relic_cat = 0xFFFF;
     uint8_t   combat_was_lava_intact = 0;
 
-    // Rest site state (supports MiniatureTent multi-option!)
-    uint8_t   rest_used_mask = 0; // bit0=Heal, bit1=Smith, bit2=Lift, bit3=Dig, bit4=Cook
+    // Rest site state (supports MiniatureTent multi-option! bit8=Restore Wuppy)
+    uint16_t  rest_used_mask = 0; // bit0=Heal, bit1=Smith, bit2=Lift, bit3=Dig, bit4=Cook, bit5=Kindle, bit6=Clone, bit7=Hatch, bit8=Restore
 
     // Shop state
     ShopState shop;
@@ -356,12 +375,18 @@ struct RunState {
     uint8_t        cur_cr_force_rar = 0;
     uint8_t        cur_cr_spec_type = 0;
     uint8_t        cur_cr_spec_upg = 0;
+    uint8_t        cur_cr_char_override = 255;     // Saved Driftwood reroll char_override (255/0..5/254)
+    uint8_t        cur_cr_flags2 = 0;              // Saved Driftwood reroll extra flags (bit0=lc_active, bit1=no_pool_mod)
+    uint8_t        orobas_sea_glass_char = 255;    // Pre-rolled off-class character for Orobas SeaGlass (visible in obs!)
+    uint8_t        event_give_pot_slot = 255;      // Pre-rolled sacrificed potion slot for RanwidTheElder / StoneOfAllTime (visible in obs!)
+    uint64_t       slippery_skipped_mask = 0;      // SlipperyBridge HoldOn: bitmask of skipped deck indices (0..63)
     uint16_t       event_give_relic_cat[3] = {0xFFFF, 0xFFFF, 0xFFFF}; // RelicTrader/Ranwid given relics
     EventOptionDef event_opts[MAX_EVENT_OPTS];
     uint8_t        pending_event_combat_relic = 0; // bit0=PunchOff Relic, bit1=PunchOff Potion, bit2=DenseVeg DreamCatcher
     uint8_t        pending_free_shop_remove = 0;   // LordsParasol deferred free removal if shop relic queued deck select
     uint8_t        pending_grimoire_removals = 0;  // ForbiddenGrimoirePower dedicated skippable post-reward CardRemovalReward count (never clobbered by relics!)
     uint8_t        event_combat_tag = 0;           // 0=normal, 3/4/5=BattlewornDummyV1/2/3, 6=FakeMerchant, 7=MysteriousKnight
+    uint8_t        event_curric_bucket = 0;        // Stage 8 training-only curriculum bucket (0=authentic, 1=SeaGlass, 2=Wuppy, 3=FakeMerchant+Foul, 4=ColorfulPhilosophers)
 
     // Round-8 FakeMerchant shop state & specific reward queues (internal RunState only, zero ABI impact!)
     uint8_t        in_fake_shop = 0;
@@ -828,7 +853,8 @@ inline bool is_card_enchantable_with(const MasterCard& c, EnchantId eid) noexcep
                    c.id == CardId::STRIKE_SILENT || c.id == CardId::DEFEND_SILENT ||
                    c.id == CardId::STRIKE_FOOL || c.id == CardId::DEFEND_FOOL ||
                    c.id == CardId::STRIKE_NECROBINDER || c.id == CardId::DEFEND_NECROBINDER ||
-                   c.id == CardId::STRIKE_REGENT || c.id == CardId::DEFEND_REGENT; // sts2.dll Spiral: Basic Strike/Defend only!
+                   c.id == CardId::STRIKE_REGENT || c.id == CardId::DEFEND_REGENT ||
+                   c.id == CardId::STRIKE_DEFECT || c.id == CardId::DEFEND_DEFECT; // sts2.dll Spiral: Basic Strike/Defend only!
         case EnchantId::SLITHER:
             return !(m.meta_flags & CMF_XCOST) && is_card_playable_type(c.id, eff_type);
         case EnchantId::ROYALLY_APPROVED:
@@ -1185,7 +1211,7 @@ inline bool is_ironclad_class_relic(RelicId id) noexcept {
 }
 
 // Exact sts2.dll RelicModel.IsTradable (RanwidTheElder / RelicTrader):
-// Must be Common/Uncommon/Rare/Shop, NOT HasUponPickupEffect, and NOT UsedUp (LizardTail/Girya/MawBank/WingedBoots)!
+// Must be Common/Uncommon/Rare/Shop, NOT HasUponPickupEffect, NOT Melted Wax, and NOT UsedUp (LizardTail/MawBank/WingedBoots; Girya IS tradable in v0.115.0)!
 inline bool is_relic_tradable_run(const RunState& r, uint16_t cat_idx) noexcept {
     if (!is_valid_relic_cat(cat_idx)) return false;
     const uint8_t rarity = get_catalog_relic_rarity(cat_idx);
@@ -1193,10 +1219,42 @@ inline bool is_relic_tradable_run(const RunState& r, uint16_t cat_idx) noexcept 
     if (rarity < 2 || rarity > 5) return false;
     if (is_relic_has_pickup_effect(id)) return false;
     if (id == RelicId::LIZARD_TAIL && r.has_lizard_tail_used) return false;
-    if (id == RelicId::GIRYA && r.girya_lifts >= 3) return false;
     if (id == RelicId::MAW_BANK && !r.maw_bank_active) return false;
     if (id == RelicId::WINGED_BOOTS && r.winged_boots_charges == 0) return false;
     return true;
+}
+
+inline bool push_card_reward(RunState& r, const RunState::PendingCardReward& spec) noexcept {
+    if (r.pending_cr_cnt < RunState::MAX_PENDING_CR_Q) {
+        r.pending_cr_q[r.pending_cr_cnt++] = spec;
+        r.pending_card_rewards = r.pending_cr_cnt;
+        return true;
+    }
+    return false;
+}
+
+inline void clear_card_reward_queue(RunState& r) noexcept {
+    r.pending_cr_cnt = 0;
+    r.pending_card_rewards = 0;
+    r.extra_rare_card_rewards = 0;
+    r.card_reward_is_rare = 0;
+    r.card_reward_is_colorless = 0;
+    r.card_reward_char_override = 255;
+    r.card_reward_offer_count = 0;
+    r.card_reward_odds_mode = 255;
+}
+
+inline bool run_has_event_pet(const RunState& r) noexcept {
+    // Exact sts2.dll Player::HasEventPet(): Relics.Any(r => r.AddsPet) || Deck.Any(c => c is ByrdonisEgg)
+    if (r.wuppy_max_hp > 0 || r.has_hatched_byrdpip != 0) return true;
+    for (int i = 0; i < r.num_relics; ++i) {
+        const RelicId id = r.relic_ids[i];
+        if (id == RelicId::WUPPY || id == RelicId::BYRDPIP || id == RelicId::PAELS_LEGION) return true;
+    }
+    for (int i = 0; i < r.deck_count; ++i) {
+        if (r.deck[i].id == CardId::BYRDONIS_EGG) return true;
+    }
+    return false;
 }
 
 inline uint16_t pull_relic_from_pool(RunState& r, const uint16_t* pool, int n, Rng& rng, bool for_shop = false, bool shared_only = false, uint8_t silent_extra_rarity = 0) noexcept {
@@ -1519,8 +1577,8 @@ inline void run_obtain_relic(RunState& r, uint16_t cat_idx) noexcept {
         }
     }
     if (e.macro_bits & MRF_ORRERY) {
-        r.pending_card_rewards = static_cast<uint8_t>(std::min<int>(6, r.pending_card_rewards + 5));
-        r.card_reward_odds_mode = 0; // sts2.dll Orrery uses RegularEncounter odds
+        // sts2.dll Orrery uses 5 RegularEncounter card rewards
+        for (int k = 0; k < 5; ++k) push_card_reward(r, {0, 0, 0, 255, 0, 0, 0});
     }
 
     if (e.id == RelicId::LASTING_CANDY) {
@@ -1551,9 +1609,8 @@ inline void run_obtain_relic(RunState& r, uint16_t cat_idx) noexcept {
         run_gain_gold(r, 333);
     } else if (e.id == RelicId::HEFTY_TABLET) {
         run_add_card(r, CardId::INJURY, 0);
-        r.pending_card_rewards = static_cast<uint8_t>(std::min<int>(6, r.pending_card_rewards + 1));
-        r.card_reward_is_rare = 1;
-        r.card_reward_odds_mode = 6; // CardSelectCmd (no PaelsWing / SilverCrucible / SilkenTress / Driftwood)
+        // CardSelectCmd (odds_mode=6 -> select_mode=2, no PaelsWing / SilverCrucible / SilkenTress / Driftwood)
+        push_card_reward(r, {6, 1, 0, 255, 0, 0, 0});
     } else if (e.id == RelicId::LARGE_CAPSULE) {
         for (int k = 0; k < 2; ++k) {
             uint16_t rc = roll_relic_from_bag(r, r.reward_rng, 0);
@@ -1595,6 +1652,7 @@ inline void run_obtain_relic(RunState& r, uint16_t cat_idx) noexcept {
         };
         for (int i = 0; i < kNum_kNeowCursePool; ++i) try_add(kNeowCursePool[i]);
         for (int i = 0; i < kNum_kNeowPosBasePool; ++i) try_add(kNeowPosBasePool[i]);
+        if (r.allow_cross_class) try_add(kCatIdx_KALEIDOSCOPE);
         try_add(kCatIdx_LAVA_ROCK);
         try_add(kCatIdx_SMALL_CAPSULE);
         try_add(kCatIdx_NUTRITIOUS_OYSTER);
@@ -1665,24 +1723,19 @@ inline void run_obtain_relic(RunState& r, uint16_t cat_idx) noexcept {
     } else if (e.id == RelicId::ARCANE_SCROLL) {
         run_add_card(r, roll_class_card_by_rarity(r.reward_rng, 4, r.character), 0);
     } else if (e.id == RelicId::KALEIDOSCOPE) {
-        // Real sts2.dll Kaleidoscope offers 2 cross-class card rewards
-        r.pending_card_rewards = static_cast<uint8_t>(std::min<int>(6, r.pending_card_rewards + 2));
+        // Exact sts2.dll Kaleidoscope: 2 cross-class CardRewards, each 3 distinct off-classes (NoCardPoolModifications)
         if (r.allow_cross_class) {
-            r.card_reward_is_colorless = 0;
-            r.card_reward_char_override = 254; // random off-class per offer
+            push_card_reward(r, {0, 0, 0, 254, 0, 0, 2});
+            push_card_reward(r, {0, 0, 0, 254, 0, 0, 2});
         } else {
-            r.card_reward_is_colorless = 1;
+            push_card_reward(r, {0, 0, 1, 255, 0, 0, 0});
+            push_card_reward(r, {0, 0, 1, 255, 0, 0, 0});
         }
-        r.card_reward_odds_mode = 0;
     } else if (e.id == RelicId::LEAD_PAPERWEIGHT) {
-        // Exact sts2.dll LeadPaperweight.cs: cancelable CardSelectCmd (mode=6 -> select_mode=2, NO SilverCrucible/SilkenTress/Driftwood/PaelsWing!)
-        r.pending_card_rewards = static_cast<uint8_t>(std::min<int>(6, r.pending_card_rewards + 1));
-        r.card_reward_is_colorless = 1;
-        r.card_reward_offer_count = 2;
-        r.card_reward_odds_mode = 6;
+        // Exact sts2.dll LeadPaperweight.cs: cancelable CardSelectCmd (mode=6 -> select_mode=2, 2 Colorless choices)
+        push_card_reward(r, {6, 0, 1, 255, 2, 0, 0});
     } else if (e.id == RelicId::LOST_COFFER) {
-        r.pending_card_rewards = static_cast<uint8_t>(std::min<int>(6, r.pending_card_rewards + 1));
-        r.card_reward_odds_mode = 0;
+        push_card_reward(r, {0, 0, 0, 255, 0, 0, 0});
         if (!(r.combat_relic_hi & RF2_SOZU)) {
             r.pending_potion_rewards = static_cast<uint8_t>(std::min<int>(5, r.pending_potion_rewards + 1));
         }
@@ -1741,9 +1794,12 @@ inline void run_obtain_relic(RunState& r, uint16_t cat_idx) noexcept {
         run_upgrade_random_cards(r, CT_NONE, 6, r.reward_rng);
     } else if (e.id == RelicId::GLASS_EYE) {
         // Exact sts2.dll GlassEye: 5 card rewards (2 Common, 2 Uncommon, 1 Rare)
-        r.pending_card_rewards = static_cast<uint8_t>(std::min<int>(6, r.pending_card_rewards + 5));
-        r.glass_eye_left = 5;
-        r.card_reward_odds_mode = 0;
+        static constexpr uint8_t kGeRar[5] = {2, 2, 3, 3, 4};
+        for (int k = 0; k < 5; ++k) {
+            if (push_card_reward(r, {0, 0, 0, 255, 0, kGeRar[k], 8})) {
+                r.glass_eye_left = static_cast<uint8_t>(std::min<int>(10, r.glass_eye_left + 1));
+            }
+        }
     } else if (e.id == RelicId::ALCHEMICAL_COFFER) {
         // Exact sts2.dll AlchemicalCoffer.cs: GrowPotionSlots(4) + 4 distinct OOC potions!
         r.potion_slots = static_cast<uint8_t>(std::min<int>(MAX_POTIONS, r.potion_slots + 4));
@@ -1945,13 +2001,17 @@ inline void run_obtain_relic(RunState& r, uint16_t cat_idx) noexcept {
         run_add_card(r, CardId::RELAX, 0);
     } else if (e.id == RelicId::SEA_GLASS) {
         if (r.allow_cross_class) {
-            // Real sts2.dll SeaGlass: pick 1 random off-class character & offer 15 cards (3x5 picks) from that class!
-            uint8_t oc = static_cast<uint8_t>((static_cast<int>(r.character) + 1 + r.reward_rng.next_int(5)) % 6);
-            r.pending_card_rewards = static_cast<uint8_t>(std::min<int>(6, r.pending_card_rewards + 3));
-            r.card_reward_is_colorless = 0;
-            r.card_reward_char_override = oc;
-            r.card_reward_offer_count = 5;
-            r.card_reward_odds_mode = 0;
+            // Exact sts2.dll v0.115.0 SeaGlass: chosen off-class character (pre-rolled at Orobas!),
+            // offers 15 cards = 5 Common + 5 Uncommon + 5 Rare (CardSelectCmd, min=0 max=15, NoCardPoolModifications|NoRarityModification).
+            // Modeled as 3 cancelable multi-pick CardSelectCmd batches (0..5 each) -> mathematically isomorphic to 0..15 grid select!
+            uint8_t oc = (r.orobas_sea_glass_char < 6 && r.orobas_sea_glass_char != r.character)
+                ? r.orobas_sea_glass_char
+                : static_cast<uint8_t>((static_cast<int>(r.character) + 1 + r.reward_rng.next_int(5)) % 6);
+            r.orobas_sea_glass_char = 255;
+            // flags: bit1=no_pool_mod (2), bit2=multi_pick_any (4) -> 6; odds_mode=6 -> select_mode=2 (cancelable, NO PaelsWing/Driftwood/Crucible/Silken)
+            push_card_reward(r, {6, 0, 0, oc, 5, 2, 6}); // 5 distinct Commons (pick 0..5)
+            push_card_reward(r, {6, 0, 0, oc, 5, 3, 6}); // 5 distinct Uncommons (pick 0..5)
+            push_card_reward(r, {6, 0, 0, oc, 5, 4, 6}); // 5 distinct Rares (pick 0..5)
         } else {
             // Legacy single-class stub: model off-synergy dilution with colorless/basic cards
             for (int k = 0; k < 2; ++k) run_add_card(r, roll_colorless_card_by_rarity(r.reward_rng, 3), 0);
@@ -1959,6 +2019,12 @@ inline void run_obtain_relic(RunState& r, uint16_t cat_idx) noexcept {
             run_add_card(r, char_basic_strike(r.character), 0);
             run_add_card(r, char_basic_defend(r.character), 0);
             run_add_card(r, char_basic_strike(r.character), 0);
+        }
+    } else if (e.id == RelicId::WUPPY) {
+        // Exact sts2.dll Wuppy::AfterObtained: if MaxHp wasn't preset by WuppyInTrouble (60 or 30), default to 60!
+        if (r.wuppy_max_hp <= 0) {
+            r.wuppy_max_hp = 60;
+            r.wuppy_hp = 60;
         }
     } else if (e.id == RelicId::TOY_BOX) {
         // Exact sts2.dll ToyBox: offers 5 Wax relics that melt 1 left-to-right every 3 combats!
@@ -2179,11 +2245,30 @@ inline void enter_deck_select(RunState& r, uint8_t purpose, uint8_t count, uint8
 // Card Reward, Shop, Rest Site, Ancient, & Event Generators
 // ============================================================================
 
-inline void populate_card_reward(RunState& r, int odds_mode, bool force_rare = false, bool force_colorless = false, int override_count = 0, bool use_lava_lamp = true, uint8_t force_rarity = 0, bool use_rare_offset = false, uint8_t select_mode = 0 /*0=CardReward,1=MandatorySelect,2=CancelableSelect*/, bool allow_lasting_candy = false, bool is_reroll = false) noexcept {
+inline void populate_card_reward(
+    RunState& r,
+    int odds_mode,
+    bool force_rare = false,
+    bool force_colorless = false,
+    int override_count = 0,
+    bool use_lava_lamp = true,
+    uint8_t force_rarity = 0,
+    bool use_rare_offset = false,
+    uint8_t select_mode = 0 /*0=CardReward,1=MandatorySelect,2=CancelableSelect*/,
+    bool allow_lasting_candy = false,
+    bool is_reroll = false,
+    uint8_t char_override = 255 /*255=own, 0..5=specific char, 254=3 distinct off-classes*/,
+    bool no_pool_mod = false,
+    bool force_lc_slot = false) noexcept
+{
     const bool is_select = (select_mode != 0);
     int n_opts = (override_count > 0) ? override_count : 3;
     // Exact sts2.dll LastingCandy: ONLY fires on primary combat encounter rewards (2nd, 4th, 6th... combat after pickup!)
-    const bool lasting_candy_slot = (!is_select && allow_lasting_candy && use_lava_lamp && override_count == 0 && (r.macro_relic_mask & MRF_LASTING_CANDY) && (r.lasting_candy_ctr > 0) && (r.lasting_candy_ctr % 2 == 1));
+    // On Driftwood reroll, preserve exact snapshot `force_lc_slot` so ctr++ never inverts 3<->4 parity!
+    const bool lasting_candy_slot = is_reroll
+        ? force_lc_slot
+        : (!is_select && allow_lasting_candy && use_lava_lamp && override_count == 0 &&
+           (r.macro_relic_mask & MRF_LASTING_CANDY) && (r.lasting_candy_ctr > 0) && (r.lasting_candy_ctr % 2 == 1));
     if (lasting_candy_slot) {
         n_opts = 4;
     }
@@ -2191,6 +2276,7 @@ inline void populate_card_reward(RunState& r, int odds_mode, bool force_rare = f
     r.card_reward_picks_left = 1;
     r.card_reward_is_select = select_mode;
     r.card_reward_can_reroll = (!is_select && !is_reroll && (r.macro_relic_mask & MRF_DRIFTWOOD) != 0) ? 1 : 0;
+    r.card_reward_char_override = char_override;
     r.cur_cr_kind = 0;
     r.cur_cr_mode = static_cast<uint8_t>(odds_mode);
     r.cur_cr_flags = static_cast<uint8_t>(
@@ -2201,13 +2287,25 @@ inline void populate_card_reward(RunState& r, int odds_mode, bool force_rare = f
         (allow_lasting_candy ? 16u : 0u));
     r.cur_cr_override_cnt = static_cast<uint8_t>(override_count);
     r.cur_cr_force_rar = force_rarity;
+    r.cur_cr_char_override = char_override;
+    r.cur_cr_flags2 = static_cast<uint8_t>((lasting_candy_slot ? 1u : 0u) | (no_pool_mod ? 2u : 0u));
+
+    // Exact sts2.dll Kaleidoscope (char_override == 254): shuffle 5 off-classes WITHOUT replacement -> 1 card per distinct class!
+    uint8_t off_classes[5] = {};
+    if (char_override == 254) {
+        int oi = 0;
+        for (uint8_t c = 0; c < 6; ++c) {
+            if (c != r.character) off_classes[oi++] = c;
+        }
+        r.reward_rng.unstable_shuffle(off_classes, 5);
+    }
 
     // Exact sts2.dll v0.114.0: WingCharm, Glitter, and FresnelLens do NOT check IsCardReward (apply to CardSelectCmd too!)
     int wing_slot = (r.macro_relic_mask & MRF_WING_CHARM) ? r.reward_rng.next_int(r.num_card_offers) : -1;
     const bool crucible_active = (!is_select && r.silver_crucible_left > 0);
     const bool silken_active = (!is_select && (r.macro_relic_mask & MRF_SILKEN_TRESS) != 0 && !r.silken_tress_used);
     const bool glitter_active = ((r.macro_relic_mask & MRF_GLITTER) != 0);
-    const bool prismatic_active = (!force_colorless && !is_select && (r.combat_relic_hi & RF2_PRISMATIC_GEM) != 0);
+    const bool prismatic_active = (!force_colorless && !is_select && !no_pool_mod && (r.combat_relic_hi & RF2_PRISMATIC_GEM) != 0);
     const bool odds_use_off = (use_lava_lamp || use_rare_offset);
 
     for (int i = 0; i < r.num_card_offers; ++i) {
@@ -2225,11 +2323,10 @@ inline void populate_card_reward(RunState& r, int odds_mode, bool force_rare = f
                 } else {
                     cid = roll_colorless_card_by_rarity(r.reward_rng, rar >= 4 ? 4 : 3);
                 }
-            } else if (r.card_reward_char_override < 6) {
-                cid = roll_class_card_by_rarity(r.reward_rng, rar, r.card_reward_char_override);
-            } else if (r.card_reward_char_override == 254) {
-                uint8_t oc = static_cast<uint8_t>((static_cast<int>(r.character) + 1 + r.reward_rng.next_int(5)) % 6);
-                cid = roll_class_card_by_rarity(r.reward_rng, rar, oc);
+            } else if (char_override < 6) {
+                cid = roll_class_card_by_rarity(r.reward_rng, rar, char_override);
+            } else if (char_override == 254) {
+                cid = roll_class_card_by_rarity(r.reward_rng, rar, off_classes[i % 5]);
             } else if (i == 3 && lasting_candy_slot) {
                 // Exact sts2.dll LastingCandy: roll Power rarity via CardRarityOdds (Ironclad & Silent have no Common Powers -> Uncommon or Rare)!
                 uint8_t prar = (rar >= 4) ? 4 : 3;
@@ -2253,14 +2350,16 @@ inline void populate_card_reward(RunState& r, int odds_mode, bool force_rare = f
                                       : kIcPwrUncommon[r.reward_rng.next_int(kNum_kIcPwrUncommon)];
                 }
                 rar = prar;
-            } else if (prismatic_active && r.reward_rng.next_int(6) != 0) {
-                // Real sts2.dll PrismaticGem mixes all 6 character pools!
+            } else if (prismatic_active) {
+                // Exact sts2.dll PrismaticGem: uniform union of all 6 character pools (1/6 own class, 5/6 off-class)!
                 if (r.allow_cross_class) {
                     cid = roll_class_card_by_rarity(r.reward_rng, rar, static_cast<uint8_t>(r.reward_rng.next_int(6)));
-                } else {
+                } else if (r.reward_rng.next_int(6) != 0) {
                     cid = roll_colorless_card_by_rarity(r.reward_rng, rar >= 4 ? 4 : 3);
+                } else {
+                    cid = roll_class_card_by_rarity(r.reward_rng, rar, r.character);
                 }
-            } else if (!is_select && (r.macro_relic_mask & MRF_DINGY_RUG) && rar >= 3 && r.reward_rng.next_int(100) < 47) {
+            } else if (!is_select && !no_pool_mod && (r.macro_relic_mask & MRF_DINGY_RUG) && rar >= 3 && r.reward_rng.next_int(100) < 47) {
                 // Exact sts2.dll DingyRug: merges Colorless pool into reward -> 0% on Common, ~47% on Uncommon/Rare!
                 cid = roll_colorless_card_by_rarity(r.reward_rng, rar >= 4 ? 4 : 3);
             } else {
@@ -2742,14 +2841,26 @@ inline void enter_ancient_room(RunState& r) noexcept {
         r.event_opts[2] = make_relic_opt(chosen_curse);
     } else if (r.act == 2) {
         // Exact sts2.dll RunState.cs:388-413: Darv has 12.5% chance in Act 2 (1/8), else uniform across Orobas/Pael/Tezcatara!
-        int which = (r.event_rng.next_int(8) == 0) ? 3 : r.event_rng.next_int(3);
+        const bool force_sea_glass = (r.event_curric_bucket == 1 && r.allow_cross_class && !run_has_catalog_relic(r, kCatIdx_SEA_GLASS));
+        int which = force_sea_glass ? 0 : ((r.event_rng.next_int(8) == 0) ? 3 : r.event_rng.next_int(3));
         if (which == 0) {
             r.cur_event_id = 101; // Orobas
+            r.orobas_sea_glass_char = 255;
             if (r.allow_cross_class) {
-                static constexpr uint16_t kOrobasPool1Full[4] = {
-                    215, 157, kCatIdx_PRISMATIC_GEM, kCatIdx_SEA_GLASS
-                };
-                r.event_opts[0] = make_relic_opt(pick_unowned(kOrobasPool1Full, 4));
+                // Exact sts2.dll Orobas::GenerateInitialOptions:
+                // OptionPool1 = [ElectricShrymp, GlassEye, (NextFloat() < 1/3 ? PrismaticGem : SeaGlass)] ->
+                // ElectricShrymp 1/3, GlassEye 1/3, SeaGlass 2/9, PrismaticGem 1/9!
+                uint16_t chosen_p1 = kCatIdx_SEA_GLASS;
+                if (!force_sea_glass) {
+                    uint16_t third = (r.event_rng.next_int(3) == 0) ? kCatIdx_PRISMATIC_GEM : kCatIdx_SEA_GLASS;
+                    uint16_t p1_3[3] = {215, 157, third};
+                    chosen_p1 = pick_unowned(p1_3, 3);
+                }
+                r.event_opts[0] = make_relic_opt(chosen_p1);
+                if (chosen_p1 == kCatIdx_SEA_GLASS) {
+                    r.orobas_sea_glass_char = static_cast<uint8_t>((static_cast<int>(r.character) + 1 + r.event_rng.next_int(5)) % 6);
+                    r.event_opts[0].param = r.orobas_sea_glass_char;
+                }
             } else {
                 r.event_opts[0] = make_relic_opt(pick_unowned(kOrobasPool1, kNum_kOrobasPool1));
             }
@@ -2802,7 +2913,14 @@ inline void enter_ancient_room(RunState& r) noexcept {
             for (int k = 0; k < base_np2 && np2 < 7; ++k) pp2[np2++] = pp2[k];
             add_p2(kCatIdx_PAELS_GROWTH);
             r.event_opts[1] = make_relic_opt(np2 > 0 ? pp2[r.event_rng.next_int(np2)] : pick_unowned(kPaelPool2, kNum_kPaelPool2));
-            r.event_opts[2] = make_relic_opt(pick_unowned(kPaelPool3, kNum_kPaelPool3));
+            // Exact sts2.dll Pael Pool 3: PaelsLegion ONLY offered when !Owner.HasEventPet()!
+            uint16_t pp3[3];
+            int np3 = 0;
+            for (int i = 0; i < kNum_kPaelPool3; ++i) {
+                if (kPaelPool3[i] == kCatIdx_PAELS_LEGION && run_has_event_pet(r)) continue;
+                pp3[np3++] = kPaelPool3[i];
+            }
+            r.event_opts[2] = make_relic_opt(pick_unowned(pp3, np3));
         } else if (which == 2) {
             r.cur_event_id = 103; // Tezcatara
             uint16_t p1_cands[4];
@@ -3057,7 +3175,7 @@ inline void populate_specific_card_reward(RunState& r, uint8_t rar, uint8_t type
     r.phase = PHASE_CARD_REWARD;
 }
 
-// Exact sts2.dll Driftwood (Orobas Ancient relic): once per CardReward, reroll all card options with identical pool/odds!
+// Exact sts2.dll Driftwood (Orobas Ancient relic): once per CardReward, reroll all card options with identical pool/odds/LastingCandy!
 inline void reroll_current_card_reward(RunState& r) noexcept {
     if (r.phase != PHASE_CARD_REWARD || !r.card_reward_can_reroll || !(r.macro_relic_mask & MRF_DRIFTWOOD)) return;
     r.card_reward_can_reroll = 0;
@@ -3075,7 +3193,10 @@ inline void reroll_current_card_reward(RunState& r) noexcept {
             (r.cur_cr_flags & 8u) != 0,
             /*select_mode=*/0,
             (r.cur_cr_flags & 16u) != 0,
-            /*is_reroll=*/true);
+            /*is_reroll=*/true,
+            r.cur_cr_char_override,
+            (r.cur_cr_flags2 & 2u) != 0,
+            (r.cur_cr_flags2 & 1u) != 0);
     }
 }
 
@@ -3248,6 +3369,8 @@ inline void resolve_crystal_sphere_minigame(RunState& r, int divinations) noexce
 inline void enter_event_room(RunState& r) noexcept {
     r.combat_was_lava_intact = 0;
     r.event_page_step = 0;
+    r.event_give_pot_slot = 255;
+    r.slippery_skipped_mask = 0;
     r.event_give_relic_cat[0] = r.event_give_relic_cat[1] = r.event_give_relic_cat[2] = 0xFFFF;
     std::memset(r.event_opts, 0, sizeof(r.event_opts));
     uint8_t pool[48];
@@ -3278,6 +3401,7 @@ inline void enter_event_room(RunState& r) noexcept {
     auto event_allowed = [&](uint8_t eid) noexcept -> bool {
         switch (eid) {
             // Exact sts2.dll IsAllowed() HP / Act / Floor / Gold / Potion / Relic / Deck gates!
+            case 1:  return !run_has_event_pet(r);                                             // ByrdonisNest (!HasEventPet)
             case 4:  return r.gold >= 149;                                                     // LuminousChoir (Gold >= 149)
             case 5:  return r.gold >= 100 && count_removable() >= 2;                           // MorphicGrove (Gold >= 100 + >=2 transformable)
             case 9:  return r.hp * 10 <= r.max_hp * 7;                                         // UnrestSite (HP <= 70%)
@@ -3291,6 +3415,7 @@ inline void enter_event_room(RunState& r) noexcept {
             case 16: return has_enchantable(EnchantId::SPIRAL);                                // SpiralingWhirlpool
             case 19: return r.hp > 5;                                                          // TrashHeap (HP > 5)
             case 20: return r.gold >= 55;                                                      // WaterloggedScriptorium (Gold >= 55)
+            case 21: return r.hp > (r.hp / 20) && !run_has_event_pet(r);                       // WuppyInTrouble (CurrentHp > 5% && !HasEventPet)
             case 22: {                                                                         // Amalgamator (>=2 Strikes & >=2 Defends)
                 int ns = 0, nd = 0;
                 const CardId bstr = char_basic_strike(r.character);
@@ -3350,6 +3475,9 @@ inline void enter_event_room(RunState& r) noexcept {
     } else if (r.biome == BIOME_HIVE) {
         for (uint8_t e = 22; e <= 29; ++e) push_if_unseen(e);
         push_if_unseen(58); // TheLanternKey (Act 2 Hive)
+        if (r.allow_cross_class) {
+            push_if_unseen(62); // Exact sts2.dll Hive::get_AllEvents: ColorfulPhilosophers (Act 2 Hive! Dedicated ID 62 avoids ScrollBoxes=61 collision)
+        }
     } else {
         for (uint8_t e = 30; e <= 35; ++e) push_if_unseen(e);
         push_if_unseen(50); // HungryForMushrooms
@@ -3361,14 +3489,21 @@ inline void enter_event_room(RunState& r) noexcept {
     push_if_unseen(54); // TheFutureOfPotions (Shared Act 1-3)
     push_if_unseen(56); // CrystalSphere (Shared Act 2-3)
     push_if_unseen(57); // FakeMerchant (Shared Act 2-3)
-    if (r.allow_cross_class) {
-        push_if_unseen(61); // ColorfulPhilosophers (Shared Act 1-3: pick 1 of 3 character card pools -> 3 card rewards!)
-    }
 
     // Exact sts2.dll LanternKey.ModifyNextEvent: in Act 3, holding LanternKey forces WarHistorianRepy (id=59)!
+    uint8_t forced_curric_eid = 255;
+    if (r.event_curric_bucket == 2 && r.act == 1 && (r.seen_events_mask & (1ULL << 21)) == 0 && event_allowed(21)) {
+        forced_curric_eid = 21; // WuppyInTrouble
+    } else if (r.event_curric_bucket == 3 && r.act == 2 && (r.seen_events_mask & (1ULL << 57)) == 0 && event_allowed(57)) {
+        forced_curric_eid = 57; // FakeMerchant
+    } else if (r.event_curric_bucket == 4 && r.act == 2 && r.allow_cross_class && (r.seen_events_mask & (1ULL << 62)) == 0 && event_allowed(62)) {
+        forced_curric_eid = 62; // ColorfulPhilosophers
+    }
     uint8_t eid = (r.act == 3 && run_has_card(r, CardId::LANTERN_KEY))
         ? 59
-        : ((np > 0) ? pool[r.event_rng.next_int(np)] : 47); // Safe fallback: ThisOrThat
+        : ((forced_curric_eid != 255)
+            ? forced_curric_eid
+            : ((np > 0) ? pool[r.event_rng.next_int(np)] : 47)); // Safe fallback: ThisOrThat
     if (eid != 59) r.seen_events_mask |= (1ULL << eid);
     r.cur_event_id = eid;
 
@@ -3517,11 +3652,11 @@ inline void enter_event_room(RunState& r) noexcept {
             add_opt(1, {1, EVFX_ENCHANT_SELECT, 0, 0, -55, 0xFFFF, CardId::NONE, CardId::NONE, static_cast<uint8_t>(EnchantId::STEADY), 1, 1, 0});
             add_opt(2, {1, EVFX_ENCHANT_SELECT, 0, 0, -120, 0xFFFF, CardId::NONE, CardId::NONE, static_cast<uint8_t>(EnchantId::STEADY), 1, 2, 0});
             break;
-        case 21: { // WuppyInTrouble (sts2.dll: gives event pet relic Wuppy, NOT main-pool relics -> conservative stat trade)
-            int16_t w_loss = static_cast<int16_t>(-std::max<int32_t>(1, r.hp / 20));
+        case 21: { // Exact sts2.dll v0.115.0 WuppyInTrouble: HelpImmediately (+Injury + 60HP Wuppy) vs BeCautious (-5% HP + 30HP Wuppy) vs Ignore (1 uniform OOC potion)
+            int16_t w_loss = static_cast<int16_t>(-(r.hp / 20));
             r.num_event_opts = 3;
-            add_opt(0, {1, EVFX_STAT_TRADE, 0, 6, 0, 0xFFFF, CardId::NONE, CardId::INJURY, 0, 0, 0, 0});
-            add_opt(1, {1, EVFX_STAT_TRADE, w_loss, 4, 0, 0xFFFF, CardId::NONE, CardId::NONE, 0, 0, 0, 0});
+            add_opt(0, {1, EVFX_GAIN_RELIC, 0, 0, 0, kCatIdx_WUPPY, CardId::NONE, CardId::INJURY, 0, 0, 60, 0});
+            add_opt(1, {1, EVFX_GAIN_RELIC, w_loss, 0, 0, kCatIdx_WUPPY, CardId::NONE, CardId::NONE, 0, 0, 30, 0});
             add_opt(2, {1, EVFX_GAIN_POTION, 0, 0, 0, 0xFFFF, CardId::NONE, CardId::NONE, 0, 0, 1, 0});
             break;
         }
@@ -3641,17 +3776,17 @@ inline void enter_event_room(RunState& r) noexcept {
             add_opt(1, {1, EVFX_STAT_TRADE, -5, 0, 0, 0xFFFF, CardId::NONE, CardId::NONE, 0, 0, 2, 3}); // sub_param=3 -> open 2-Doll page
             add_opt(2, {1, EVFX_STAT_TRADE, -15, 0, 0, 0xFFFF, CardId::NONE, CardId::NONE, 0, 0, 3, 3});// sub_param=3 -> open 3-Doll page
             break;
-        case 38: { // MuseumOfTorture (Act 2 only; sts2.dll: Take [ObsidianVice/Thumbscrew/TormentousCollar] + Random Curse vs Break Out = -10 MaxHP)
+        case 38: { // MuseumOfTorture (Act 2 only; sts2.dll: Take [ObsidianVice/Thumbscrew/TormentousCollar] + Random Curse [sub_param=12, NOT revealed as Injury!] vs Break Out = -10 MaxHP)
             static constexpr uint16_t kMuseumRelics[3] = {
                 kCatIdx_OBSIDIAN_VICE, kCatIdx_THUMBSCREW, kCatIdx_TORMENTOUS_COLLAR
             };
             uint16_t offered_m = kMuseumRelics[r.event_rng.next_int(3)];
             r.num_event_opts = 2;
-            add_opt(0, {1, EVFX_GAIN_RELIC, 0, 0, 0, offered_m, CardId::NONE, CardId::INJURY, 0, 0, 1, 0});
+            add_opt(0, {1, EVFX_GAIN_RELIC, 0, 0, 0, offered_m, CardId::NONE, CardId::NONE, 0, 0, 1, 12});
             add_opt(1, {1, EVFX_STAT_TRADE, 0, -10, 0, 0xFFFF, CardId::NONE, CardId::NONE, 0, 0, 0, 0});
             break;
         }
-        case 39: { // RanwidTheElder (Act 2-3 & Gold>=100 & Potion & Tradable Relic; sts2.dll: 100g->1 Relic vs Potion->1 Relic vs Give 1 Relic->2 Relics!)
+        case 39: { // RanwidTheElder (Act 2-3 & Gold>=100 & Potion & Tradable Relic; sts2.dll: pre-rolls visible Potion & Tradable Relic!)
             uint16_t trad_cats[MAX_RUN_RELICS];
             int nt = 0;
             for (int i = 0; i < r.num_relics && nt < MAX_RUN_RELICS; ++i) {
@@ -3663,9 +3798,14 @@ inline void enter_event_room(RunState& r) noexcept {
                 }
             }
             if (nt > 0) r.event_give_relic_cat[2] = trad_cats[r.event_rng.next_int(nt)];
+            int held_pots[MAX_POTIONS], nhp = 0;
+            for (int i = 0; i < r.potion_slots && i < MAX_POTIONS; ++i) {
+                if (r.potions[i] != PotionId::NONE) held_pots[nhp++] = i;
+            }
+            if (nhp > 0) r.event_give_pot_slot = static_cast<uint8_t>(held_pots[r.event_rng.next_int(nhp)]);
             r.num_event_opts = 3;
             add_opt(0, {1, EVFX_GAIN_RELIC, 0, 0, -100, 0xFFFF, CardId::NONE, CardId::NONE, 0, 0, 1, 0});
-            add_opt(1, {static_cast<uint8_t>(r.potions_held > 0 ? 1 : 0), EVFX_LIFT_POTION, 0, 0, 0, 0xFFFF, CardId::NONE, CardId::NONE, 0, 0, 1, 0});
+            add_opt(1, {static_cast<uint8_t>(nhp > 0 ? 1 : 0), EVFX_LIFT_POTION, 0, 0, 0, 0xFFFF, CardId::NONE, CardId::NONE, 0, 0, 1, 0});
             add_opt(2, {static_cast<uint8_t>(nt > 0 ? 1 : 0), EVFX_GAIN_RELIC, 0, 0, 0, 0xFFFF, CardId::NONE, CardId::NONE, 0, 0, 2, 0});
             break;
         }
@@ -3712,11 +3852,17 @@ inline void enter_event_room(RunState& r) noexcept {
             }
             break;
         }
-        case 43: // StoneOfAllTime (sts2.dll: Lift = Discard 1 Potion -> +10 MaxHP vs Push = -6 HP & Enchant Vigorous 8)
+        case 43: { // StoneOfAllTime (sts2.dll: pre-rolls visible sacrificed Potion! Lift = Discard Potion -> +10 MaxHP vs Push = -6 HP & Enchant Vigorous 8)
+            int held_pots[MAX_POTIONS], nhp = 0;
+            for (int i = 0; i < r.potion_slots && i < MAX_POTIONS; ++i) {
+                if (r.potions[i] != PotionId::NONE) held_pots[nhp++] = i;
+            }
+            if (nhp > 0) r.event_give_pot_slot = static_cast<uint8_t>(held_pots[r.event_rng.next_int(nhp)]);
             r.num_event_opts = 2;
-            add_opt(0, {static_cast<uint8_t>(r.potions_held > 0 ? 1 : 0), EVFX_LIFT_POTION, 0, 10, 0, 0xFFFF, CardId::NONE, CardId::NONE, 0, 0, 0, 0});
+            add_opt(0, {static_cast<uint8_t>(nhp > 0 ? 1 : 0), EVFX_LIFT_POTION, 0, 10, 0, 0xFFFF, CardId::NONE, CardId::NONE, 0, 0, 0, 0});
             add_opt(1, {static_cast<uint8_t>(has_enchantable(EnchantId::VIGOROUS) ? 1 : 0), EVFX_ENCHANT_SELECT, -6, 0, 0, 0xFFFF, CardId::NONE, CardId::NONE, static_cast<uint8_t>(EnchantId::VIGOROUS), 8, 1, 0});
             break;
+        }
         case 44: // Symbiote (sts2.dll: Approach = Enchant Corrupted 1 vs Kill With Fire = Transform 1)
             r.num_event_opts = 2;
             add_opt(0, {static_cast<uint8_t>(has_enchantable(EnchantId::CORRUPTED) ? 1 : 0), EVFX_ENCHANT_SELECT, 0, 0, 0, 0xFFFF, CardId::NONE, CardId::NONE, static_cast<uint8_t>(EnchantId::CORRUPTED), 1, 1, 0});
@@ -3839,7 +3985,8 @@ inline void enter_event_room(RunState& r) noexcept {
             add_opt(1, {1, EVFX_STAT_TRADE, 0, 0, 0, 0xFFFF, CardId::NONE, CardId::DEBT, 0, 0, 6, 8});
             break;
         }
-        case 57: { // FakeMerchant (Shared Act 2-3: 6 rolled Fake relics ~50g; if holding FoulPotion, model decides Fight vs Shop!)
+        case 57: { // Exact sts2.dll FakeMerchant (Shared Act 2-3): ALWAYS open Fake Shop first so all 6 Fake Relics are visible;
+            // if holding FoulPotion, model can inspect/buy relics AND throw FoulPotion mid-shop via ACT_EXT_FAKE_MERCHANT_FIGHT!
             uint16_t fake_pool[9] = {
                 kCatIdx_FAKE_ANCHOR, kCatIdx_FAKE_BLOOD_VIAL, kCatIdx_FAKE_HAPPY_FLOWER,
                 kCatIdx_FAKE_LEES_WAFFLE, kCatIdx_FAKE_MANGO, kCatIdx_FAKE_ORICHALCUM,
@@ -3852,21 +3999,9 @@ inline void enter_event_room(RunState& r) noexcept {
                 r.fake_shop_prices[i] = static_cast<int16_t>(std::lround(50.0 * static_cast<double>(jitter)));
                 r.fake_shop_sold[i] = 0;
             }
-            bool has_foul = false;
-            for (int i = 0; i < r.potion_slots && i < MAX_POTIONS; ++i) {
-                if (r.potions[i] == PotionId::FOUL_POTION) { has_foul = true; break; }
-            }
-            if (has_foul) {
-                // Model chooses: Opt 0 = Throw FoulPotion & Fight FakeMerchantMonster; Opt 1 = Browse Fake Shop!
-                r.num_event_opts = 2;
-                add_opt(0, {1, EVFX_EVENT_COMBAT, 0, 0, 0, kCatIdx_FAKE_MERCHANTS_RUG, CardId::NONE, CardId::NONE, 0, 0, 6, 0});
-                add_opt(1, {1, EVFX_STAT_TRADE, 0, 0, 0, 0xFFFF, CardId::NONE, CardId::NONE, 0, 0, 0, 9});
-            } else {
-                r.in_fake_shop = 1;
-                r.phase = PHASE_SHOP;
-                return;
-            }
-            break;
+            r.in_fake_shop = 1;
+            r.phase = PHASE_SHOP;
+            return;
         }
         case 58: // TheLanternKey (Act 2 Hive: Return Key +100g vs Fight MysteriousKnight -> LanternKey Quest card)
             r.num_event_opts = 2;
@@ -3894,12 +4029,22 @@ inline void enter_event_room(RunState& r) noexcept {
             add_opt(2, {1, EVFX_GAIN_RELIC, -31, 0, 0, drink_cat, CardId::NONE, CardId::GUILTY, 0, 0, 0, 0});
             break;
         }
-        case 61: { // ColorfulPhilosophers (v4.0 cross-class event: choose 1 of 3 character pools -> 3 card rewards from that class!)
-            uint8_t chars[6] = {0, 1, 2, 3, 4, 5};
-            r.event_rng.unstable_shuffle(chars, 6);
-            r.num_event_opts = 3;
-            for (int i = 0; i < 3; ++i) {
-                add_opt(i, {1, EVFX_STAT_TRADE, 0, 0, 0, 0xFFFF, CardId::NONE, CardId::NONE, 0, 0, static_cast<uint8_t>(chars[i]), 11});
+        case 62: { // Exact sts2.dll v0.115.0 ColorfulPhilosophers (Act 2 Hive! Dedicated ID 62 avoids ScrollBoxes=61 collision):
+            // Filter out Owner's own character from CardPoolColorOrder (6 chars -> 5 other chars), randomly remove 2 preserving order -> 3 other-class pools!
+            // Choosing a pool grants 3 CardRewards (3 Common + 3 Uncommon + 3 Rare, NoRarityModification|NoCardPoolModifications).
+            uint8_t others[5];
+            int no = 0;
+            for (uint8_t ch = 0; ch < 6; ++ch) {
+                if (ch != r.character) others[no++] = ch;
+            }
+            while (no > 3) {
+                int drop = r.event_rng.next_int(no);
+                for (int k = drop + 1; k < no; ++k) others[k - 1] = others[k];
+                no--;
+            }
+            r.num_event_opts = static_cast<uint8_t>(no);
+            for (int i = 0; i < no; ++i) {
+                add_opt(i, {1, EVFX_STAT_TRADE, 0, 0, 0, 0xFFFF, CardId::NONE, CardId::NONE, 0, 0, others[i], 11});
             }
             break;
         }
@@ -4058,6 +4203,8 @@ inline void start_run_combat(RunState& r, int enc_idx, uint8_t room_kind /*0=Mon
     r.combat.player.regent_relic_mask = r.regent_relic_mask;
     r.combat.player.galactic_dust_ctr = r.galactic_dust_ctr;
     r.combat.player.defect_relic_mask = r.defect_relic_mask;
+    r.combat.player.wuppy_hp = r.wuppy_hp;
+    r.combat.player.wuppy_max_hp = r.wuppy_max_hp;
     r.combat.floor_num = r.floor;
     if (r.character == CHAR_FOOL && r.combat.player.arrow_slots_total == 0) {
         r.combat.player.arrow_slots_total = 1;
@@ -4145,9 +4292,21 @@ inline void enter_act(RunState& r, uint8_t new_act) noexcept {
     r.act = new_act;
     if (new_act > r.max_act_reached) r.max_act_reached = new_act;
     if (new_act == 1) {
-        r.biome = (r.map_rng.next_int(2) == 0) ? BIOME_OVERGROWTH : BIOME_UNDERDOCKS;
+        r.biome = (r.event_curric_bucket == 2)
+            ? BIOME_UNDERDOCKS
+            : ((r.map_rng.next_int(2) == 0) ? BIOME_OVERGROWTH : BIOME_UNDERDOCKS);
     } else if (new_act == 2) {
         r.biome = BIOME_HIVE;
+        if (r.event_curric_bucket == 3 && r.potion_slots > 0 && !(r.combat_relic_hi & RF2_SOZU)) {
+            bool has_foul = false;
+            for (int i = 0; i < r.potion_slots && i < MAX_POTIONS; ++i) {
+                if (r.potions[i] == PotionId::FOUL_POTION) { has_foul = true; break; }
+            }
+            if (!has_foul && !run_add_potion_if_space(r, PotionId::FOUL_POTION)) {
+                r.potions[r.potion_slots - 1] = PotionId::FOUL_POTION;
+                run_recount_potions(r);
+            }
+        }
     } else {
         r.biome = BIOME_GLORY;
     }
@@ -4243,6 +4402,16 @@ inline void advance_after_rewards(RunState& r) noexcept {
         }
         r.scroll_box_bundles[0][0] = c4[0]; r.scroll_box_bundles[0][1] = c4[1]; r.scroll_box_bundles[0][2] = u2[0];
         r.scroll_box_bundles[1][0] = c4[2]; r.scroll_box_bundles[1][1] = c4[3]; r.scroll_box_bundles[1][2] = u2[1];
+        // Exact sts2.dll ScrollBoxes::GenerateRandomBundles: Defect has 1% chance per bundle to be triple Claw!
+        if (r.character == CHAR_DEFECT) {
+            for (int b = 0; b < 2; ++b) {
+                if (r.reward_rng.next_int(100) == 0) {
+                    r.scroll_box_bundles[b][0] = CardId::CLAW;
+                    r.scroll_box_bundles[b][1] = CardId::CLAW;
+                    r.scroll_box_bundles[b][2] = CardId::CLAW;
+                }
+            }
+        }
         std::memset(r.event_opts, 0, sizeof(r.event_opts));
         r.cur_event_id = 61; // ScrollBoxes 2-bundle picker
         r.num_event_opts = 2;
@@ -4297,36 +4466,34 @@ inline void advance_after_rewards(RunState& r) noexcept {
         populate_specific_card_reward(r, srar, stype, supg);
         return;
     }
-    if (r.pending_card_rewards > 0) {
-        r.pending_card_rewards--;
-        bool fr = (r.card_reward_is_rare != 0);
-        bool fc = (r.card_reward_is_colorless != 0);
-        int oc  = static_cast<int>(r.card_reward_offer_count);
-        const bool is_combat_rew = (r.card_reward_odds_mode == 255);
-        const bool is_dream_catcher = (r.card_reward_odds_mode == 5);
-        const uint8_t sel_mode = (r.card_reward_odds_mode == 4) ? 1 : ((r.card_reward_odds_mode == 6) ? 2 : 0);
-        const bool allow_lc = (is_combat_rew && r.combat_primary_card_rew != 0);
+    if (r.pending_cr_cnt > 0) {
+        const RunState::PendingCardReward spec = r.pending_cr_q[0];
+        for (int k = 1; k < r.pending_cr_cnt; ++k) r.pending_cr_q[k - 1] = r.pending_cr_q[k];
+        r.pending_cr_cnt--;
+        r.pending_card_rewards = r.pending_cr_cnt;
+
+        const bool fr = (spec.force_rare != 0);
+        const bool fc = (spec.force_colorless != 0);
+        const int oc  = static_cast<int>(spec.offer_count);
+        const bool is_combat_rew = (spec.odds_mode == 255);
+        const bool is_dream_catcher = (spec.odds_mode == 5);
+        const uint8_t sel_mode = (spec.odds_mode == 4) ? 1 : ((spec.odds_mode == 6) ? 2 : 0);
+        const bool allow_lc = (is_combat_rew && ((spec.flags & 1u) != 0) && r.combat_primary_card_rew != 0);
         if (allow_lc) r.combat_primary_card_rew = 0; // PrayerWheel's 2nd reward does NOT trigger LastingCandy!
-        uint8_t ge_rar = 0;
-        if (r.glass_eye_left > 0) {
-            // Exact sts2.dll GlassEye rarity schedule: 2 Common, 2 Uncommon, 1 Rare
-            ge_rar = (r.glass_eye_left >= 4) ? 2 : ((r.glass_eye_left >= 2) ? 3 : 4);
-            r.glass_eye_left--;
-        } else if (r.card_reward_odds_mode == 4) {
-            ge_rar = 2; // Common-only event card select (RoomFullOfCheese Gorge 2nd pick)
-            if (oc == 0) oc = 4;
-        }
-        r.card_reward_is_rare = 0;
-        if (r.pending_card_rewards == 0) {
-            r.card_reward_is_colorless = 0;
-            r.card_reward_char_override = 255;
-        }
-        r.card_reward_offer_count = 0;
-        int mode = !is_combat_rew
-            ? ((r.card_reward_odds_mode == 4 || r.card_reward_odds_mode == 6 || is_dream_catcher) ? 0 : static_cast<int>(r.card_reward_odds_mode))
+        const bool no_pool_mod = (spec.flags & 2u) != 0;
+        const bool multi_pick_any = (spec.flags & 4u) != 0;
+        if ((spec.flags & 8u) && r.glass_eye_left > 0) r.glass_eye_left--;
+        const int mode = !is_combat_rew
+            ? ((spec.odds_mode == 4 || spec.odds_mode == 6 || is_dream_catcher) ? 0 : static_cast<int>(spec.odds_mode))
             : ((r.current_room_type == MPT_BOSS) ? 2 : ((r.current_room_type == MPT_ELITE) ? 1 : 0));
-        if (r.pending_card_rewards == 0) r.card_reward_odds_mode = 255;
-        populate_card_reward(r, mode, fr, fc, oc, is_combat_rew, ge_rar, /*use_rare_offset=*/is_dream_catcher, /*select_mode=*/sel_mode, /*allow_lasting_candy=*/allow_lc);
+        populate_card_reward(
+            r, mode, fr, fc, oc, is_combat_rew, spec.force_rarity,
+            /*use_rare_offset=*/is_dream_catcher, /*select_mode=*/sel_mode,
+            /*allow_lasting_candy=*/allow_lc, /*is_reroll=*/false,
+            /*char_override=*/spec.char_override, /*no_pool_mod=*/no_pool_mod);
+        if (multi_pick_any) {
+            r.card_reward_picks_left = r.num_card_offers; // SeaGlass 0..5 cancelable multi-pick per rarity batch!
+        }
         // Exact sts2.dll CombatRoom.cs:521 LastingCandy: increment AFTER primary combat card reward is populated (and ONLY while owned!)
         if (allow_lc && (r.macro_relic_mask & MRF_LASTING_CANDY)) {
             r.lasting_candy_ctr++;
@@ -4467,6 +4634,10 @@ inline void sync_combat_to_run_counters(RunState& r) noexcept {
         scan_goopy(r.combat.player.discard);
         scan_goopy(r.combat.player.exhaust);
     }
+    // Exact sts2.dll Wuppy::AfterCurrentHpChanged: persist remaining Wuppy HP across combats!
+    if (r.wuppy_max_hp > 0) {
+        r.wuppy_hp = std::clamp<int16_t>(r.combat.player.wuppy_hp, 0, r.wuppy_max_hp);
+    }
     // Exact sts2.dll PumpkinCandle & TeaMaster: decrement combat-duration counters after every combat!
     if (r.pumpkin_candle_left > 0) r.pumpkin_candle_left--;
     if (r.bone_tea_left > 0) r.bone_tea_left--;
@@ -4549,22 +4720,17 @@ inline void settle_finished_combat(RunState& r) noexcept {
                                 !(r.combat.player.relic_flags2 & RRF2_LAVA_LAMP_BROKEN)) ? 1 : 0;
 
     // Queue rewards
-    r.pending_card_rewards = 0;
-    r.extra_rare_card_rewards = 0;
+    clear_card_reward_queue(r);
     r.pending_relic_rewards = 0;
     r.offered_potion = PotionId::NONE;
-    r.card_reward_is_rare = 0;
-    r.card_reward_is_colorless = 0;
-    r.card_reward_offer_count = 0;
-    r.card_reward_odds_mode = 255;
 
     // Exact sts2.dll RewardsSet::WithRewardsFromRoom & AmethystAubergine:
     // Final-act (Act 3) Bosses yield ZERO room rewards (including BOTH bosses on A10 DoubleBoss)!
     const bool is_final_act_boss = (r.current_room_type == MPT_BOSS && r.act >= 3);
     const bool is_run_ending_boss = (r.current_room_type == MPT_BOSS && r.act >= 3 &&
                                      (!r.map.has_second_boss || r.boss_stage >= 1));
-    // Exact sts2.dll WongosMysteryTicket: after 5 combats, awards 3 random Relics (active on Act 3 Boss 1 of DoubleBoss!)
-    if (r.wongo_ticket_combats_left > 0) {
+    // Exact sts2.dll WongosMysteryTicket: after 5 won combats (not BattlewornDummy timeout!), awards 3 random Relics
+    if (r.wongo_ticket_combats_left > 0 && r.combat.fled == 0) {
         r.wongo_ticket_combats_left--;
         if (r.wongo_ticket_combats_left == 0 && !is_run_ending_boss) {
             r.pending_relic_rewards = static_cast<uint8_t>(std::min<int>(5, r.pending_relic_rewards + 3));
@@ -4638,7 +4804,7 @@ inline void settle_finished_combat(RunState& r) noexcept {
         }
 
         if (r.current_room_type == MPT_BOSS) {
-            r.pending_card_rewards = 1;
+            push_card_reward(r, {255, 0, 0, 255, 0, 0, 1});
             // Exact sts2.dll LavaRock: Act 1 Boss drops 2 extra relics (once)!
             if ((r.macro_relic_mask & MRF_LAVA_ROCK) && !r.lava_rock_used && r.act == 1) {
                 r.lava_rock_used = 1;
@@ -4646,7 +4812,7 @@ inline void settle_finished_combat(RunState& r) noexcept {
             }
         } else if (r.current_room_type == MPT_ELITE) {
             r.elites_killed++;
-            r.pending_card_rewards = 1;
+            push_card_reward(r, {255, 0, 0, 255, 0, 0, 1});
             // Exact sts2.dll WhiteStar: adds an EXTRA Boss-rarity Rare card reward after Elites!
             if (r.macro_relic_mask & MRF_WHITE_STAR) r.extra_rare_card_rewards++;
             r.pending_relic_rewards = (r.macro_relic_mask & MRF_BLACK_STAR) ? 2 : 1;
@@ -4665,16 +4831,18 @@ inline void settle_finished_combat(RunState& r) noexcept {
         } else if (ev_combat_flags & 1u) {
             // PunchOff event combat: NOT an Elite room (no elites_killed, WhiteStar, BlackStar, or WarHammer!),
             // grants standard card reward + bonus RelicReward + bonus PotionReward!
-            r.pending_card_rewards = (r.macro_relic_mask & MRF_PRAYER_WHEEL) ? 2 : 1;
+            push_card_reward(r, {255, 0, 0, 255, 0, 0, 1});
+            if (r.macro_relic_mask & MRF_PRAYER_WHEEL) push_card_reward(r, {255, 0, 0, 255, 0, 0, 0});
             r.pending_relic_rewards = static_cast<uint8_t>(r.pending_relic_rewards + 1);
             if ((ev_combat_flags & 2u) && !(r.combat_relic_hi & RF2_SOZU)) {
                 r.pending_potion_rewards = static_cast<uint8_t>(std::min<int>(5, r.pending_potion_rewards + 1));
             }
         } else {
-            r.pending_card_rewards = (r.macro_relic_mask & MRF_PRAYER_WHEEL) ? 2 : 1;
+            push_card_reward(r, {255, 0, 0, 255, 0, 0, 1});
+            if (r.macro_relic_mask & MRF_PRAYER_WHEEL) push_card_reward(r, {255, 0, 0, 255, 0, 0, 0});
             // Exact sts2.dll DenseVegetation Rest + DreamCatcher: preserves extra card reward!
             if (ev_combat_flags & 4u) {
-                r.pending_card_rewards = static_cast<uint8_t>(std::min<int>(6, r.pending_card_rewards + 1));
+                push_card_reward(r, {5, 0, 0, 255, 0, 0, 0});
             }
             // Exact sts2.dll FishingRod: every 3rd Monster combat upgrades 1 random card!
             if (r.macro_relic_mask & MRF_FISHING_ROD) {
@@ -4711,7 +4879,9 @@ inline void settle_finished_combat(RunState& r) noexcept {
                                          (!r.map.has_second_boss || r.boss_stage >= 1));
         int16_t hunt_cnt = r.combat.player.powers.get(PowerId::THE_HUNT_POWER);
         if (hunt_cnt > 0 && r.combat.fled == 0 && !is_run_ending_boss) {
-            r.pending_card_rewards = static_cast<uint8_t>(std::min<int>(6, r.pending_card_rewards + hunt_cnt));
+            for (int hc = 0; hc < hunt_cnt && hc < 6; ++hc) {
+                push_card_reward(r, {255, 0, 0, 255, 0, 0, 0});
+            }
         }
         int16_t fg_cnt = r.combat.player.powers.get(PowerId::FORBIDDEN_GRIMOIRE_POWER);
         if (fg_cnt > 0 && r.combat.fled == 0 && !is_run_ending_boss) {
@@ -4732,13 +4902,20 @@ inline void run_reset(
     uint8_t ascension = 10,
     float warmup_inject_prob = 0.0f,
     uint8_t character = CHAR_IRONCLAD,
-    bool allow_cross_class = false) noexcept
+    bool allow_cross_class = false,
+    uint8_t event_curric_bucket = 0) noexcept
 {
     // Zero macro state prefix + tail counters without redundantly zeroing the ~6.8 KB embedded CombatState
     // (start_run_combat always zeroes r.combat cleanly on combat start!)
     std::memset(&r, 0, static_cast<size_t>(reinterpret_cast<const char*>(&r.combat) - reinterpret_cast<const char*>(&r)));
     r.allow_cross_class = allow_cross_class ? 1 : 0;
+    r.event_curric_bucket = event_curric_bucket;
     r.card_reward_char_override = 255;
+    r.cur_cr_char_override = 255;
+    r.orobas_sea_glass_char = 255;
+    r.event_give_pot_slot = 255;
+    r.wuppy_hp = 0;
+    r.wuppy_max_hp = 0;
     r.total_steps = 0;
     r.macro_steps = 0;
     r.combat_steps = 0;
@@ -5186,13 +5363,29 @@ inline void execute_deck_select_group(RunState& r, int g_raw) noexcept {
             r.deck_sel_purpose = DSEL_NONE;
             flush_post_dsel_card(r);
             if (r.return_phase == PHASE_MAP || r.reward_return_phase == PHASE_SHOP) advance_after_rewards(r);
-            else r.phase = r.return_phase;
+            else {
+                r.phase = r.return_phase;
+                if (r.phase == PHASE_EVENT && r.cur_event_id == 15) {
+                    uint8_t next_dish = roll_endless_conveyor_dish(r);
+                    r.num_event_opts = 2;
+                    r.event_opts[0] = make_endless_conveyor_grab_opt(r, next_dish);
+                    r.event_opts[1] = {1, EVFX_LEAVE, 0, 0, 0, 0xFFFF, CardId::NONE, CardId::NONE, 0, 0, 0, 0};
+                }
+            }
         }
     } else {
         r.deck_sel_purpose = DSEL_NONE;
         flush_post_dsel_card(r);
         if (r.return_phase == PHASE_MAP || r.reward_return_phase == PHASE_SHOP) advance_after_rewards(r);
-        else r.phase = r.return_phase;
+        else {
+            r.phase = r.return_phase;
+            if (r.phase == PHASE_EVENT && r.cur_event_id == 15) {
+                uint8_t next_dish = roll_endless_conveyor_dish(r);
+                r.num_event_opts = 2;
+                r.event_opts[0] = make_endless_conveyor_grab_opt(r, next_dish);
+                r.event_opts[1] = {1, EVFX_LEAVE, 0, 0, 0, 0xFFFF, CardId::NONE, CardId::NONE, 0, 0, 0, 0};
+            }
+        }
     }
 }
 
@@ -5338,33 +5531,36 @@ inline float run_step(RunState& r, int32_t action) noexcept {
             if (opt.hp_delta > 0) run_heal(r, opt.hp_delta);
             else if (opt.hp_delta < 0) run_lose_hp(r, -opt.hp_delta);
             if (r.done) return 0.0f;
-            // Defer penalty curse until AFTER deck selection for REMOVE/TRANSFORM/DUPLICATE/REFLECTIONS
-            // so the player can NEVER delete/transform/duplicate the curse they just received!
+            // Defer penalty curse until AFTER deck selection for REMOVE/TRANSFORM(except Trial Nondescript)/DUPLICATE/REFLECTIONS
+            // and AFTER relic obtain for EVFX_GAIN_RELIC (exact sts2.dll order: RelicCmd.Obtain THEN AddCurseToDeck -> LuckyFysh/BookOfFiveRings!).
+            const bool is_trial_nondescript = (r.phase == PHASE_EVENT && r.cur_event_id == 35 && opt.effect_kind == EVFX_TRANSFORM_SEL);
             const bool defer_curse = (opt.effect_kind == EVFX_REMOVE_SELECT ||
-                                      opt.effect_kind == EVFX_TRANSFORM_SEL ||
+                                      (opt.effect_kind == EVFX_TRANSFORM_SEL && !is_trial_nondescript) ||
                                       opt.effect_kind == EVFX_DUPLICATE_SEL ||
-                                      opt.effect_kind == EVFX_REFLECTIONS);
-            if (!defer_curse && opt.curse_id != CardId::NONE) {
-                CardId curse_to_add = opt.curse_id;
-                // MuseumOfTorture (id=38, opt 0): roll random Curse from all 10 CanBeGeneratedByModifiers curses!
-                if (r.phase == PHASE_EVENT && r.cur_event_id == 38 && opt_i == 0) {
+                                      opt.effect_kind == EVFX_REFLECTIONS ||
+                                      opt.effect_kind == EVFX_GAIN_RELIC);
+            auto apply_event_curse = [&]() noexcept {
+                if (r.phase == PHASE_EVENT && r.cur_event_id == 38 && opt_i == 0 && opt.sub_param == 12) {
                     static constexpr CardId kMuseumCurses[10] = {
                         CardId::CLUMSY, CardId::DEBT, CardId::DECAY, CardId::DOUBT, CardId::GUILTY,
                         CardId::INJURY, CardId::NORMALITY, CardId::REGRET, CardId::SHAME, CardId::WRITHE
                     };
-                    curse_to_add = kMuseumCurses[r.event_rng.next_int(10)];
+                    run_add_card(r, kMuseumCurses[r.event_rng.next_int(10)], 0);
+                    return;
                 }
-                run_add_card(r, curse_to_add, 0);
+                if (opt.curse_id == CardId::NONE) return;
+                run_add_card(r, opt.curse_id, 0);
                 // Exact sts2.dll WaterfallOfObviousSecrets (id=53, Beat Up): adds 2x Guilty!
-                if (r.phase == PHASE_EVENT && r.cur_event_id == 53 && opt_i == 1 && curse_to_add == CardId::GUILTY) {
+                if (r.phase == PHASE_EVENT && r.cur_event_id == 53 && opt_i == 1 && opt.curse_id == CardId::GUILTY) {
                     run_add_card(r, CardId::GUILTY, 0);
                 }
                 // Exact sts2.dll ThermaeNonupeipe (id=60, Drink Waters): adds 3x Guilty total!
-                if (r.phase == PHASE_EVENT && r.cur_event_id == 60 && opt_i == 2 && curse_to_add == CardId::GUILTY) {
+                if (r.phase == PHASE_EVENT && r.cur_event_id == 60 && opt_i == 2 && opt.curse_id == CardId::GUILTY) {
                     run_add_card(r, CardId::GUILTY, 0);
                     run_add_card(r, CardId::GUILTY, 0);
                 }
-            }
+            };
+            if (!defer_curse) apply_event_curse();
 
             switch (opt.effect_kind) {
                 case EVFX_LEAVE:
@@ -5391,11 +5587,21 @@ inline float run_step(RunState& r, int32_t action) noexcept {
                             }
                             advance_after_rewards(r);
                         } else {
-                            r.event_page_step = static_cast<uint8_t>(std::min<int>(20, r.event_page_step + 1));
+                            // Exact sts2.dll SlipperyBridge HoldOn: record skipped card index in SkippedRemovals bitmask!
+                            int prev_idx = static_cast<int>(r.event_opts[0].param);
+                            if (prev_idx >= 0 && prev_idx < 64) r.slippery_skipped_mask |= (1ULL << prev_idx);
+                            r.event_page_step = static_cast<uint8_t>(std::min<int>(60, r.event_page_step + 1));
                             int cands[MAX_MASTER_DECK];
                             int nc = 0;
                             for (int k = 0; k < r.deck_count; ++k) {
-                                if (is_card_removable_master(r.deck[k]) && r.deck[k].id != r.event_opts[0].card_id) cands[nc++] = k;
+                                bool skipped = (k < 64) ? ((r.slippery_skipped_mask & (1ULL << k)) != 0) : (k == prev_idx);
+                                if (is_card_removable_master(r.deck[k]) && !skipped) cands[nc++] = k;
+                            }
+                            if (nc == 0) {
+                                r.slippery_skipped_mask = 0;
+                                for (int k = 0; k < r.deck_count; ++k) {
+                                    if (is_card_removable_master(r.deck[k]) && k != prev_idx) cands[nc++] = k;
+                                }
                             }
                             if (nc == 0) {
                                 for (int k = 0; k < r.deck_count; ++k) if (is_card_removable_master(r.deck[k])) cands[nc++] = k;
@@ -5466,13 +5672,13 @@ inline float run_step(RunState& r, int32_t action) noexcept {
                         } else {
                             advance_after_rewards(r);
                         }
-                    } else if (r.phase == PHASE_EVENT && r.cur_event_id == 61 && opt.sub_param == 11) {
-                        // ColorfulPhilosophers: open 3 card rewards from chosen character pool (opt.param in 0..5)
+                    } else if (r.phase == PHASE_EVENT && r.cur_event_id == 62 && opt.sub_param == 11) {
+                        // Exact sts2.dll v0.115.0 ColorfulPhilosophers: open 3 fixed-rarity CardRewards (3 Common, 3 Uncommon, 3 Rare)
+                        // from chosen off-class character pool with CardCreationFlags(17) = NoRarityModification | NoCardPoolModifications!
                         uint8_t ch = static_cast<uint8_t>(std::max<int>(0, std::min<int>(5, static_cast<int>(opt.param))));
-                        r.pending_card_rewards = static_cast<uint8_t>(std::min<int>(6, r.pending_card_rewards + 3));
-                        r.card_reward_is_colorless = 0;
-                        r.card_reward_char_override = ch;
-                        r.card_reward_odds_mode = 0;
+                        push_card_reward(r, {0, 0, 0, ch, 3, 2, 2}); // 3 Commons, no_pool_mod
+                        push_card_reward(r, {0, 0, 0, ch, 3, 3, 2}); // 3 Uncommons, no_pool_mod
+                        push_card_reward(r, {0, 0, 0, ch, 3, 4, 2}); // 3 Rares, no_pool_mod
                         advance_after_rewards(r);
                     } else {
                         advance_after_rewards(r);
@@ -5504,6 +5710,16 @@ inline float run_step(RunState& r, int32_t action) noexcept {
                         r.event_give_relic_cat[opt_i] = 0xFFFF;
                     }
                     uint16_t rcat = opt.relic_cat_idx;
+                    if (rcat == kCatIdx_WUPPY && r.phase == PHASE_EVENT && r.cur_event_id == 21) {
+                        // Exact sts2.dll v0.115.0 WuppyInTrouble: preset Wuppy MaxHp (60 or 30) BEFORE obtain, then add Injury on Opt 0!
+                        r.wuppy_max_hp = (opt.param == 30) ? 30 : 60;
+                        r.wuppy_hp = r.wuppy_max_hp;
+                        run_obtain_relic(r, kCatIdx_WUPPY);
+                        apply_event_curse();
+                        advance_after_rewards(r);
+                        break;
+                    }
+                    const bool wongo_shop_filter = (r.phase == PHASE_EVENT && r.cur_event_id == 48);
                     if (rcat == 0xFFFF) {
                         if (opt.sub_param == 6) {
                             // Exact sts2.dll TrashHeap: roll strictly from 5 Forgotten relics!
@@ -5516,13 +5732,22 @@ inline float run_step(RunState& r, int32_t action) noexcept {
                             rcat = kDolls[r.event_rng.next_int(3)];
                         } else {
                             // Unknown random relic: roll AFTER choice using public rarity in sub_param (strict No-S/L!)
-                            rcat = roll_relic_from_bag(r, r.event_rng, opt.sub_param);
+                            rcat = roll_relic_from_bag(r, r.event_rng, opt.sub_param, wongo_shop_filter);
                         }
                     }
                     if (rcat != 0xFFFF) run_obtain_relic(r, rcat);
+                    // Exact sts2.dll Trial Merchant (id=35) & Ranwid Opt 2 (id=39): BOTH relics are direct mandatory RelicCmd.Obtain calls!
                     if (opt.param >= 2) {
-                        r.pending_relic_rewards = static_cast<uint8_t>(std::min<int>(3, r.pending_relic_rewards + (opt.param - 1)));
+                        if (r.phase == PHASE_EVENT && (r.cur_event_id == 35 || r.cur_event_id == 39)) {
+                            for (int ex = 1; ex < opt.param; ++ex) {
+                                uint16_t rcat2 = roll_relic_from_bag(r, r.event_rng, opt.sub_param, wongo_shop_filter);
+                                if (rcat2 != 0xFFFF) run_obtain_relic(r, rcat2);
+                            }
+                        } else {
+                            r.pending_relic_rewards = static_cast<uint8_t>(std::min<int>(3, r.pending_relic_rewards + (opt.param - 1)));
+                        }
                     }
+                    apply_event_curse();
                     advance_after_rewards(r);
                     break;
                 }
@@ -5535,14 +5760,17 @@ inline float run_step(RunState& r, int32_t action) noexcept {
                     enter_deck_select(r, DSEL_REMOVE, std::max<uint8_t>(1, opt.param), PHASE_MAP);
                     break;
                 case EVFX_TRANSFORM_SEL:
-                    if (opt.curse_id != CardId::NONE) r.pending_post_dsel_card = opt.curse_id;
+                    if (defer_curse && opt.curse_id != CardId::NONE) r.pending_post_dsel_card = opt.curse_id;
                     if (r.phase == PHASE_EVENT && r.cur_event_id == 15 && opt.sub_param == 6) {
-                        // Exact sts2.dll EndlessConveyor JellyLiver: transform 1 card, then return to belt w/ next dish!
-                        uint8_t next_dish = roll_endless_conveyor_dish(r);
-                        r.num_event_opts = 2;
-                        r.event_opts[0] = make_endless_conveyor_grab_opt(r, next_dish);
-                        r.event_opts[1] = {1, EVFX_LEAVE, 0, 0, 0, 0xFFFF, CardId::NONE, CardId::NONE, 0, 0, 0, 0};
+                        // Exact sts2.dll EndlessConveyor JellyLiver: transform 1 card, then execute_deck_select_group rolls next dish
+                        // (if 0 transformable cards, roll next dish immediately so belt never stalls on JellyLiver!).
                         enter_deck_select(r, DSEL_TRANSFORM, std::max<uint8_t>(1, opt.param), PHASE_EVENT);
+                        if (r.phase != PHASE_DECK_SELECT) {
+                            uint8_t next_dish = roll_endless_conveyor_dish(r);
+                            r.num_event_opts = 2;
+                            r.event_opts[0] = make_endless_conveyor_grab_opt(r, next_dish);
+                            r.event_opts[1] = {1, EVFX_LEAVE, 0, 0, 0, 0xFFFF, CardId::NONE, CardId::NONE, 0, 0, 0, 0};
+                        }
                     } else {
                         enter_deck_select(r, DSEL_TRANSFORM, std::max<uint8_t>(1, opt.param), PHASE_MAP);
                     }
@@ -5566,7 +5794,7 @@ inline float run_step(RunState& r, int32_t action) noexcept {
                                               : (r.event_page_step == 2) ? -12
                                               : (r.event_page_step == 3) ? -24
                                               : static_cast<int16_t>(-std::max<int32_t>(1, static_cast<int32_t>(r.max_hp) - 1));
-                            uint8_t next_upg = (r.event_page_step == 4) ? 64 : 1;
+                            uint8_t next_upg = (r.event_page_step == 4) ? static_cast<uint8_t>(MAX_MASTER_DECK) : 1;
                             r.num_event_opts = 2;
                             r.event_opts[0] = {1, EVFX_UPGRADE_RAND2, 0, next_loss, 0, 0xFFFF, CardId::NONE, CardId::NONE, 0, 0, next_upg, 1};
                             r.event_opts[1] = {1, EVFX_LEAVE, 0, 0, 0, 0xFFFF, CardId::NONE, CardId::NONE, 0, 0, 0, 0};
@@ -5611,14 +5839,21 @@ inline float run_step(RunState& r, int32_t action) noexcept {
                     break;
                 }
                 case EVFX_LIFT_POTION: {
-                    // Exact sts2.dll StoneOfAllTime Lift (param=0) & RanwidTheElder Potion Trade (param=1 -> +1 random relic!)
-                    int held[MAX_POTIONS];
-                    int nh = 0;
-                    for (int i = 0; i < r.potion_slots && i < MAX_POTIONS; ++i) {
-                        if (r.potions[i] != PotionId::NONE) held[nh++] = i;
+                    // Exact sts2.dll StoneOfAllTime Lift (param=0) & RanwidTheElder Potion Trade (param=1 -> +1 random relic!):
+                    // Consume the pre-rolled visible potion slot `r.event_give_pot_slot` (fallback random held if unset)!
+                    int pick = -1;
+                    if (r.event_give_pot_slot < r.potion_slots && r.event_give_pot_slot < MAX_POTIONS &&
+                        r.potions[r.event_give_pot_slot] != PotionId::NONE) {
+                        pick = static_cast<int>(r.event_give_pot_slot);
+                    } else {
+                        int held[MAX_POTIONS], nh = 0;
+                        for (int i = 0; i < r.potion_slots && i < MAX_POTIONS; ++i) {
+                            if (r.potions[i] != PotionId::NONE) held[nh++] = i;
+                        }
+                        if (nh > 0) pick = held[r.event_rng.next_int(nh)];
                     }
-                    if (nh > 0) {
-                        int pick = held[r.event_rng.next_int(nh)];
+                    r.event_give_pot_slot = 255;
+                    if (pick >= 0) {
                         r.potions[pick] = PotionId::NONE;
                         run_recount_potions(r);
                         if (opt.param >= 1) {
@@ -5750,10 +5985,11 @@ inline float run_step(RunState& r, int32_t action) noexcept {
                                                            : kDefectPwrUncommon[r.event_rng.next_int(kNum_kDefectPwrUncommon)])
                                             : ((prar >= 4) ? kIcPwrRare[r.event_rng.next_int(kNum_kIcPwrRare)]
                                                            : kIcPwrUncommon[r.event_rng.next_int(kNum_kIcPwrUncommon)]);
-                        run_add_card(r, pcid, 0);
+                        uint8_t pupg = roll_card_upgrade(r, prar >= 4 ? 4 : 3, r.event_rng);
+                        run_add_card(r, pcid, pupg);
                         advance_after_rewards(r);
                     } else if (opt.sub_param == EVRC_IC_ZERO_COST) {
-                        // Exact sts2.dll InfestedAutomaton Touch Core: roll 0-cost class card via RegularEncounter base odds!
+                        // Exact sts2.dll v0.115.0 InfestedAutomaton Touch Core: roll 0-cost class card via RegularEncounter base odds + Act upgrade roll!
                         uint8_t zrar = roll_card_rarity(r, 0, r.event_rng, /*mutate_offset=*/false, /*use_offset=*/false);
                         CardId zcid = CardId::NONE;
                         if (r.character == CHAR_SILENT) {
@@ -5765,17 +6001,17 @@ inline float run_step(RunState& r, int32_t action) noexcept {
                                                : kSilZeroCommon[r.event_rng.next_int(4)];
                         } else if (r.character == CHAR_FOOL) {
                             static constexpr CardId kFoolZeroCommon[4]   = {CardId::MOURNING_BLOW, CardId::NOCK, CardId::QUICK_SHOT, CardId::RECALL};
-                            static constexpr CardId kFoolZeroUncommon[6] = {CardId::RHYTHM_STRIKE, CardId::UPROOT, CardId::VITRIOL, CardId::WAH_CHO, CardId::WHISTLING_ARROWS, CardId::WREST};
+                            static constexpr CardId kFoolZeroUncommon[9] = {CardId::LOCKED_IN, CardId::RHYTHM_STRIKE, CardId::STEADY_CADENCE, CardId::UPROOT, CardId::VIOLENT_CHORD, CardId::VITRIOL, CardId::WAH_CHO, CardId::WHISTLING_ARROWS, CardId::WREST};
                             static constexpr CardId kFoolZeroRare[2]     = {CardId::ENCORE, CardId::SHOW_OFF};
                             zcid = (zrar >= 4) ? kFoolZeroRare[r.event_rng.next_int(2)]
-                                 : (zrar == 3) ? kFoolZeroUncommon[r.event_rng.next_int(6)]
+                                 : (zrar == 3) ? kFoolZeroUncommon[r.event_rng.next_int(9)]
                                                : kFoolZeroCommon[r.event_rng.next_int(4)];
                         } else if (r.character == CHAR_NECROBINDER) {
                             static constexpr CardId kNecroZeroCommon[2]   = {CardId::POKE, CardId::WISP};
-                            static constexpr CardId kNecroZeroUncommon[2] = {CardId::FETCH, CardId::RIGHT_HAND_HAND};
+                            static constexpr CardId kNecroZeroUncommon[3] = {CardId::DEATH_MARCH, CardId::FETCH, CardId::RIGHT_HAND_HAND};
                             static constexpr CardId kNecroZeroRare[5]     = {CardId::MISERY, CardId::NEUROSURGE, CardId::OBLIVION, CardId::SHARED_FATE, CardId::UNDEATH};
                             zcid = (zrar >= 4) ? kNecroZeroRare[r.event_rng.next_int(5)]
-                                 : (zrar == 3) ? kNecroZeroUncommon[r.event_rng.next_int(2)]
+                                 : (zrar == 3) ? kNecroZeroUncommon[r.event_rng.next_int(3)]
                                                : kNecroZeroCommon[r.event_rng.next_int(2)];
                         } else if (r.character == CHAR_REGENT) {
                             static constexpr CardId kRegentZeroCommon[4]   = {CardId::ASTRAL_PULSE, CardId::CLOAK_OF_STARS, CardId::COLLISION_COURSE, CardId::KNOW_THY_PLACE};
@@ -5799,7 +6035,8 @@ inline float run_step(RunState& r, int32_t action) noexcept {
                                  : (zrar == 3) ? kIcZeroUncommon[r.event_rng.next_int(5)]
                                                : kIcZeroCommon[0];
                         }
-                        run_add_card(r, zcid, 0);
+                        uint8_t zupg = roll_card_upgrade(r, zrar, r.event_rng);
+                        run_add_card(r, zcid, zupg);
                         advance_after_rewards(r);
                     } else if (opt.sub_param == EVRC_COLORLESS_REWARD) {
                         populate_card_reward(r, 0, false, true, 3, false);
@@ -5820,9 +6057,8 @@ inline float run_step(RunState& r, int32_t action) noexcept {
                         populate_card_reward(r, 0, false, false, 5, false, 0, false, /*select_mode=*/1);
                     } else {
                         int n_rew = std::max<int>(1, static_cast<int>(opt.param));
-                        if (n_rew > 1) {
-                            r.pending_card_rewards = static_cast<uint8_t>(std::min<int>(6, r.pending_card_rewards + n_rew - 1));
-                            r.card_reward_odds_mode = 0;
+                        for (int k = 1; k < n_rew; ++k) {
+                            push_card_reward(r, {0, 0, 0, 255, 0, 0, 0});
                         }
                         populate_card_reward(r, 0, false, false, 3, false);
                     }
@@ -5877,12 +6113,14 @@ inline float run_step(RunState& r, int32_t action) noexcept {
                     r.event_combat_tag = 0;
                     // Exact sts2.dll DenseVegetation (id=2, Rest): triggers MimicRestSiteHeal relics (StoneHumidifier +5 MaxHP,
                     // DreamCatcher +1 card reward preserved across combat, TinyMailbox 2 potions, NOT VenerableTeaSet!) -> 4x Wrigglers!
-                    if (r.phase == PHASE_EVENT && r.cur_event_id == 2 && opt.hp_delta > 0) {
+                    if (r.phase == PHASE_EVENT && r.cur_event_id == 2 && opt.param == 1) {
                         if (r.macro_relic_mask & MRF_STONE_HUMIDIFIER) run_gain_max_hp(r, 5);
                         if (r.macro_relic_mask & MRF_DREAM_CATCHER) r.pending_event_combat_relic |= 4u;
                         if ((r.macro_relic_mask & MRF_TINY_MAILBOX) && !(r.combat_relic_hi & RF2_SOZU)) {
-                            run_add_potion_if_space(r, roll_random_potion(r.reward_rng, nullptr, r.character));
-                            run_add_potion_if_space(r, roll_random_potion(r.reward_rng, nullptr, r.character));
+                            for (int tm = 0; tm < 2; ++tm) {
+                                PotionId tpid = roll_random_potion(r.reward_rng, nullptr, r.character);
+                                if (!run_add_potion_if_space(r, tpid)) push_spec_potion(r, tpid);
+                            }
                         }
                         start_run_combat(r, 9, /*room_kind=*/0, /*event_combat_mode=*/1);
                     } else if (opt.param >= 3 && opt.param <= 5) {
@@ -5922,7 +6160,8 @@ inline float run_step(RunState& r, int32_t action) noexcept {
         }
         case PHASE_CARD_REWARD: {
             int opt = action - E2E_ACT_OPT_START;
-            execute_card_reward_choice(r, opt);
+            // E2E_ACT_OPT_START + 4 is ALWAYS Skip (offers 4..7 use ACT_EXT_CARD_TAKE_START + 4..7)!
+            execute_card_reward_choice(r, (opt >= 4) ? -1 : opt);
             break;
         }
         case PHASE_SHOP: {
@@ -6025,8 +6264,8 @@ inline float run_step(RunState& r, int32_t action) noexcept {
                     r.pending_potion_rewards = static_cast<uint8_t>(std::min<int>(5, r.pending_potion_rewards + 2));
                 }
                 if (r.macro_relic_mask & MRF_DREAM_CATCHER) {
-                    r.pending_card_rewards++;
-                    r.card_reward_odds_mode = 5; // Exact sts2.dll DreamCatcher: RegularEncounter odds w/ card_rare_offset, NO LastingCandy!
+                    // Exact sts2.dll DreamCatcher: RegularEncounter odds w/ card_rare_offset, NO LastingCandy!
+                    push_card_reward(r, {5, 0, 0, 255, 0, 0, 0});
                 }
                 if (!multi) advance_after_rewards(r);
             } else if (opt == 1 && !(r.rest_used_mask & 2u)) {
@@ -6229,33 +6468,54 @@ inline StepResult run_step_ext(RunState& r, int32_t env_action) noexcept {
         r.macro_steps++;
         const bool multi = (r.macro_relic_mask & MRF_MINIATURE_TENT) != 0;
         r.rest_used_mask |= 128u;
+        r.has_hatched_byrdpip = 1;
         for (int i = r.deck_count - 1; i >= 0; --i) {
             if (r.deck[i].id == CardId::BYRDONIS_EGG) {
                 run_transform_deck_idx(r, i, CardId::BYRD_SWOOP, 0);
             }
         }
         if (!multi) advance_after_rewards(r);
-        return res;
-    }
-
-    if (r.phase == PHASE_CARD_REWARD && env_action == ACT_EXT_CARD_REROLL) {
+    } else if (r.phase == PHASE_REST_SITE && env_action == ACT_EXT_REST_RESTORE) {
+        // Exact sts2.dll v0.115.0 RestoreRestSiteOption: restore Wuppy back to full MaxHp!
+        r.total_steps++;
+        r.last_step_was_macro = 1;
+        r.macro_steps++;
+        const bool multi = (r.macro_relic_mask & MRF_MINIATURE_TENT) != 0;
+        r.rest_used_mask |= 256u;
+        if (r.wuppy_max_hp > 0) r.wuppy_hp = r.wuppy_max_hp;
+        if (!multi) advance_after_rewards(r);
+    } else if (r.phase == PHASE_SHOP && r.in_fake_shop && env_action == ACT_EXT_FAKE_MERCHANT_FIGHT) {
+        // Exact sts2.dll v0.115.0 FakeMerchant: throw FoulPotion mid-shop (after inspecting/buying any fake relics) -> fight FakeMerchantMonster!
+        r.total_steps++;
+        r.last_step_was_macro = 1;
+        r.macro_steps++;
+        bool consumed = false;
+        for (int i = 0; i < r.potion_slots && i < MAX_POTIONS; ++i) {
+            if (r.potions[i] == PotionId::FOUL_POTION) {
+                r.potions[i] = PotionId::NONE;
+                run_recount_potions(r);
+                consumed = true;
+                break;
+            }
+        }
+        if (consumed) {
+            r.in_fake_shop = 0;
+            r.pending_event_combat_relic = 0;
+            r.event_combat_tag = 6;
+            start_run_combat(r, 48, /*room_kind=*/0, 6);
+        }
+    } else if (r.phase == PHASE_CARD_REWARD && env_action == ACT_EXT_CARD_REROLL) {
         // Exact sts2.dll Driftwood: once per CardReward, reroll all card offers in-place!
         r.total_steps++;
         r.last_step_was_macro = 1;
         r.macro_steps++;
         reroll_current_card_reward(r);
-        return res;
-    }
-
-    if (r.phase == PHASE_CARD_REWARD && env_action >= ACT_EXT_CARD_TAKE_START && env_action < ACT_EXT_CARD_TAKE_START + MAX_CARD_REWARD_OPTS) {
+    } else if (r.phase == PHASE_CARD_REWARD && env_action >= ACT_EXT_CARD_TAKE_START && env_action < ACT_EXT_CARD_TAKE_START + MAX_CARD_REWARD_OPTS) {
         r.total_steps++;
         r.last_step_was_macro = 1;
         r.macro_steps++;
         execute_card_reward_choice(r, env_action - ACT_EXT_CARD_TAKE_START);
-        return res;
-    }
-
-    if (r.phase == PHASE_POTION_REWARD && env_action >= ACT_EXT_POT_REW_REPLACE_START && env_action < ACT_EXT_POT_REW_REPLACE_START + MAX_POTIONS) {
+    } else if (r.phase == PHASE_POTION_REWARD && env_action >= ACT_EXT_POT_REW_REPLACE_START && env_action < ACT_EXT_POT_REW_REPLACE_START + MAX_POTIONS) {
         r.total_steps++;
         r.last_step_was_macro = 1;
         r.macro_steps++;
@@ -6266,11 +6526,8 @@ inline StepResult run_step_ext(RunState& r, int32_t env_action) noexcept {
         }
         r.offered_potion = PotionId::NONE;
         advance_after_rewards(r);
-        return res;
-    }
-
-    if (r.phase == PHASE_DECK_SELECT && env_action == ACT_EXT_DECK_SKIP) {
-        // Cancelable Deck Select confirm/skip (Claws 0..6 transform)
+    } else if (r.phase == PHASE_DECK_SELECT && env_action == ACT_EXT_DECK_SKIP) {
+        // Cancelable Deck Select confirm/skip (Claws 0..6 transform, ForbiddenGrimoire removal)
         r.total_steps++;
         r.last_step_was_macro = 1;
         r.macro_steps++;
@@ -6279,11 +6536,7 @@ inline StepResult run_step_ext(RunState& r, int32_t env_action) noexcept {
         flush_post_dsel_card(r);
         if (r.return_phase == PHASE_MAP || r.reward_return_phase == PHASE_SHOP) advance_after_rewards(r);
         else r.phase = r.return_phase;
-        return res;
-    }
-
-    // 2. Extended Deck Select (>= 200)
-    if (r.phase == PHASE_DECK_SELECT && env_action >= ACT_EXT_DECK_START && env_action < ACT_EXT_DECK_START + MAX_DECK_GROUPS) {
+    } else if (r.phase == PHASE_DECK_SELECT && env_action >= ACT_EXT_DECK_START && env_action < ACT_EXT_DECK_START + MAX_DECK_GROUPS) {
         r.total_steps++;
         r.last_step_was_macro = 1;
         r.macro_steps++;

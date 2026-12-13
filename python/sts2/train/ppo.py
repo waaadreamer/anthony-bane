@@ -324,6 +324,10 @@ def main() -> None:
     p.add_argument("--hard-seed-cooldown-end", type=float, default=-1.0, help="v4.1 B-PPO: if >=0 under WSD, linearly anneal hard_seed_prob to this value over cooldown_steps")
     p.add_argument("--hard-seed-protect-critic", action="store_true", help="v4.1 B-PPO: mask vf_loss & aux_hp_loss strictly to fresh (was_hard_seed==0) steps so V_win stays calibrated")
     p.add_argument("--hard-seed-separate-norm", action="store_true", help="v4.1 B-PPO: normalize fresh and hard-seed advantages separately to zero-mean/unit-std")
+    p.add_argument("--event-curric-prob", type=float, default=0.0, help="Stage 8 training-only targeted v0.115.0 event curriculum prob (default 0.0 = strictly authentic)")
+    p.add_argument("--event-curric-cooldown-end", type=float, default=-1.0, help="If >=0 under WSD, linearly anneal event_curric_prob to this value over cooldown_steps")
+    p.add_argument("--event-curric-explore-eps", type=float, default=0.0, help="Targeted epsilon-uniform exploration on deadlocked Wuppy(21)/FakeShop-Fight(120) states (annealed to 0 in cooldown)")
+    p.add_argument("--init-event62-emb", action="store_true", help="Warm-init entity_emb[1280+62] (ColorfulPhilosophers) from mean of events 0..61 after --init-ckpt")
     p.add_argument("--char-rank-counts", type=str, default="", help="Optional 6 comma-separated GPU rank counts for (defect,ironclad,silent,regent,necrobinder,fool) summing to world_size, e.g. 4,6,4,4,6,8")
     p.add_argument("--batch-stages", type=str, default="32768,65536,131072")
     p.add_argument("--batch-milestones", type=str, default="0,1500000000,3500000000")
@@ -708,6 +712,18 @@ def main() -> None:
         init_sd = strip_state_dict_prefix(ckpt.get("ema_model", ckpt["model"]))
         model.load_state_dict(init_sd)
         ema_model.load_state_dict(init_sd)
+        if args.init_event62_emb:
+            with torch.no_grad():
+                ev_mean = model.entity_emb.weight[1280:1342].mean(dim=0)
+                old_norm = float(model.entity_emb.weight[1342].norm().item())
+                model.entity_emb.weight[1342].copy_(ev_mean)
+                ema_model.entity_emb.weight[1342].copy_(ev_mean)
+                if rank == 0:
+                    print(
+                        f"[Init-Ckpt] Warm-initialized entity_emb[1342] (ColorfulPhilosophers id=62) "
+                        f"from mean(1280..1341): norm {old_norm:.4f} -> {float(ev_mean.norm().item()):.4f}",
+                        flush=True,
+                    )
         if args.init_macro_logit_scale != 1.0:
             s_m = float(args.init_macro_logit_scale)
             with torch.no_grad():
@@ -866,7 +882,9 @@ def main() -> None:
         eh.set_curriculum(args.warmup_inject_start * init_w_frac, args.combat_practice_prob, args.ascension)
         if args.card_ban_prob > 0.0 and ban_card_groups:
             eh.set_card_ban_groups(init_cbp, ban_card_groups)
-        if start_update > 0 or (init_cbp > 0.0 and ban_card_groups):
+        if args.event_curric_prob > 0.0:
+            eh.set_event_curric(args.event_curric_prob)
+        if start_update > 0 or (init_cbp > 0.0 and ban_card_groups) or args.event_curric_prob > 0.0:
             eh.reset_all(seed=args.seed + rank * 100003 + h_i * 50021 + start_update * 7919)
         if args.lethal_assist_prob > 0.0:
             eh.set_lethal(args.lethal_assist_prob, args.lethal_max_expansions)
@@ -971,11 +989,12 @@ def main() -> None:
         b_lethal_ovr_cpu = torch.zeros((T, N), dtype=torch.uint8)
         b_lethal_fnd_cpu = torch.zeros((T, N), dtype=torch.uint8)
         b_was_hard_cpu = torch.zeros((T, N), dtype=torch.uint8)
+        b_was_evc_cpu = torch.zeros((T, N), dtype=torch.uint8)
     else:
         b_is_macro_cpu = b_was_prac_cpu = b_dones_cpu = b_cend_cpu = b_cend_hp_cpu = None  # type: ignore[assignment]
         b_rew_win_cpu = b_rew_mile_cpu = b_rew_combat_cpu = None  # type: ignore[assignment]
         b_vwin_cpu = b_vmile_cpu = b_vcombat_cpu = None  # type: ignore[assignment]
-        b_lethal_ovr_cpu = b_lethal_fnd_cpu = b_was_hard_cpu = None  # type: ignore[assignment]
+        b_lethal_ovr_cpu = b_lethal_fnd_cpu = b_was_hard_cpu = b_was_evc_cpu = None  # type: ignore[assignment]
 
     acts_cpu_h = [eh.actions_buf for eh in env_halves]
     ones_priv_h = [torch.ones((s1 - s0,), dtype=torch.float32, device=device) for (s0, s1) in env_slices]
@@ -983,6 +1002,11 @@ def main() -> None:
     ent_m_t = torch.zeros((), dtype=torch.float32, device=device)
     inv_accum_t = torch.ones((), dtype=torch.float32, device=device)
     mcts_kl_coef_t = torch.zeros((), dtype=torch.float32, device=device)
+    ev_explore_eps_t = (
+        torch.full((), float(args.event_curric_explore_eps), dtype=torch.float32, device=device)
+        if args.event_curric_explore_eps > 0.0
+        else None
+    )
 
     # Coalesced single-DMA H2D observation slabs + CUDA-Graph Rollout / Bootstrap / Triton GAE Engine
     gpu_slabs_h = [eh.alloc_gpu_obs_slab(device) for eh in env_halves] if device.type == "cuda" else None
@@ -1007,6 +1031,7 @@ def main() -> None:
         info_np_lethal_ovr = info_views_cpu["lethal_overridden"].numpy()
         info_np_lethal_fnd = info_views_cpu["lethal_found"].numpy()
         info_np_was_hard = info_views_cpu["was_hard_seed"].numpy()
+        info_np_was_evc = info_views_cpu["was_event_curric"].numpy()
 
         b_info_slabs_gpu_stor = torch.empty((n_halves, T, info_slab_i64), dtype=torch.int64, device=device)
         b_info_slabs_gpu = b_info_slabs_gpu_stor.view(torch.uint8)
@@ -1075,6 +1100,7 @@ def main() -> None:
             ema_chunk_sz=ema_chunk_sz,
             device=device,
             capture_mcts_root=args.mcts_rollout,
+            ev_explore_eps_t=ev_explore_eps_t,
         )
 
     # Pre-allocated contiguous epoch-shuffle buffers on GPU (eliminates 3,584 scattered gathers/update!)
@@ -1447,6 +1473,8 @@ def main() -> None:
                     flush=True,
                 )
         hs_now = 0.0
+        evc_now = 0.0
+        ev_eps_now = 0.0
         if isinstance(scheduler, AdaptivePhaseScheduler):
             ctrl = scheduler.get_env_controls()
             ent_c = ctrl["ent_coef_combat"]
@@ -1457,22 +1485,30 @@ def main() -> None:
                 eh.set_curriculum(warmup_now, args.combat_practice_prob, args.ascension)
                 eh.set_hard_seed(hs_now, args.hard_seed_retries, boundary_retries=args.hard_seed_boundary_retries)
         else:
+            cd_start = max(0, args.total_steps - args.cooldown_steps) if (args.schedule_mode == "wsd" and args.cooldown_steps > 0) else -1
+            cd_frac = (
+                min(1.0, (global_steps - cd_start) / float(args.cooldown_steps))
+                if (cd_start >= 0 and global_steps >= cd_start)
+                else 0.0
+            )
             if args.hard_seed_prob > 0.0:
                 hs_now = args.hard_seed_prob if last_eval_wr >= args.hard_seed_unlock_wr else 0.0
-                if (
-                    args.schedule_mode == "wsd"
-                    and args.cooldown_steps > 0
-                    and args.hard_seed_cooldown_end >= 0.0
-                    and hs_now > 0.0
-                ):
-                    cd_start = max(0, args.total_steps - args.cooldown_steps)
-                    if global_steps >= cd_start:
-                        cd_frac = min(1.0, (global_steps - cd_start) / float(args.cooldown_steps))
-                        hs_now = args.hard_seed_prob + cd_frac * (args.hard_seed_cooldown_end - args.hard_seed_prob)
+                if cd_start >= 0 and args.hard_seed_cooldown_end >= 0.0 and hs_now > 0.0 and global_steps >= cd_start:
+                    hs_now = args.hard_seed_prob + cd_frac * (args.hard_seed_cooldown_end - args.hard_seed_prob)
+            if args.event_curric_prob > 0.0:
+                evc_now = args.event_curric_prob
+                if cd_start >= 0 and args.event_curric_cooldown_end >= 0.0 and global_steps >= cd_start:
+                    evc_now = args.event_curric_prob + cd_frac * (args.event_curric_cooldown_end - args.event_curric_prob)
+            if args.event_curric_explore_eps > 0.0:
+                ev_eps_now = args.event_curric_explore_eps * (1.0 - cd_frac) if (cd_start >= 0 and global_steps >= cd_start) else args.event_curric_explore_eps
+                if ev_explore_eps_t is not None:
+                    ev_explore_eps_t.fill_(ev_eps_now)
             for eh in env_halves:
                 eh.set_curriculum(warmup_now, args.combat_practice_prob, args.ascension)
                 if args.hard_seed_prob > 0.0:
                     eh.set_hard_seed(hs_now, args.hard_seed_retries, boundary_retries=args.hard_seed_boundary_retries)
+                if args.event_curric_prob > 0.0:
+                    eh.set_event_curric(evc_now)
                 if args.card_ban_prob > 0.0 and ban_card_groups:
                     eh.set_card_ban_groups(cur_cbp, ban_card_groups)
             ent_scale = args.ent_min_scale + (1.0 - args.ent_min_scale) * (1.0 - frac)
@@ -1634,14 +1670,16 @@ def main() -> None:
             raw_adv_prac = gae_out_gpu["adv_prac"].view(B_flat)
             f_lethal_ovr = info_views_gpu["lethal_overridden"].reshape(B_flat)
             f_was_hard = info_views_gpu["was_hard_seed"].reshape(B_flat)
-            f_critic_mask = (1 - f_was_hard) if args.hard_seed_protect_critic else torch.ones_like(f_is_prac)
+            f_was_evc = info_views_gpu["was_event_curric"].reshape(B_flat)
+            f_non_fresh = (f_was_hard.ne(0) | f_was_evc.ne(0)).to(torch.uint8)
+            f_critic_mask = (1 - f_non_fresh) if args.hard_seed_protect_critic else torch.ones_like(f_is_prac)
             f_mcts_ovr = b_mcts_ovr.view(B_flat) if b_mcts_ovr is not None else None
-            use_sep_hard_norm = bool(args.hard_seed_separate_norm and args.hard_seed_prob > 0.0)
+            use_sep_hard_norm = bool(args.hard_seed_separate_norm and (args.hard_seed_prob > 0.0 or args.event_curric_prob > 0.0))
             if args.lethal_assist_prob > 0.0 or (mcts_roll_active_upd and f_mcts_ovr is not None) or use_sep_hard_norm:
                 non_ovr_b = f_lethal_ovr.eq(0)
                 if mcts_roll_active_upd and f_mcts_ovr is not None:
                     non_ovr_b = non_ovr_b & f_mcts_ovr.eq(0)
-                mf_b = f_is_prac.eq(0) & non_ovr_b & (f_was_hard.eq(0) if use_sep_hard_norm else True)
+                mf_b = f_is_prac.eq(0) & non_ovr_b & (f_non_fresh.eq(0) if use_sep_hard_norm else True)
                 mp_b = f_is_prac.ne(0) & non_ovr_b
                 mf_f = mf_b.float()
                 mp_f = mp_b.float()
@@ -1713,7 +1751,7 @@ def main() -> None:
                 non_ovr_h = f_lethal_ovr.eq(0)
                 if mcts_roll_active_upd and f_mcts_ovr is not None:
                     non_ovr_h = non_ovr_h & f_mcts_ovr.eq(0)
-                mh_b = f_is_prac.eq(0) & non_ovr_h & f_was_hard.ne(0)
+                mh_b = f_is_prac.eq(0) & non_ovr_h & f_non_fresh.ne(0)
                 mh_f = mh_b.float()
                 rh_m = raw_adv_full * mh_f
                 h_stats = torch.stack([rh_m.double().sum(), (rh_m * rh_m).double().sum(), mh_f.double().sum()])
@@ -1723,7 +1761,7 @@ def main() -> None:
                 if cnt_h >= 64.0:
                     mean_h = s1_h / cnt_h
                     inv_std_h = 1.0 / (math.sqrt(max(0.0, s2_h / cnt_h - mean_h * mean_h)) + 1e-8)
-                    f_adv = torch.where(f_is_prac.eq(0) & f_was_hard.ne(0), (raw_adv_full - mean_h) * inv_std_h, f_adv)
+                    f_adv = torch.where(f_is_prac.eq(0) & f_non_fresh.ne(0), (raw_adv_full - mean_h) * inv_std_h, f_adv)
             f_ret_w = gae_out_gpu["ret_win"].view(B_flat)
             f_ret_m = gae_out_gpu["ret_mile"].view(B_flat)
             f_ret_c = gae_out_gpu["ret_combat"].view(B_flat)
@@ -1732,6 +1770,7 @@ def main() -> None:
             leth_ovr_frac = float(info_np_lethal_ovr.mean()) if args.lethal_assist_prob > 0.0 else 0.0
             leth_fnd_frac = float(info_np_lethal_fnd.mean()) if args.lethal_assist_prob > 0.0 else 0.0
             hard_step_frac = float(info_np_was_hard.mean()) if args.hard_seed_prob > 0.0 else 0.0
+            evc_step_frac = float(info_np_was_evc.mean()) if args.event_curric_prob > 0.0 else 0.0
 
             should_log = (args.log_every_updates > 0 and upd % args.log_every_updates == 0) or upd == total_updates
             if rank == 0 and should_log:
@@ -1771,6 +1810,7 @@ def main() -> None:
                 b_lethal_ovr_cpu[t_step, s0:s1].copy_(info["lethal_overridden"])
                 b_lethal_fnd_cpu[t_step, s0:s1].copy_(info["lethal_found"])
                 b_was_hard_cpu[t_step, s0:s1].copy_(info["was_hard_seed"])
+                b_was_evc_cpu[t_step, s0:s1].copy_(info["was_event_curric"])
 
                 prac_dones = (info["dones"] == 1) & (info["was_practice"] == 1)
                 if prac_dones.any():
@@ -2013,17 +2053,19 @@ def main() -> None:
             f_prac_mask = b_was_prac_cpu.view(B_flat).ne(0)
             f_non_ovr = b_lethal_ovr_cpu.view(B_flat).eq(0)
             f_was_hard_cpu = b_was_hard_cpu.view(B_flat)
+            f_was_evc_cpu = b_was_evc_cpu.view(B_flat)
+            f_non_fresh_cpu = (f_was_hard_cpu.ne(0) | f_was_evc_cpu.ne(0)).to(torch.uint8)
             f_full_mask = (~f_prac_mask) & f_non_ovr
             f_prac_norm_mask = f_prac_mask & f_non_ovr
             raw_adv_full = (gae_out["adv_win"] + alpha_mile_now * gae_out["adv_mile"]).view(B_flat)
             raw_adv_prac = gae_out["adv_prac"].view(B_flat)
-            if args.hard_seed_separate_norm and args.hard_seed_prob > 0.0:
-                f_fresh_m = f_full_mask & f_was_hard_cpu.eq(0)
-                f_hard_m = f_full_mask & f_was_hard_cpu.ne(0)
+            if args.hard_seed_separate_norm and (args.hard_seed_prob > 0.0 or args.event_curric_prob > 0.0):
+                f_fresh_m = f_full_mask & f_non_fresh_cpu.eq(0)
+                f_hard_m = f_full_mask & f_non_fresh_cpu.ne(0)
                 norm_adv_fresh = normalize_masked_global(raw_adv_full, f_fresh_m, world, device)
                 if int(f_hard_m.sum().item()) >= 64:
                     norm_adv_hard = normalize_masked_global(raw_adv_full, f_hard_m, world, device)
-                    norm_adv_full = torch.where(f_was_hard_cpu.ne(0), norm_adv_hard, norm_adv_fresh)
+                    norm_adv_full = torch.where(f_non_fresh_cpu.ne(0), norm_adv_hard, norm_adv_fresh)
                 else:
                     norm_adv_full = norm_adv_fresh
             else:
@@ -2039,12 +2081,13 @@ def main() -> None:
             f_hp_m = hp_mask_cpu.view(B_flat).to(buf_dev, non_blocking=use_gpu_buf)
             f_is_prac = b_was_prac_cpu.view(B_flat).to(buf_dev, non_blocking=use_gpu_buf)
             f_lethal_ovr = b_lethal_ovr_cpu.view(B_flat).to(buf_dev, non_blocking=use_gpu_buf)
-            f_critic_mask_cpu = (1 - f_was_hard_cpu) if args.hard_seed_protect_critic else torch.ones_like(f_was_hard_cpu)
+            f_critic_mask_cpu = (1 - f_non_fresh_cpu) if args.hard_seed_protect_critic else torch.ones_like(f_non_fresh_cpu)
             f_critic_mask = f_critic_mask_cpu.to(buf_dev, non_blocking=use_gpu_buf)
             f_mcts_ovr = b_mcts_ovr.view(B_flat) if b_mcts_ovr is not None else None
             leth_ovr_frac = float(b_lethal_ovr_cpu.float().mean().item()) if args.lethal_assist_prob > 0.0 else 0.0
             leth_fnd_frac = float(b_lethal_fnd_cpu.float().mean().item()) if args.lethal_assist_prob > 0.0 else 0.0
             hard_step_frac = float(b_was_hard_cpu.float().mean().item()) if args.hard_seed_prob > 0.0 else 0.0
+            evc_step_frac = float(b_was_evc_cpu.float().mean().item()) if args.event_curric_prob > 0.0 else 0.0
 
         # ------------------------------------------------------------------
         # 2. Optional 1:1 Online MCTS Side-Stream Collection (wall-clock capped)
@@ -2427,6 +2470,16 @@ def main() -> None:
                 "hs_probe_wr": round(g_pwr, 5),
                 "hs_bnd_wr": round(g_bwr, 5),
             }
+        evc_str = ""
+        if should_log_upd and args.event_curric_prob > 0.0:
+            evc_vec = torch.tensor([float(evc_step_frac)], dtype=torch.float64, device=device)
+            if world > 1 and dist.is_initialized():
+                dist.all_reduce(evc_vec, op=dist.ReduceOp.SUM)
+            g_evc_frac = float(evc_vec.item()) / float(max(1, world))
+            evc_str = f" evc=(p={evc_now:.2f} frac={g_evc_frac*100:.1f}% eps={ev_eps_now:.2f})"
+            hs_log_dict["evc_prob"] = round(evc_now, 4)
+            hs_log_dict["evc_step_frac"] = round(g_evc_frac, 4)
+            hs_log_dict["evc_explore_eps"] = round(ev_eps_now, 4)
 
         if rank == 0 and should_log_upd:
             elapsed = time.perf_counter() - t_start
@@ -2473,7 +2526,7 @@ def main() -> None:
                 f"(roll={dt_roll:.2f}s opt={dt_opt:.2f}s vram={peak_gb:.1f}G B={eff_global_batch//1024}K) | "
                 f"WR={wr*100:.2f}% floor={fl:.1f} act={ac:.2f} | "
                 f"pg={pg_avg:.4f} vw={vw_avg:.4f} vm={vm_avg:.3f} vc={vc_avg:.3f} hp={hp_avg:.3f} evM={ev_mile:.3f} "
-                f"kl={kl_avg:.4f} clip={clip_avg*100:.1f}% entC={ent_c_avg:.3f} entM={ent_m_avg:.3f}{leth_str}{mcts_str}{hs_str} "
+                f"kl={kl_avg:.4f} clip={clip_avg*100:.1f}% entC={ent_c_avg:.3f} entM={ent_m_avg:.3f}{leth_str}{mcts_str}{hs_str}{evc_str} "
                 f"pWR={[round(float(x)*100, 1) for x in pool_wr]} lr={lr_now:.2e}",
                 flush=True,
             )

@@ -194,6 +194,7 @@ struct LoopSigV3 {
     int16_t  player_focus = 0;
     int16_t  osty_hp = 0;
     int16_t  osty_max_hp = 0;
+    int16_t  wuppy_hp = 0;
     int16_t  borrowed_time_pwr = 0;
     int16_t  consumable_buffs[LOOP_NUM_CONSUMABLE_BUFFS] = {};
     int32_t  sum_enemy_hp = 0;
@@ -297,6 +298,7 @@ inline LoopSigV3 make_loop_sig(const RunState& r) noexcept {
         sig.attacks_started_turn = p.attacks_started_turn;
         sig.osty_hp = p.osty_hp;
         sig.osty_max_hp = p.osty_max_hp;
+        sig.wuppy_hp = p.wuppy_hp;
         sig.borrowed_time_pwr = p.powers.get(PowerId::BORROWED_TIME_POWER);
         sig.stars = p.stars;
         sig.regent_turn_flags = p.regent_turn_flags;
@@ -367,6 +369,7 @@ inline bool is_verified_productive_loop(
     }
     if (cur.player_focus < prev.player_focus) return false;
     if (cur.osty_alive != prev.osty_alive || cur.osty_hp < prev.osty_hp || cur.osty_max_hp < prev.osty_max_hp) return false;
+    if (cur.wuppy_hp < prev.wuppy_hp) return false;
     if (cur.osty_attacks_turn < prev.osty_attacks_turn) return false;
     if (cur.borrowed_time_pwr > prev.borrowed_time_pwr) return false; // Escalating BorrowedTime cost breaks loop!
     if (cur.necro_turn_flags != prev.necro_turn_flags) return false;   // No 1-time Doom/Osty turn flag transition
@@ -1096,6 +1099,7 @@ inline void build_turn_beam_for_env(
                                    std::max<int32_t>(0, static_cast<int32_t>(cs.player.powers.get(PowerId::STRETCH_POWER))) * 2 +
                                    std::max<int32_t>(0, static_cast<int32_t>(cs.player.powers.get(PowerId::EXTRA_TURN_POWER))) * 75 +
                                    (cs.player.osty_alive ? (static_cast<int32_t>(cs.player.osty_hp) * 2) : 0) +
+                                   static_cast<int32_t>(cs.player.wuppy_hp) * 3 +
                                    regent_stack + defect_stack;
         return edmg * 3 + static_cast<int32_t>(cs.player.block) * 2 + pw_gain * 18 + debuff_val + fool_stack - hpl * 5;
     };

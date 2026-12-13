@@ -857,6 +857,9 @@ struct PlayerState {
     int16_t  osty_hp = 0;                 // Current Osty HP (0 if missing/dead)
     int16_t  osty_max_hp = 0;             // Current Osty Max HP (reset to summon amt on revive!)
     uint8_t  osty_alive = 0;              // 1 if Osty is currently alive
+    // Wuppy (WuppyInTrouble event pet relic): persistent HP across combats, absorbs powered attacks PRE-BLOCK!
+    int16_t  wuppy_hp = 0;                // Current Wuppy HP (0 if unowned or dead)
+    int16_t  wuppy_max_hp = 0;            // Wuppy Max HP (60=HelpImmediately, 30=BeCautious, 0=unowned)
     uint8_t  osty_ever_summoned = 0;      // 1 if Osty has been summoned at least once this combat
     uint8_t  osty_attacks_turn = 0;       // Osty attacks completed this turn (Rattle hits = 1 + osty_attacks_turn)
     uint8_t  necro_turn_flags = 0;        // NecroTurnFlags bitmask (DoomApplied / OstyAttacked this turn)

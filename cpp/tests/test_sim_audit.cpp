@@ -51,7 +51,7 @@ static void test_bug1_event_no_sl() {
         {BIOME_GLORY,      32, 1, 0, 0}, // RoundTeaParty
         {BIOME_OVERGROWTH, 37, 0, 7, 0}, // DollRoom (Random Doll relic)
         {BIOME_OVERGROWTH, 39, 0, 0, 0}, // RanwidTheElder (100g -> unknown relic)
-        {BIOME_OVERGROWTH, 39, 2, 0, 1}, // RanwidTheElder (trade 1 relic -> 2 unknown relics)
+        {BIOME_OVERGROWTH, 39, 2, 0, 0}, // RanwidTheElder (trade 1 relic -> 2 direct mandatory unknown relics per sts2.dll)
         {BIOME_OVERGROWTH, 47, 1, 0, 0}, // ThisOrThat
         {BIOME_OVERGROWTH, 48, 0, 2, 0}, // WelcomeToWongos (100g -> unknown Common relic)
     };

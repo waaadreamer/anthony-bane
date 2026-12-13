@@ -231,6 +231,8 @@ STS2_API E2Ev3VectorEnv* e2e_v3_vec_create(
     v->env_run_seed.assign(n, 0);
     v->env_seed_tier.assign(n, 0);
     v->step_was_hard_seed.assign(n, 0);
+    v->env_event_curric_bucket.assign(n, 0);
+    v->step_was_event_curric.assign(n, 0);
     v->step_completed.resize(n);
     v->step_has_completed.assign(n, 0);
     v->step_done_seed.assign(n, 0);
@@ -297,6 +299,8 @@ STS2_API void e2e_v3_vec_set_character(E2Ev3VectorEnv* v, int32_t character_mode
             v->env_run_seed[i] = rseed;
             v->env_seed_tier[i] = 0;
             v->step_was_hard_seed[i] = 0;
+            v->env_event_curric_bucket[i] = 0;
+            v->step_was_event_curric[i] = 0;
             run_reset(v->envs[i], rseed, v->ascension, v->warmup_inject_prob, resolve_env_character(v->character_mode, rseed), v->enable_allow_cross_class != 0);
             maybe_apply_card_bans(*v, v->envs[i], rseed, z_new);
             v->practice_pool_id[i] = -1;
@@ -394,7 +398,17 @@ STS2_API void e2e_v3_vec_reset_all(E2Ev3VectorEnv* v, uint64_t base_seed) {
             v->env_run_seed[i] = rseed;
             v->env_seed_tier[i] = 0;
             v->step_was_hard_seed[i] = 0;
-            run_reset(v->envs[i], rseed, v->ascension, v->warmup_inject_prob, resolve_env_character(v->character_mode, rseed), v->enable_allow_cross_class != 0);
+            uint8_t new_evc = 0;
+            if (v->event_curric_prob > 0.0f) {
+                uint64_t evc_tmp = rseed ^ 0x517CC1B727220A95ULL;
+                const double uevc = static_cast<double>(Rng::splitmix64(evc_tmp) >> 11) * (1.0 / 9007199254740992.0);
+                if (uevc < static_cast<double>(v->event_curric_prob)) {
+                    new_evc = static_cast<uint8_t>(1 + (Rng::splitmix64(evc_tmp) % 4ULL));
+                }
+            }
+            v->env_event_curric_bucket[i] = new_evc;
+            v->step_was_event_curric[i] = 0;
+            run_reset(v->envs[i], rseed, v->ascension, v->warmup_inject_prob, resolve_env_character(v->character_mode, rseed), v->enable_allow_cross_class != 0, new_evc);
             maybe_apply_card_bans(*v, v->envs[i], rseed, z_new);
             v->practice_pool_id[i] = -1;
             v->practice_from_event[i] = 0;
@@ -516,9 +530,11 @@ STS2_API void e2e_v3_vec_step_batch(
             const uint8_t prev_phase = r.phase;
             const uint8_t prev_prac  = r.is_combat_practice;
             const uint8_t prev_tier  = v->env_seed_tier[i];
+            const uint8_t prev_evc   = v->env_event_curric_bucket[i];
             const uint8_t prev_room_type = r.current_room_type;
             const int8_t  cur_pool   = v->practice_pool_id[i];
             v->step_was_hard_seed[i] = (!prev_prac && prev_tier > 0) ? 1 : 0;
+            v->step_was_event_curric[i] = (!prev_prac && prev_evc > 0) ? 1 : 0;
 
             // v3.2 Online Card Offer/Pick tracking on real Full-Run card rewards
             if (!prev_prac && prev_phase == PHASE_CARD_REWARD && r.num_card_offers > 0 && !r.done) {
@@ -557,7 +573,7 @@ STS2_API void e2e_v3_vec_step_batch(
             v->last_lethal_overridden[i] = l_ovr;
 
             RunState pre_cand;
-            const bool may_enter_combat = (!prev_prac && (prev_phase == PHASE_MAP || prev_phase == PHASE_EVENT));
+            const bool may_enter_combat = (!prev_prac && (prev_phase == PHASE_MAP || prev_phase == PHASE_EVENT || prev_phase == PHASE_SHOP));
             if (may_enter_combat) {
                 pre_cand = r;
             }
@@ -576,7 +592,7 @@ STS2_API void e2e_v3_vec_step_batch(
             }
 
             if (may_enter_combat && r.phase == PHASE_COMBAT && !r.done) {
-                if (prev_phase == PHASE_EVENT) {
+                if (prev_phase == PHASE_EVENT || prev_phase == PHASE_SHOP) {
                     // Preserve post-event-cost pre-combat HP/MaxHP/Gold/Potions/Deck (r.* reflects exact state before Turn 1)
                     pre_cand.hp = r.hp;
                     pre_cand.max_hp = r.max_hp;
@@ -719,7 +735,7 @@ STS2_API void e2e_v3_vec_step_batch(
                 }
                 rec.deck_len = dlen;
                 v->step_has_completed[i] = 1;
-                if (v->env_run_seed[i] != 0) {
+                if (v->env_run_seed[i] != 0 && prev_evc == 0) {
                     v->step_done_seed[i] = v->env_run_seed[i];
                     v->step_done_tier[i] = prev_tier;
                     v->step_done_won[i]  = r.won ? 1 : 0;
@@ -745,6 +761,7 @@ STS2_API void e2e_v3_vec_step_batch(
                         if (u2 <= acc) break;
                     }
                     v->env_seed_tier[i] = 0;
+                    v->env_event_curric_bucket[i] = 0;
                     spawn_from_pool_v3(*v, i, chosen_p, sd);
                 } else {
                     uint64_t run_sd = sd;
@@ -778,10 +795,19 @@ STS2_API void e2e_v3_vec_step_batch(
                         }
                     }
                     const uint8_t z_new = sample_domino_z_v32(*v, sd);
+                    uint8_t new_evc = 0;
+                    if (new_tier == 0 && v->event_curric_prob > 0.0f) {
+                        uint64_t evc_tmp = sd ^ 0x517CC1B727220A95ULL;
+                        const double uevc = static_cast<double>(Rng::splitmix64(evc_tmp) >> 11) * (1.0 / 9007199254740992.0);
+                        if (uevc < static_cast<double>(v->event_curric_prob)) {
+                            new_evc = static_cast<uint8_t>(1 + (Rng::splitmix64(evc_tmp) % 4ULL));
+                        }
+                    }
                     v->env_z[i] = z_new;
                     v->env_run_seed[i] = run_sd;
                     v->env_seed_tier[i] = new_tier;
-                    run_reset(r, run_sd, v->ascension, v->warmup_inject_prob, resolve_env_character(v->character_mode, run_sd), v->enable_allow_cross_class != 0);
+                    v->env_event_curric_bucket[i] = new_evc;
+                    run_reset(r, run_sd, v->ascension, v->warmup_inject_prob, resolve_env_character(v->character_mode, run_sd), v->enable_allow_cross_class != 0, new_evc);
                     maybe_apply_card_bans(*v, r, sd, z_new);
                     v->practice_pool_id[i] = -1;
                     v->practice_from_event[i] = 0;
@@ -1140,6 +1166,16 @@ STS2_API void e2e_v3_vec_set_hard_seed_v4(
 STS2_API void e2e_v3_vec_get_last_hard_seed_flags(const E2Ev3VectorEnv* v, uint8_t* out_was_hard) {
     if (!v || !out_was_hard) return;
     std::memcpy(out_was_hard, v->step_was_hard_seed.data(), v->step_was_hard_seed.size());
+}
+
+STS2_API void e2e_v3_vec_set_event_curric(E2Ev3VectorEnv* v, float prob) {
+    if (!v) return;
+    v->event_curric_prob = std::clamp(prob, 0.0f, 1.0f);
+}
+
+STS2_API void e2e_v3_vec_get_last_event_curric_flags(const E2Ev3VectorEnv* v, uint8_t* out_was_evc) {
+    if (!v || !out_was_evc) return;
+    std::memcpy(out_was_evc, v->step_was_event_curric.data(), v->step_was_event_curric.size());
 }
 
 STS2_API void e2e_v3_vec_get_hard_seed_stats(const E2Ev3VectorEnv* v, int64_t* out_stats_8) {

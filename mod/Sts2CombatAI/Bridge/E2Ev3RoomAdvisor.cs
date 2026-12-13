@@ -1051,29 +1051,16 @@ public static unsafe partial class E2Ev3ModAdvisor
             }
         }
 
-        // If holding FoulPotion and all 6 relics still stocked, evaluate Event id=57 Fight vs Browse first!
+        // Exact v0.115.0 FakeMerchant: ALWAYS evaluate inside PHASE_SHOP (in_fake_shop=1);
+        // when holding FoulPotion, obs_encoder emits ACT_EXT_FAKE_MERCHANT_FIGHT (414) directly alongside Fake Relic purchases!
         int foulSlot = -1;
         PotionModel? foulPot = null;
         for (int sl = 0; sl < me.PotionSlots.Count; sl++)
             if (me.PotionSlots[sl] is FoulPotion fp) { foulSlot = sl; foulPot = fp; break; }
-        if (foulSlot >= 0 && slot == 6)
+        if (foulSlot >= 0)
         {
-            LiveRunSyncState rEv = default;
-            FillRunBase(s, me, ref rEv, 6);
-            rEv.cur_event_id = 57;
-            rEv.num_event_opts = 2;
-            rEv.ev_enabled[0] = 1; rEv.ev_effect_kind[0] = 10; rEv.ev_relic_ids[0] = 89; rEv.ev_param[0] = 6;
-            rEv.ev_enabled[1] = 1; rEv.ev_effect_kind[1] = 1; rEv.ev_param[1] = 0;
-            SyncLiveRun(_rsPtr, s, me, ref rEv, IntPtr.Zero, IntPtr.Zero);
-            e2e_v2_eval_run_state(_rsPtr, _net, out int bestEv, out _, out int ncEv, _candActs, _candSem, _candProbs, _candLogits, out float vwEv, out _, out _);
-            if (bestEv == 119)
-            {
-                float pFight = 0.5f;
-                for (int k = 0; k < Math.Min(ncEv, 64); k++) if (_candActs[k] == 119) pFight = _candProbs[k];
-                string fpName = E2Ev3Loc.PotionName(foulPot, foulSlot);
-                return new AdviceResult(E2Ev3Loc.T("假商人开战", "Fake Merchant Fight"), vwEv, E2Ev3Loc.T($"推荐: 向假商人扔 {fpName} 开战! ({pFight:P0}) | 胜率={vwEv:P1}", $"Throw {fpName} to Fight! ({pFight:P0}) | Win={vwEv:P1}"),
-                    new List<RankedOption> { new(E2Ev3Loc.T($"扔 {fpName} 开战 (槽{foulSlot + 1})", $"Throw {fpName} to Fight (Slot {foulSlot + 1})"), 10f, pFight, EnvActId: 400 + foulSlot, PotionSlot: foulSlot) });
-            }
+            string fpName = E2Ev3Loc.PotionName(foulPot, foulSlot);
+            actLabels[414] = (E2Ev3Loc.T($"扔 {fpName} 开战 (槽{foulSlot + 1})", $"Throw {fpName} to Fight (Slot {foulSlot + 1})"), null);
         }
 
         LiveRunSyncState r = default;
@@ -1087,7 +1074,12 @@ public static unsafe partial class E2Ev3ModAdvisor
         {
             int act = _candActs[k];
             if (actLabels.TryGetValue(act, out var info))
-                ranked.Add(new RankedOption(info.label, _candLogits[k], _candProbs[k], EnvActId: act, IsSkipOrDone: act == 141, ShopEntry: info.entry));
+            {
+                if (act == 414 && foulSlot >= 0)
+                    ranked.Add(new RankedOption(info.label, _candLogits[k], _candProbs[k], EnvActId: 400 + foulSlot, PotionSlot: foulSlot));
+                else
+                    ranked.Add(new RankedOption(info.label, _candLogits[k], _candProbs[k], EnvActId: act, IsSkipOrDone: act == 141, ShopEntry: info.entry));
+            }
         }
         ranked.Sort((a, b) => b.Score.CompareTo(a.Score));
         string topDesc = ranked.Count > 0 ? $"{ranked[0].Label} ({ranked[0].Prob:P0})" : E2Ev3Loc.T("离开假商店", "Leave Fake Shop");
@@ -1126,6 +1118,7 @@ public static unsafe partial class E2Ev3ModAdvisor
                 else if (nm.Contains("KINDLE")) actLabels[125] = (E2Ev3Loc.RestOptionName(opt, "点亮南瓜灯", "Kindle"), opt);
                 else if (nm.Contains("CLONE")) actLabels[126] = (E2Ev3Loc.RestOptionName(opt, "克隆卡牌", "Clone"), opt);
                 else if (nm.Contains("HATCH")) actLabels[410] = (E2Ev3Loc.RestOptionName(opt, "孵化鸟蛋", "Hatch"), opt);
+                else if (nm.Contains("RESTORE")) actLabels[413] = (E2Ev3Loc.RestOptionName(opt, "恢复 Wuppy", "Restore Wuppy"), opt);
             }
         }
         bool hasEnabledAction = actLabels.Count > 0;
@@ -1145,6 +1138,7 @@ public static unsafe partial class E2Ev3ModAdvisor
             if (!actLabels.ContainsKey(125)) usedMask |= 32;
             if (!actLabels.ContainsKey(126)) usedMask |= 64;
             if (!actLabels.ContainsKey(410)) usedMask |= 128;
+            if (!actLabels.ContainsKey(413)) r.rest_used_mask |= 0x4000; // bit14 = Restore Wuppy used
             if (proceedEnabled && usedMask == 0) usedMask = 32;
             if (usedMask != 0) r.rest_used_mask = (r.rest_used_mask & ~0xFF) | (usedMask & 0xFF);
         }
@@ -1501,7 +1495,7 @@ public static unsafe partial class E2Ev3ModAdvisor
                     handledSpecialEv = true;
                 }
                 else if (r.cur_event_id == 38 && (r.ev_relic_ids[i] > 0 || tk.Contains("TAKE")))
-                { r.ev_effect_kind[i] = 2; if (r.ev_curse_ids[i] == 0) r.ev_curse_ids[i] = 334; r.ev_param[i] = 1; handledSpecialEv = true; }
+                { r.ev_effect_kind[i] = 2; r.ev_curse_ids[i] = 0; r.ev_param[i] = 1; handledSpecialEv = true; }
                 else if (r.cur_event_id == 39 && tk.Contains("POTION"))
                 { r.ev_effect_kind[i] = 14; r.ev_param[i] = 1; handledSpecialEv = true; }
                 else if (r.cur_event_id == 40)
@@ -1666,27 +1660,29 @@ public static unsafe partial class E2Ev3ModAdvisor
                 }
                 else if (r.cur_event_id == 21)
                 {
-                    // Exact parity with run_engine.hpp case 21 (WuppyInTrouble): trained as STAT_TRADE / GAIN_POTION (no catalog Wuppy relic)
-                    r.ev_relic_ids[i] = 0;
+                    // Exact parity with run_engine.hpp case 21 (v0.115.0 WuppyInTrouble): HelpImmediately (Wuppy 60HP + Injury) vs BeCautious (-5% HP + Wuppy 30HP) vs Ignore (OOC potion)
                     if (tk.Contains("HELP_IMMEDIATELY"))
                     {
-                        r.ev_effect_kind[i] = 1;
+                        r.ev_effect_kind[i] = 2; // EVFX_GAIN_RELIC
+                        r.ev_relic_ids[i] = E2Ev3Ids.Relics.GetValueOrDefault("WUPPY", 315);
                         r.ev_hp_delta[i] = 0;
-                        r.ev_max_hp_delta[i] = 6;
+                        r.ev_max_hp_delta[i] = 0;
                         r.ev_curse_ids[i] = E2Ev3Ids.Cards.GetValueOrDefault("INJURY", 334);
-                        r.ev_param[i] = 0;
+                        r.ev_param[i] = 60;
                     }
                     else if (tk.Contains("BE_CAUTIOUS"))
                     {
-                        r.ev_effect_kind[i] = 1;
-                        r.ev_hp_delta[i] = -Math.Max(1, me.Creature.CurrentHp / 20);
-                        r.ev_max_hp_delta[i] = 4;
+                        r.ev_effect_kind[i] = 2; // EVFX_GAIN_RELIC
+                        r.ev_relic_ids[i] = E2Ev3Ids.Relics.GetValueOrDefault("WUPPY", 315);
+                        r.ev_hp_delta[i] = -(me.Creature.CurrentHp / 20);
+                        r.ev_max_hp_delta[i] = 0;
                         r.ev_curse_ids[i] = 0;
-                        r.ev_param[i] = 0;
+                        r.ev_param[i] = 30;
                     }
                     else
                     {
                         r.ev_effect_kind[i] = 9; // EVFX_GAIN_POTION
+                        r.ev_relic_ids[i] = 0;
                         r.ev_hp_delta[i] = 0;
                         r.ev_max_hp_delta[i] = 0;
                         r.ev_param[i] = 1;
@@ -1803,16 +1799,16 @@ public static unsafe partial class E2Ev3ModAdvisor
                     }
                     handledSpecialEv = true;
                 }
-                else if (r.cur_event_id == 61)
+                else if (r.cur_event_id == 62)
                 {
-                    // Exact parity with run_engine.hpp case 61 & obs_encoder.hpp is_colorful_phil (ColorfulPhilosophers):
+                    // Exact parity with run_engine.hpp case 62 & obs_encoder.hpp is_colorful_phil (v0.115.0 ColorfulPhilosophers):
                     // effect_kind=EVFX_STAT_TRADE(1), param=char_id(0..5), sub_param=11 (inferred in live_sync_c_api.cpp).
                     // sts2.dll TextKey = "COLORFUL_PHILOSOPHERS.pages.INITIAL.options." + CardPoolModel.EnergyColorName.ToUpperInvariant()
                     int cpChar = -1;
                     if (tk.Contains("IRONCLAD") || plainUp.Contains("IRONCLAD")) cpChar = 0;
                     else if (tk.Contains("SILENT") || plainUp.Contains("SILENT")) cpChar = 1;
                     else if (tk.Contains("FOOL") || plainUp.Contains("FOOL")) cpChar = 2;
-                    else if (tk.Contains("NECROBINDER") || plainUp.Contains("NECROBINDER")) cpChar = 3;
+                    else if (tk.Contains("NECRO") || plainUp.Contains("NECRO")) cpChar = 3;
                     else if (tk.Contains("REGENT") || plainUp.Contains("REGENT")) cpChar = 4;
                     else if (tk.Contains("DEFECT") || plainUp.Contains("DEFECT")) cpChar = 5;
                     if (cpChar < 0) cpChar = Math.Clamp(i, 0, 5);

@@ -1096,8 +1096,15 @@ STS2_API void e2e_v2_sync_live_run(
     }
     r->shop.remove_used_here = d->shop_remove_used_here ? 1 : 0;
 
-    r->rest_used_mask = static_cast<uint8_t>(d->rest_used_mask & 0xFF);
+    r->rest_used_mask = static_cast<uint16_t>(d->rest_used_mask & 0xFF);
     if (d->rest_used_mask & 0x100) r->pumpkin_candle_left = static_cast<uint8_t>((d->rest_used_mask >> 9) & 0x1F);
+    if (d->rest_used_mask & 0x4000) r->rest_used_mask |= 256u; // Restore Wuppy used
+    r->wuppy_hp = static_cast<int16_t>((d->rest_used_mask >> 15) & 0xFF);
+    r->wuppy_max_hp = static_cast<int16_t>((d->rest_used_mask >> 23) & 0xFF);
+    r->combat.player.wuppy_hp = r->wuppy_hp;
+    r->combat.player.wuppy_max_hp = r->wuppy_max_hp;
+    r->orobas_sea_glass_char = 255;
+    r->event_give_pot_slot = 255;
 
     r->cur_event_id = static_cast<uint8_t>(std::clamp<int32_t>(d->cur_event_id, 0, 255));
     r->num_event_opts = static_cast<uint8_t>(std::clamp<int32_t>(d->num_event_opts, 0, MAX_EVENT_OPTS));
@@ -1112,6 +1119,7 @@ STS2_API void e2e_v2_sync_live_run(
             case 35: return (fx == EVFX_GAIN_CARD && cid == CardId::NONE) ? static_cast<uint8_t>(EVRC_CARD_REWARD) : 0;
             case 36: return (fx == EVFX_GAIN_CARD && cid == CardId::NONE) ? ((hp_d < 0) ? static_cast<uint8_t>(EVRC_COLORLESS_REWARD) : static_cast<uint8_t>(EVRC_CARD_REWARD_4)) : 0;
             case 37: if (fx == EVFX_GAIN_RELIC && rcat == 0xFFFF) return 7; if (fx == EVFX_STAT_TRADE) return 3; return 0;
+            case 38: return (opt_i == 0 && fx == EVFX_GAIN_RELIC) ? 12 : 0; // MuseumOfTorture unknown random curse
             case 40: return (fx == EVFX_GAIN_CARD && cid == CardId::NONE) ? static_cast<uint8_t>(EVRC_COMMON_REWARD) : 0;
             case 42: return (fx == EVFX_STAT_TRADE) ? 2 : 0;
             case 45: return (fx == EVFX_STAT_TRADE && gold_d == 0) ? 4 : 0;
@@ -1124,9 +1132,8 @@ STS2_API void e2e_v2_sync_live_run(
             case 51: return (fx == EVFX_GAIN_POTION) ? ((opt_i == 0) ? 1 : 2) : 0;
             case 53: return (fx == EVFX_GAIN_CARD && cid == CardId::NONE) ? static_cast<uint8_t>(EVRC_RARE_REWARD) : 0;
             case 56: return (fx == EVFX_STAT_TRADE) ? 8 : 0;
-            case 57: return (fx == EVFX_STAT_TRADE) ? 9 : 0;
             case 59: return (fx == EVFX_STAT_TRADE) ? 10 : 0;
-            case 61: return (fx == EVFX_STAT_TRADE) ? 11 : 0; // ColorfulPhilosophers -> obs_encoder is_colorful_phil
+            case 62: return (fx == EVFX_STAT_TRADE) ? 11 : 0; // ColorfulPhilosophers -> obs_encoder is_colorful_phil
             default: return 0;
         }
     };
@@ -1146,6 +1153,16 @@ STS2_API void e2e_v2_sync_live_run(
             d->ev_effect_kind[i], hp_d, static_cast<int16_t>(d->ev_max_hp_delta[i]), g_d,
             rcat, c_id, cur_id, d->ev_ench_id[i], eff_ench_amt, d->ev_param[i], sp
         };
+        // Sync Orobas pre-rolled SeaGlass off-class char & Ranwid/StoneOfAllTime sacrificed potion slot for v0.115.0 obs parity!
+        if (r->phase == PHASE_ANCIENT && r->cur_event_id == 101 && rcat == kCatIdx_SEA_GLASS && d->ev_param[i] < 6) {
+            r->allow_cross_class = 1;
+            r->orobas_sea_glass_char = d->ev_param[i];
+        }
+        if (r->phase == PHASE_EVENT && (r->cur_event_id == 39 || r->cur_event_id == 43) &&
+            d->ev_effect_kind[i] == EVFX_LIFT_POTION && d->ev_ench_amt[i] < MAX_POTIONS &&
+            r->potions[d->ev_ench_amt[i]] != PotionId::NONE) {
+            r->event_give_pot_slot = d->ev_ench_amt[i];
+        }
     }
 
     r->offered_relic_cat = (d->offered_relic_id > 0 && d->offered_relic_id <= NUM_RELICS)
@@ -1737,8 +1754,10 @@ STS2_API int32_t e2e_v2_eval_run_state(
                     }
                     return false;
                 case PHASE_CARD_REWARD:
-                    if (act >= E2E_ACT_OPT_START && act < E2E_ACT_OPT_START + r->num_card_offers)
+                    if (act >= E2E_ACT_OPT_START && act < E2E_ACT_OPT_START + std::min<int>(4, r->num_card_offers))
                         return !is_supported(r->card_offers[act - E2E_ACT_OPT_START].id);
+                    if (act >= ACT_EXT_CARD_TAKE_START && act < ACT_EXT_CARD_TAKE_START + r->num_card_offers)
+                        return !is_supported(r->card_offers[act - ACT_EXT_CARD_TAKE_START].id);
                     return false;
                 case PHASE_SHOP:
                     if (r->in_fake_shop) {

@@ -101,6 +101,12 @@ def bind_e2e_v3_api(lib: ctypes.CDLL) -> None:
     if hasattr(lib, "e2e_v3_vec_get_last_hard_seed_flags"):
         lib.e2e_v3_vec_get_last_hard_seed_flags.argtypes = [vp, u8_p]
         lib.e2e_v3_vec_get_last_hard_seed_flags.restype = None
+    if hasattr(lib, "e2e_v3_vec_set_event_curric"):
+        lib.e2e_v3_vec_set_event_curric.argtypes = [vp, f32]
+        lib.e2e_v3_vec_set_event_curric.restype = None
+    if hasattr(lib, "e2e_v3_vec_get_last_event_curric_flags"):
+        lib.e2e_v3_vec_get_last_event_curric_flags.argtypes = [vp, u8_p]
+        lib.e2e_v3_vec_get_last_event_curric_flags.restype = None
     if hasattr(lib, "e2e_v3_vec_get_hard_seed_stats"):
         lib.e2e_v3_vec_get_hard_seed_stats.argtypes = [vp, ctypes.POINTER(ctypes.c_int64)]
         lib.e2e_v3_vec_get_hard_seed_stats.restype = None
@@ -378,6 +384,7 @@ class E2Ev3VectorEnv:
             ("lethal_overridden", (self.n_envs,), torch.uint8),
             ("lethal_found", (self.n_envs,), torch.uint8),
             ("was_hard_seed", (self.n_envs,), torch.uint8),
+            ("was_event_curric", (self.n_envs,), torch.uint8),
         ]
         self._info_slab_specs: list[tuple[str, int, int, tuple[int, ...], torch.dtype]] = []
         info_byte_off = 0
@@ -413,8 +420,10 @@ class E2Ev3VectorEnv:
         self.lethal_overridden = info_views["lethal_overridden"]
         self.lethal_found = info_views["lethal_found"]
         self.was_hard_seed = info_views["was_hard_seed"]
+        self.was_event_curric = info_views["was_event_curric"]
         self._lethal_enabled = False
         self._hard_seed_ever_enabled = False
+        self._event_curric_ever_enabled = False
 
         # Zero-copy NumPy views for fast hot-loop checks & single-memcpy info capture
         self.info_slab_np = self.info_slab.numpy()
@@ -512,6 +521,7 @@ class E2Ev3VectorEnv:
         self._p_l_ovr = ptr(self.lethal_overridden, u8_p)
         self._p_l_fnd = ptr(self.lethal_found, u8_p)
         self._p_was_hard = ptr(self.was_hard_seed, u8_p)
+        self._p_was_evc = ptr(self.was_event_curric, u8_p)
         self.env_z = alloc((self.n_envs,), torch.uint8)
         self.env_z_np = self.env_z.numpy()
         self._p_env_z = ptr(self.env_z, u8_p)
@@ -633,6 +643,8 @@ class E2Ev3VectorEnv:
             self.lib.e2e_v3_vec_get_last_lethal_flags(self._vec, self._p_l_ovr, self._p_l_fnd)
         if self._hard_seed_ever_enabled and hasattr(self.lib, "e2e_v3_vec_get_last_hard_seed_flags"):
             self.lib.e2e_v3_vec_get_last_hard_seed_flags(self._vec, self._p_was_hard)
+        if self._event_curric_ever_enabled and hasattr(self.lib, "e2e_v3_vec_get_last_event_curric_flags"):
+            self.lib.e2e_v3_vec_get_last_event_curric_flags(self._vec, self._p_was_evc)
         if self._domino_enabled and hasattr(self.lib, "e2e_v3_vec_get_env_z"):
             self.lib.e2e_v3_vec_get_env_z(self._vec, self._p_env_z)
 
@@ -770,6 +782,16 @@ class E2Ev3VectorEnv:
             return
         self.lib.e2e_v3_vec_set_hard_seed(self._vec, float(prob), int(max_retries))
 
+    def set_event_curric(self, prob: float) -> None:
+        p = float(prob)
+        if p > 0.0:
+            self._event_curric_ever_enabled = True
+        if not hasattr(self.lib, "e2e_v3_vec_set_event_curric"):
+            if p > 0.0:
+                raise RuntimeError("Loaded libsts2_env does not export e2e_v3_vec_set_event_curric")
+            return
+        self.lib.e2e_v3_vec_set_event_curric(self._vec, p)
+
     def get_hard_seed_stats(self) -> dict[str, int]:
         arr = np.zeros((8,), dtype=np.int64)
         if hasattr(self.lib, "e2e_v3_vec_get_hard_seed_stats"):
@@ -906,6 +928,8 @@ class E2Ev3VectorEnv:
             self.lib.e2e_v3_vec_get_last_lethal_flags(self._vec, self._p_l_ovr, self._p_l_fnd)
         if self._hard_seed_ever_enabled and hasattr(self.lib, "e2e_v3_vec_get_last_hard_seed_flags"):
             self.lib.e2e_v3_vec_get_last_hard_seed_flags(self._vec, self._p_was_hard)
+        if self._event_curric_ever_enabled and hasattr(self.lib, "e2e_v3_vec_get_last_event_curric_flags"):
+            self.lib.e2e_v3_vec_get_last_event_curric_flags(self._vec, self._p_was_evc)
         if self._domino_enabled and hasattr(self.lib, "e2e_v3_vec_get_env_z"):
             self.lib.e2e_v3_vec_get_env_z(self._vec, self._p_env_z)
         info = {
@@ -926,6 +950,7 @@ class E2Ev3VectorEnv:
             "lethal_overridden": self.lethal_overridden,
             "lethal_found": self.lethal_found,
             "was_hard_seed": self.was_hard_seed,
+            "was_event_curric": self.was_event_curric,
         }
         return self.obs_dict(), info
 

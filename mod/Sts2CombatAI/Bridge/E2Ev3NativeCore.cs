@@ -513,7 +513,7 @@ public static unsafe partial class E2Ev3ModAdvisor
         ["POTION_COURIER"] = 51, ["PUNCH_OFF"] = 52, ["WATERFALL_OF_OBVIOUS_SECRETS"] = 53,
         ["THE_FUTURE_OF_POTIONS"] = 54, ["BATTLEWORN_DUMMY"] = 55, ["CRYSTAL_SPHERE"] = 56,
         ["FAKE_MERCHANT"] = 57, ["THE_LANTERN_KEY"] = 58, ["WAR_HISTORIAN_REPY"] = 59,
-        ["THERMAE_NONUPEIPE"] = 60, ["COLORFUL_PHILOSOPHERS"] = 61,
+        ["THERMAE_NONUPEIPE"] = 60, ["COLORFUL_PHILOSOPHERS"] = 62,
         ["NEOW"] = 100, ["OROBAS"] = 101, ["PAEL"] = 102, ["TEZCATARA"] = 103,
         ["NONUPEIPE"] = 104, ["TANX"] = 105, ["VAKUU"] = 106, ["DARV"] = 107,
     };
@@ -1909,6 +1909,7 @@ public static unsafe partial class E2Ev3ModAdvisor
         int nr = 0;
         int extraBaseMaxE = 0;
         int pumpkinLeft = 0;
+        int wuppyHp = 0, wuppyMaxHp = 0;
         foreach (var rel in me.Relics)
         {
             if (rel.IsMelted) continue;
@@ -1925,6 +1926,11 @@ public static unsafe partial class E2Ev3ModAdvisor
             else if (e == "VENERABLE_TEA_SET" && rel.Status == MegaCrit.Sts2.Core.Entities.Relics.RelicStatus.Active) r.tea_set_ready = 1;
             else if (e == "PUMPKIN_CANDLE" && !rel.IsUsedUp && rel.Status != MegaCrit.Sts2.Core.Entities.Relics.RelicStatus.Disabled)
                 pumpkinLeft = Math.Clamp(rel.DisplayAmount, 0, 31);
+            else if (e == "WUPPY" && rel is MegaCrit.Sts2.Core.Models.Relics.Wuppy wRel)
+            {
+                wuppyHp = Math.Clamp(wRel.CurrentHp, 0, 255);
+                wuppyMaxHp = Math.Clamp(wRel.MaxHp, 0, 255);
+            }
             if (E2Ev3Ids.CombatRelicLo.TryGetValue(e, out ulong lo)) r.combat_relic_lo |= lo;
             if (E2Ev3Ids.CombatRelicHi.TryGetValue(e, out ulong hi)) r.combat_relic_hi |= hi;
             if (E2Ev3Ids.MacroRelic.TryGetValue(e, out ulong mr)) r.macro_relic_mask |= mr;
@@ -1936,8 +1942,8 @@ public static unsafe partial class E2Ev3ModAdvisor
         }
         r.num_relics = nr;
         r.base_max_energy = Math.Clamp(me.MaxEnergy + extraBaseMaxE, 1, 8);
-        // Pack pumpkin_candle_left into upper bits of rest_used_mask (Round-6 mcts_c_api.cpp: bit8=valid, bits9..13=count)!
-        r.rest_used_mask = 0x100 | ((pumpkinLeft & 0x1F) << 9);
+        // Pack pumpkin_candle_left (bit8=valid, bits9..13=count) + Wuppy HP/MaxHP (bits15..22, bits23..30) into rest_used_mask (0 ABI change!)
+        r.rest_used_mask = 0x100 | ((pumpkinLeft & 0x1F) << 9) | ((wuppyHp & 0xFF) << 15) | ((wuppyMaxHp & 0xFF) << 23);
 
         try
         {

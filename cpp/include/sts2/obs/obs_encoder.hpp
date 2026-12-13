@@ -1073,9 +1073,17 @@ inline CardConseq1Ply compute_card_conseq_1ply(
 
     out.kills_all = (alive_count > 0 && killed_cnt >= alive_count) ? 1.0f : 0.0f;
 
-    // Exact reduction in turn-end unblocked incoming damage (Osty DieForYou ONLY absorbs enemy powered attacks = sum_enemy_incoming!)
+    // Exact reduction in turn-end unblocked incoming damage:
+    // 1. Wuppy (WuppysLoyaltyPower::ModifyPreBlockDamageTarget) absorbs enemy powered attacks PRE-BLOCK!
+    // 2. Player Block absorbs remaining damage.
+    // 3. Osty (DieForYouPower::ModifyUnblockedDamageTarget) absorbs unblocked enemy powered attacks!
+    const int32_t wuppy_hp = std::max<int32_t>(0, static_cast<int32_t>(p.wuppy_hp));
     const int32_t atk_inc_before = (sum_enemy_incoming >= 0) ? sum_enemy_incoming : total_incoming;
     const int32_t atk_inc_after  = std::max<int32_t>(0, atk_inc_before - inc_saved_from_enemies);
+    const int32_t wuppy_abs_before = std::min<int32_t>(wuppy_hp, atk_inc_before);
+    const int32_t wuppy_abs_after  = std::min<int32_t>(wuppy_hp, atk_inc_after);
+    const int32_t post_wuppy_atk_before = atk_inc_before - wuppy_abs_before;
+    const int32_t post_wuppy_atk_after  = atk_inc_after - wuppy_abs_after;
     int32_t osty_hp_before = (p.character == CHAR_NECROBINDER && p.osty_alive) ? static_cast<int32_t>(p.osty_hp) : 0;
     int32_t osty_hp_after = osty_hp_before;
     if (p.character == CHAR_NECROBINDER) {
@@ -1108,12 +1116,11 @@ inline CardConseq1Ply compute_card_conseq_1ply(
     }
     int32_t non_atk_inc = std::max<int32_t>(0, total_incoming - atk_inc_before);
     int32_t rem_blk_before = std::max<int32_t>(0, static_cast<int32_t>(p.block) - non_atk_inc);
-    int32_t osty_abs_before = (osty_hp_before > 0) ? std::min<int32_t>(osty_hp_before, std::max<int32_t>(0, atk_inc_before - rem_blk_before)) : 0;
-    int32_t unblk_before = std::max<int32_t>(0, total_incoming - static_cast<int32_t>(p.block) - osty_abs_before);
-    int32_t new_incoming = std::max<int32_t>(0, total_incoming - inc_saved_from_enemies);
+    int32_t osty_abs_before = (osty_hp_before > 0) ? std::min<int32_t>(osty_hp_before, std::max<int32_t>(0, post_wuppy_atk_before - rem_blk_before)) : 0;
+    int32_t unblk_before = std::max<int32_t>(0, (non_atk_inc + post_wuppy_atk_before) - static_cast<int32_t>(p.block) - osty_abs_before);
     int32_t rem_blk_after = std::max<int32_t>(0, static_cast<int32_t>(p.block) + blk_gain - non_atk_inc);
-    int32_t osty_abs_after = (osty_hp_after > 0) ? std::min<int32_t>(osty_hp_after, std::max<int32_t>(0, atk_inc_after - rem_blk_after)) : 0;
-    int32_t unblk_after  = std::max<int32_t>(0, new_incoming - (static_cast<int32_t>(p.block) + blk_gain) - osty_abs_after);
+    int32_t osty_abs_after = (osty_hp_after > 0) ? std::min<int32_t>(osty_hp_after, std::max<int32_t>(0, post_wuppy_atk_after - rem_blk_after)) : 0;
+    int32_t unblk_after  = std::max<int32_t>(0, (non_atk_inc + post_wuppy_atk_after) - (static_cast<int32_t>(p.block) + blk_gain) - osty_abs_after);
     out.inc_reduction = unblk_before - unblk_after;
     return out;
 }
@@ -2058,11 +2065,20 @@ inline void encode_raw_active_obs(
         const int32_t eff_constrict = (p_intangible && p_constrict > 1) ? 1 : p_constrict;
         const int32_t non_atk_eot = eff_disint + eff_constrict + p.pending_steam_dmg + hand_eot_dmg;
         const int32_t total_incoming = non_atk_eot + sum_enemy_incoming;
+        const int32_t wuppy_absorb = (p.wuppy_hp > 0) ? std::min<int32_t>(p.wuppy_hp, sum_enemy_incoming) : 0;
+        const int32_t post_wuppy_atk = sum_enemy_incoming - wuppy_absorb;
         const int32_t rem_blk_for_atk = std::max<int32_t>(0, static_cast<int32_t>(p.block) - non_atk_eot);
         const int32_t osty_absorb = (r.character == CHAR_NECROBINDER && p.osty_alive)
-            ? std::min<int32_t>(p.osty_hp, std::max<int32_t>(0, sum_enemy_incoming - rem_blk_for_atk))
+            ? std::min<int32_t>(p.osty_hp, std::max<int32_t>(0, post_wuppy_atk - rem_blk_for_atk))
             : 0;
-        const int32_t unblocked = std::max<int32_t>(0, total_incoming - p.block - osty_absorb);
+        const int32_t unblocked = std::max<int32_t>(0, (non_atk_eot + post_wuppy_atk) - p.block - osty_absorb);
+        if (p.wuppy_max_hp > 0) {
+            if (float* wf = push_token(TOK_OFFER, ent_relic(RelicId::WUPPY))) {
+                wf[0] = (p.wuppy_hp > 0) ? 1.0f : 0.0f;
+                wf[1] = static_cast<float>(p.wuppy_hp) / 60.0f;
+                wf[2] = static_cast<float>(p.wuppy_max_hp) / 60.0f;
+            }
+        }
 
         // Fill combat globals (56..71 + 104..115 + 120..127)
         globals[56] = static_cast<float>(p.energy) / 5.0f;
@@ -2341,9 +2357,9 @@ inline void encode_raw_active_obs(
                     }
                     int32_t rem_blk_eot = std::max<int32_t>(0, static_cast<int32_t>(p.block) + ori_blk + defect_eot_frost - non_atk_eot);
                     int32_t eot_osty = (r.character == CHAR_NECROBINDER && p.osty_alive)
-                        ? std::min<int32_t>(p.osty_hp, std::max<int32_t>(0, sum_enemy_incoming - rem_blk_eot))
+                        ? std::min<int32_t>(p.osty_hp, std::max<int32_t>(0, post_wuppy_atk - rem_blk_eot))
                         : 0;
-                    int32_t eot_unblk = std::max<int32_t>(0, total_incoming - (static_cast<int32_t>(p.block) + ori_blk + defect_eot_frost) - eot_osty);
+                    int32_t eot_unblk = std::max<int32_t>(0, (non_atk_eot + post_wuppy_atk) - (static_cast<int32_t>(p.block) + ori_blk + defect_eot_frost) - eot_osty);
                     cf[4]  = -static_cast<float>(eot_unblk) / 30.0f;
                     cf[5]  = static_cast<float>(p.energy) / 5.0f;
                     cf[8]  = ((rlo & RF_ART_OF_WAR) && p.attacks_played_turn == 0) ? 1.0f : 0.0f;
@@ -2670,21 +2686,18 @@ inline void encode_raw_active_obs(
                             cf[9]  = static_cast<float>(r.map.dist_to_rest[next_r][c]) / 10.0f;
                             cf[10] = static_cast<float>(r.map.dist_to_elite[next_r][c]) / 10.0f;
                             if (map_dag_v32) {
-                                cf[11] = static_cast<float>(r.map.min_elites_ahead[next_r][c]) / 4.0f;
                                 uint8_t c2 = r.map.child_mask[next_r][c];
-                                float ch_e = 0.0f, ch_r = 0.0f, ch_s = 0.0f;
+                                float ch_r = 0.0f, ch_s = 0.0f;
                                 if (next_r + 1 < r.map.boss_row() && next_r + 1 < MAX_MAP_ROWS) {
                                     uint8_t tm = c2;
                                     while (tm) {
                                         int nc = __builtin_ctz(tm);
                                         tm &= static_cast<uint8_t>(tm - 1);
                                         uint8_t npt = r.map.point_type[next_r + 1][nc];
-                                        if (npt == MPT_ELITE) ch_e = 1.0f;
-                                        else if (npt == MPT_REST_SITE) ch_r = 1.0f;
+                                        if (npt == MPT_REST_SITE) ch_r = 1.0f;
                                         else if (npt == MPT_SHOP) ch_s = 1.0f;
                                     }
                                 }
-                                cf[12] = ch_e;
                                 cf[13] = ch_r;
                                 cf[14] = ch_s;
                                 cf[15] = static_cast<float>(__builtin_popcount(c2)) / 4.0f;
@@ -2766,6 +2779,24 @@ inline void encode_raw_active_obs(
                                 cf[2] = static_cast<float>(get_catalog_relic_rarity(r.fake_shop_cats[i])) / 7.0f;
                                 cf[3] = 1.0f; // FakeMerchant shop relic marker
                             }
+                        }
+                    }
+                    // Exact sts2.dll FakeMerchant: if holding FoulPotion inside FakeShop, allow throwing it to fight FakeMerchantMonster!
+                    int foul_sl = -1;
+                    for (int sl = 0; sl < n_pot_slots; ++sl) {
+                        if (r.potions[sl] == PotionId::FOUL_POTION) { foul_sl = sl; break; }
+                    }
+                    if (foul_sl >= 0) {
+                        int16_t rug_seq = 0;
+                        if (float* rf = push_token(TOK_OFFER, ent_relic(RelicId::FAKE_MERCHANTS_RUG), &rug_seq)) {
+                            rf[0] = 1.0f;
+                            rf[5] = 1.0f;
+                        }
+                        float* cf = push_cand(potion_seq_idx[foul_sl], rug_seq, CSEM_EVENT_OPT, ACT_EXT_FAKE_MERCHANT_FIGHT);
+                        if (cf) {
+                            cf[4] = static_cast<float>(EVFX_EVENT_COMBAT) / 16.0f;
+                            cf[5] = 6.0f / 5.0f; // event_combat_tag=6 (FakeMerchantMonster)
+                            cf[7] = (rug_seq != 0) ? 1.0f : 0.0f;
                         }
                     }
                     push_cand(0, 0, CSEM_SHOP_LEAVE, E2E_ACT_SHOP_START + 14);
@@ -2868,8 +2899,7 @@ inline void encode_raw_active_obs(
                     ef[3] = (r.phase == PHASE_ANCIENT) ? 1.0f : 0.0f;
                     ef[4] = static_cast<float>(r.event_combat_tag) / 7.0f;
                 }
-                // ScrollBoxes (cur_event_id == 61, effect_kind == EVFX_SCROLL_BUNDLE): emit all 6 cards of the 2 disjoint bundles so the policy sees every card in both bundles!
-                // Note: ColorfulPhilosophers also uses cur_event_id == 61 (EVFX_STAT_TRADE, sub_param == 11) and must fall through to is_colorful_phil below.
+                // ScrollBoxes (cur_event_id == 61 && EVFX_SCROLL_BUNDLE): emit all 6 cards of the 2 disjoint bundles so the policy sees every card in both bundles!
                 if (r.phase == PHASE_EVENT && r.cur_event_id == 61 && r.num_event_opts > 0 && r.event_opts[0].effect_kind == EVFX_SCROLL_BUNDLE) {
                     for (int b = 0; b < 2; ++b) {
                         int16_t b_src = 0, b_dst = 0;
@@ -2906,14 +2936,17 @@ inline void encode_raw_active_obs(
                     int32_t eid = ENT_OFF_FX + o.effect_kind;
                     const bool is_future_pot = (r.phase == PHASE_EVENT && r.cur_event_id == 54 && i < 3 &&
                         r.future_pot_slot[i] < MAX_POTIONS && r.potions[r.future_pot_slot[i]] != PotionId::NONE);
-                    const bool is_colorful_phil = (r.phase == PHASE_EVENT && r.cur_event_id == 61 && o.sub_param == 11);
+                    const bool is_colorful_phil = (r.phase == PHASE_EVENT && r.cur_event_id == 62 && o.sub_param == 11);
+                    const bool is_orobas_seaglass = (r.phase == PHASE_ANCIENT && r.cur_event_id == 101 &&
+                        o.effect_kind == EVFX_GAIN_RELIC && o.relic_cat_idx == kCatIdx_SEA_GLASS &&
+                        r.allow_cross_class && r.orobas_sea_glass_char < 6);
+                    static constexpr RelicId kCharIconRelic[6] = {
+                        RelicId::BURNING_BLOOD, RelicId::RING_OF_THE_SNAKE, RelicId::SONG_BOW,
+                        RelicId::BOUND_PHYLACTERY, RelicId::DIVINE_RIGHT, RelicId::CRACKED_CORE
+                    };
                     if (is_future_pot) {
                         eid = ent_potion(r.potions[r.future_pot_slot[i]]);
                     } else if (is_colorful_phil) {
-                        static constexpr RelicId kCharIconRelic[6] = {
-                            RelicId::BURNING_BLOOD, RelicId::RING_OF_THE_SNAKE, RelicId::SONG_BOW,
-                            RelicId::BOUND_PHYLACTERY, RelicId::DIVINE_RIGHT, RelicId::CRACKED_CORE
-                        };
                         int ci = std::max<int>(0, std::min<int>(5, static_cast<int>(o.param)));
                         eid = ent_relic(kCharIconRelic[ci]);
                     } else if ((o.effect_kind == EVFX_GAIN_RELIC || o.effect_kind == EVFX_EVENT_COMBAT) && is_valid_relic_cat(o.relic_cat_idx)) {
@@ -2923,6 +2956,7 @@ inline void encode_raw_active_obs(
                     } else if (o.card_id != CardId::NONE) {
                         eid = ent_card(o.card_id);
                     }
+                    const bool is_museum_rand_curse = (r.phase == PHASE_EVENT && r.cur_event_id == 38 && i == 0 && o.sub_param == 12);
                     int16_t oseq = 0;
                     float* f = push_token(TOK_OFFER, eid, &oseq);
                     if (f) {
@@ -2932,7 +2966,7 @@ inline void encode_raw_active_obs(
                         f[3] = static_cast<float>(o.hp_delta) / 30.0f;
                         f[4] = static_cast<float>(o.max_hp_delta) / 20.0f;
                         f[5] = static_cast<float>(o.gold_delta) / 200.0f;
-                        f[6] = (o.curse_id != CardId::NONE) ? 1.0f : 0.0f;
+                        f[6] = (o.curse_id != CardId::NONE || is_museum_rand_curse) ? 1.0f : 0.0f;
                         f[7] = static_cast<float>(o.enchant_id) / 22.0f;
                         f[8] = static_cast<float>(o.enchant_amt) / 10.0f;
                         f[9] = static_cast<float>(o.param) / 5.0f;
@@ -2945,9 +2979,13 @@ inline void encode_raw_active_obs(
                         } else if (is_colorful_phil) {
                             int ci = std::max<int>(0, std::min<int>(5, static_cast<int>(o.param)));
                             f[16 + ci] = 1.0f;
+                        } else if (is_orobas_seaglass) {
+                            int ci = static_cast<int>(r.orobas_sea_glass_char);
+                            f[16 + ci] = 1.0f;
                         }
                     }
-                    // Bind sacrificed relic (RelicTrader / Ranwid) or specific Curse CardId to cand_dst_tok!
+                    // Bind sacrificed relic (RelicTrader / Ranwid), sacrificed potion (Ranwid / StoneOfAllTime),
+                    // pre-rolled Orobas SeaGlass character icon, or specific Curse CardId to cand_dst_tok!
                     int16_t dst_seq = 0;
                     if (r.phase == PHASE_EVENT && (r.cur_event_id == 49 || r.cur_event_id == 39) &&
                         i < 3 && is_valid_relic_cat(r.event_give_relic_cat[i])) {
@@ -2956,6 +2994,21 @@ inline void encode_raw_active_obs(
                             df[0] = 1.0f;
                             df[4] = static_cast<float>(get_catalog_relic_rarity(r.event_give_relic_cat[i])) / 7.0f;
                             df[11] = 1.0f; // Sacrifice / cost token marker
+                        }
+                    } else if (r.phase == PHASE_EVENT && (r.cur_event_id == 39 || r.cur_event_id == 43) &&
+                               o.effect_kind == EVFX_LIFT_POTION &&
+                               r.event_give_pot_slot < MAX_POTIONS && r.potions[r.event_give_pot_slot] != PotionId::NONE) {
+                        float* df = push_token(TOK_OFFER, ent_potion(r.potions[r.event_give_pot_slot]), &dst_seq);
+                        if (df) {
+                            df[0] = 1.0f;
+                            df[11] = 1.0f; // Sacrificed potion marker
+                        }
+                    } else if (is_orobas_seaglass) {
+                        int ci = static_cast<int>(r.orobas_sea_glass_char);
+                        float* df = push_token(TOK_OFFER, ent_relic(kCharIconRelic[ci]), &dst_seq);
+                        if (df) {
+                            df[0] = 1.0f;
+                            df[16 + ci] = 1.0f; // Pre-rolled SeaGlass off-class identity
                         }
                     } else if (o.curse_id != CardId::NONE) {
                         float* df = push_token(TOK_OFFER, ent_card(o.curse_id), &dst_seq);
@@ -2972,7 +3025,7 @@ inline void encode_raw_active_obs(
                             cf[0] = static_cast<float>(o.hp_delta) / 30.0f;
                             cf[1] = static_cast<float>(o.max_hp_delta) / 20.0f;
                             cf[2] = static_cast<float>(o.gold_delta) / 200.0f;
-                            cf[3] = (o.curse_id != CardId::NONE) ? 1.0f : 0.0f;
+                            cf[3] = (o.curse_id != CardId::NONE || is_museum_rand_curse) ? 1.0f : 0.0f;
                             cf[4] = static_cast<float>(o.effect_kind) / 16.0f;
                             if (is_future_pot) {
                                 cf[5] = static_cast<float>(r.future_pot_rar[i]) / 4.0f;
@@ -3032,6 +3085,19 @@ inline void encode_raw_active_obs(
                 if (!(r.rest_used_mask & 128u) && n_egg > 0) {
                     float* cf = push_cand(0, 0, CSEM_REST_HATCH, ACT_EXT_REST_HATCH);
                     if (cf) cf[0] = 1.0f;
+                }
+                if (!(r.rest_used_mask & 256u) && r.wuppy_max_hp > 0 && r.wuppy_hp < r.wuppy_max_hp) {
+                    int16_t wseq = 0;
+                    if (float* wf = push_token(TOK_OFFER, ent_relic(RelicId::WUPPY), &wseq)) {
+                        wf[0] = 1.0f;
+                        wf[1] = static_cast<float>(r.wuppy_hp) / 60.0f;
+                        wf[2] = static_cast<float>(r.wuppy_max_hp) / 60.0f;
+                    }
+                    float* cf = push_cand(wseq, 0, CSEM_REST_HATCH, ACT_EXT_REST_RESTORE);
+                    if (cf) {
+                        cf[0] = static_cast<float>(r.wuppy_max_hp - r.wuppy_hp) / 60.0f;
+                        cf[1] = 1.0f; // Distinguish Restore Wuppy from Hatch ByrdonisEgg (0.0f)
+                    }
                 }
                 if (r.rest_used_mask != 0) {
                     push_cand(0, 0, CSEM_REST_LEAVE, E2E_ACT_OPT_START + 5);
