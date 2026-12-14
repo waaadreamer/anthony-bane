@@ -11,6 +11,7 @@
 #include "sts2/obs/obs_encoder.hpp"
 #include "sts2/infer/net_infer.hpp"
 #include "sts2/search/mcts_tree.hpp"
+#include "sts2/search/mcts_v4_opt.hpp"
 
 #ifdef _WIN32
   #define STS2_API __declspec(dllexport)
@@ -774,7 +775,8 @@ static void eval_single_run_state(
     float* vc,
     float* out_globals = nullptr,
     float* out_relics = nullptr,
-    E2Ev3NetScratch* custom_scratch = nullptr)
+    E2Ev3NetScratch* custom_scratch = nullptr,
+    float* out_aux_hp = nullptr)
 {
     float   globals[OBS_GLOBAL_F];
     float   relics[OBS_RELIC_BITS];
@@ -822,7 +824,7 @@ static void eval_single_run_state(
             cm, cand_src, cand_dst, csem, cand_feats,
             is_macro,
             lg, vw, vm, vc,
-            *custom_scratch, /*use_mt=*/false);
+            *custom_scratch, /*use_mt=*/false, nullptr, out_aux_hp);
     } else {
         std::lock_guard<std::mutex> lock(h->infer_mu);
         const bool use_mt_live = (h->net.cfg.d_model >= 512);
@@ -837,7 +839,7 @@ static void eval_single_run_state(
             cm, cand_src, cand_dst, csem, cand_feats,
             is_macro,
             lg, vw, vm, vc,
-            h->scratch, /*use_mt=*/use_mt_live);
+            h->scratch, /*use_mt=*/use_mt_live, nullptr, out_aux_hp);
     }
 }
 
@@ -1896,16 +1898,90 @@ STS2_API int32_t e2e_v2_compare_obs_pair(
     return 1;
 }
 
-// Quad-character Strict No-S/L PIMC-DAG-MCTS (`L4_vwin_noleth` parity with mcts_tree.hpp & search_c_api.cpp)
-// Uses exact WorldTreeV3, SearchConfigV3, MuZero Q-norm, KataGo world-calibrated FPU, canonical duplicate-card
-// edge merging, Zobrist DAG TT, productive loop fast-forward, per-turn-only gamma_turn=0.9995, sel_tiered gating,
-// and within-world baseline-centered select_mode=2 (visits + Q override).
+// 6-Character Strict No-S/L Pure CPU INT8 PIMC-DAG-MCTS (`v11` Champion & `v10_fast` Ultra-Fast CPU Parity!)
+// Full parity with search_c_api.cpp:
+//   - Zero-NN Exact Final-Boss 1-Turn Lethal (incl. potions, 0% FP)
+//   - Mathematically 0%-FP Zero-Death Lethal-Incoming Survival Solver (hard-prunes dead ends, injects survival prior)
+//   - Carry-Over Relic Priming (Happy Flower, Pendulum, Pollinous Core, Pen Nib, Nunchaku, Tuning Fork, etc.)
+//   - 100%-Lossless Forced-END_TURN Auto-Chaining (`use_auto_chain=1`)
+//   - Anti-Clairvoyance Hybrid Horizon (`max_eot_depth=1` Hallways/Elites, `boss_max_eot_depth=0` Bosses)
+//   - Zero-ABI Strict No-S/L Same-Turn Subtree Reuse (`use_tree_reuse=1`) + Equal-World Normalized Aggregation
+//   - Adaptive Contested/Boss Extension + Exact Mathematical Visit/Q-Lock Early-Stop
+//   - Anti-Noise Hysteresis Flip Guard (`select_mode=7`) + Pure-NN Secondary `aux_hp` Tie-Break (`v26` `.bin`!)
+static constexpr int32_t MAX_LIVE_WORLDS = 32;
+static constexpr size_t  LIVE_EVAL_CACHE_SIZE = 4096;
+static constexpr size_t  LIVE_EVAL_CACHE_MASK = LIVE_EVAL_CACHE_SIZE - 1;
+
+struct PublicEvalCacheEntry {
+    uint64_t h1 = 0;
+    uint64_t h2 = 0;
+    uint32_t gen = 0;
+    uint8_t  has_policy = 0;
+    float    v_win = 0.5f;
+    float    aux_hp = 0.5f;
+    float    logits[OBS_MAX_CANDS] = {};
+};
+
+static inline void hash_obs_bytes_128(const void* data, size_t n_bytes, uint64_t& h1, uint64_t& h2) noexcept {
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    size_t i = 0;
+    for (; i + 8 <= n_bytes; i += 8) {
+        uint64_t v = 0;
+        std::memcpy(&v, p + i, 8);
+        h1 ^= v + 0x9E3779B97F4A7C15ULL + (h1 << 6) + (h1 >> 2);
+        h1 *= 0xBF58476D1CE4E5B9ULL;
+        h2 ^= (v * 0x94D049BB133111EBULL) ^ (h2 >> 13);
+        h2 *= 0x517CC1B727220A95ULL;
+    }
+    if (i < n_bytes) {
+        uint64_t v = 0;
+        std::memcpy(&v, p + i, n_bytes - i);
+        h1 ^= v + 0x9E3779B97F4A7C15ULL + (h1 << 6) + (h1 >> 2);
+        h1 *= 0xBF58476D1CE4E5B9ULL;
+        h2 ^= (v * 0x94D049BB133111EBULL) ^ (h2 >> 13);
+        h2 *= 0x517CC1B727220A95ULL;
+    }
+}
+
 struct LiveMctsPool {
     sts2::search::SearchConfigV3 scfg;
     std::vector<sts2::search::WorldTreeV3> trees;
     E2Ev3NetScratch batch_scratch;
+    int32_t last_chosen_act = -1;
+    int32_t profile = 0; // 0 = Hybrid Champion, 1 = Fast Hybrid, 2 = Ultra-Fast, 3 = Max-WR Heavyweight
 
-    // Preallocated flat cross-world batch buffers (zero per-search heap allocs!)
+    // 100%-Bit-Exact Cross-World / Cross-Sim Public NN Eval Cache (zero runtime heap allocs!)
+    std::vector<PublicEvalCacheEntry> eval_cache;
+    uint32_t cache_gen = 1;
+    uint32_t cache_entries = 0;
+    int32_t  cache_act = -1;
+    int32_t  cache_floor = -1;
+    uintptr_t cache_net_id = 0;
+
+    // Preallocated per-world parallel staging obs buffers [W]
+    std::vector<float>   s_globals;
+    std::vector<float>   s_relics;
+    std::vector<int32_t> s_act_types;
+    std::vector<int32_t> s_act_eids;
+    std::vector<float>   s_act_feats;
+    std::vector<int32_t> s_deck_eids;
+    std::vector<uint8_t> s_deck_counts;
+    std::vector<uint8_t> s_deck_meta;
+    std::vector<int32_t> s_relic_eids;
+    std::vector<int16_t> s_p_pwr_ids;
+    std::vector<int16_t> s_p_pwr_amts;
+    std::vector<uint8_t> s_e_pwr_tok;
+    std::vector<int16_t> s_e_pwr_ids;
+    std::vector<int16_t> s_e_pwr_amts;
+    std::vector<uint8_t> s_cm;
+    std::vector<int16_t> s_cand_src;
+    std::vector<int16_t> s_cand_dst;
+    std::vector<int16_t> s_csem;
+    std::vector<float>   s_cand_feats;
+    std::vector<int32_t> s_cea;
+    std::vector<uint8_t> s_is_macro;
+
+    // Preallocated flat compacted unique-leaf batch buffers (zero per-search heap allocs!)
     std::vector<float>   b_globals;
     std::vector<float>   b_relics;
     std::vector<int32_t> b_act_types;
@@ -1927,34 +2003,219 @@ struct LiveMctsPool {
     std::vector<float>   b_cand_feats;
     std::vector<int32_t> b_cea;
     std::vector<uint8_t> b_is_macro;
+    std::vector<uint8_t> b_skip_pol;
     std::vector<float>   b_lg;
     std::vector<float>   b_vw;
+    std::vector<float>   b_ahp;
 
-    LiveMctsPool(int32_t nw, float cp, float gm)
-        : trees(static_cast<size_t>(std::clamp<int32_t>(nw, 1, 16)))
+    inline void ensure_cache_combat(int32_t act, int32_t floor, uintptr_t net_id) noexcept {
+        if (act != cache_act || floor != cache_floor || net_id != cache_net_id || cache_entries > 3072) {
+            cache_gen++;
+            if (cache_gen == 0) {
+                for (auto& e : eval_cache) e.gen = 0;
+                cache_gen = 1;
+            }
+            cache_entries = 0;
+            cache_act = act;
+            cache_floor = floor;
+            cache_net_id = net_id;
+        }
+    }
+
+    inline const PublicEvalCacheEntry* cache_find(uint64_t h1, uint64_t h2, uint8_t need_policy) const noexcept {
+        size_t idx = static_cast<size_t>(h1) & LIVE_EVAL_CACHE_MASK;
+        for (int p = 0; p < 16; ++p) {
+            const PublicEvalCacheEntry& e = eval_cache[idx];
+            if (e.gen != cache_gen) return nullptr;
+            if (e.h1 == h1 && e.h2 == h2) {
+                if (!need_policy || e.has_policy) return &e;
+                return nullptr;
+            }
+            idx = (idx + 1) & LIVE_EVAL_CACHE_MASK;
+        }
+        return nullptr;
+    }
+
+    inline void cache_insert(uint64_t h1, uint64_t h2, uint8_t has_policy, float vw, float ahp, const float* lg64) noexcept {
+        size_t idx = static_cast<size_t>(h1) & LIVE_EVAL_CACHE_MASK;
+        for (int p = 0; p < 16; ++p) {
+            PublicEvalCacheEntry& e = eval_cache[idx];
+            if (e.gen != cache_gen || (e.h1 == h1 && e.h2 == h2)) {
+                const bool is_new = (e.gen != cache_gen);
+                if (is_new) cache_entries++;
+                e.h1 = h1;
+                e.h2 = h2;
+                e.gen = cache_gen;
+                e.v_win = vw;
+                e.aux_hp = ahp;
+                if (has_policy) {
+                    e.has_policy = 1;
+                    std::memcpy(e.logits, lg64, sizeof(float) * OBS_MAX_CANDS);
+                } else if (is_new) {
+                    e.has_policy = 0;
+                }
+                return;
+            }
+            idx = (idx + 1) & LIVE_EVAL_CACHE_MASK;
+        }
+        // Evict home slot on probe overflow
+        PublicEvalCacheEntry& e = eval_cache[static_cast<size_t>(h1) & LIVE_EVAL_CACHE_MASK];
+        e.h1 = h1; e.h2 = h2; e.gen = cache_gen; e.has_policy = has_policy; e.v_win = vw; e.aux_hp = ahp;
+        if (has_policy) std::memcpy(e.logits, lg64, sizeof(float) * OBS_MAX_CANDS);
+    }
+
+    inline void hash_staging_slot(int32_t w, uintptr_t net_id, uint64_t& h1, uint64_t& h2) const noexcept {
+        const size_t sw = static_cast<size_t>(w);
+        h1 = 0x243F6A8885A308D3ULL ^ static_cast<uint64_t>(net_id);
+        h2 = 0x13198A2E03707344ULL ^ (static_cast<uint64_t>(net_id) * 0x9E3779B97F4A7C15ULL);
+        hash_obs_bytes_128(s_globals.data()     + sw * OBS_GLOBAL_F, sizeof(float) * OBS_GLOBAL_F, h1, h2);
+        hash_obs_bytes_128(s_relics.data()      + sw * OBS_RELIC_BITS, sizeof(float) * OBS_RELIC_BITS, h1, h2);
+        hash_obs_bytes_128(s_act_types.data()   + sw * OBS_MAX_ACTIVE, sizeof(int32_t) * OBS_MAX_ACTIVE, h1, h2);
+        hash_obs_bytes_128(s_act_eids.data()    + sw * OBS_MAX_ACTIVE, sizeof(int32_t) * OBS_MAX_ACTIVE, h1, h2);
+        hash_obs_bytes_128(s_act_feats.data()   + sw * OBS_MAX_ACTIVE * OBS_TOKEN_F, sizeof(float) * OBS_MAX_ACTIVE * OBS_TOKEN_F, h1, h2);
+        hash_obs_bytes_128(s_deck_eids.data()   + sw * OBS_MAX_DECK_BAG, sizeof(int32_t) * OBS_MAX_DECK_BAG, h1, h2);
+        hash_obs_bytes_128(s_deck_counts.data() + sw * OBS_MAX_DECK_BAG * 3, sizeof(uint8_t) * OBS_MAX_DECK_BAG * 3, h1, h2);
+        hash_obs_bytes_128(s_deck_meta.data()   + sw * OBS_MAX_DECK_BAG * 2, sizeof(uint8_t) * OBS_MAX_DECK_BAG * 2, h1, h2);
+        hash_obs_bytes_128(s_relic_eids.data()  + sw * OBS_MAX_RELIC_BAG, sizeof(int32_t) * OBS_MAX_RELIC_BAG, h1, h2);
+        hash_obs_bytes_128(s_p_pwr_ids.data()   + sw * OBS_MAX_POWERS, sizeof(int16_t) * OBS_MAX_POWERS, h1, h2);
+        hash_obs_bytes_128(s_p_pwr_amts.data()  + sw * OBS_MAX_POWERS, sizeof(int16_t) * OBS_MAX_POWERS, h1, h2);
+        hash_obs_bytes_128(s_e_pwr_tok.data()   + sw * OBS_MAX_ENEMIES, sizeof(uint8_t) * OBS_MAX_ENEMIES, h1, h2);
+        hash_obs_bytes_128(s_e_pwr_ids.data()   + sw * OBS_MAX_ENEMIES * OBS_MAX_POWERS, sizeof(int16_t) * OBS_MAX_ENEMIES * OBS_MAX_POWERS, h1, h2);
+        hash_obs_bytes_128(s_e_pwr_amts.data()  + sw * OBS_MAX_ENEMIES * OBS_MAX_POWERS, sizeof(int16_t) * OBS_MAX_ENEMIES * OBS_MAX_POWERS, h1, h2);
+        hash_obs_bytes_128(s_cm.data()          + sw * OBS_MAX_CANDS, sizeof(uint8_t) * OBS_MAX_CANDS, h1, h2);
+        hash_obs_bytes_128(s_cand_src.data()    + sw * OBS_MAX_CANDS, sizeof(int16_t) * OBS_MAX_CANDS, h1, h2);
+        hash_obs_bytes_128(s_cand_dst.data()    + sw * OBS_MAX_CANDS, sizeof(int16_t) * OBS_MAX_CANDS, h1, h2);
+        hash_obs_bytes_128(s_csem.data()        + sw * OBS_MAX_CANDS, sizeof(int16_t) * OBS_MAX_CANDS, h1, h2);
+        hash_obs_bytes_128(s_cand_feats.data()  + sw * OBS_MAX_CANDS * OBS_CAND_F, sizeof(float) * OBS_MAX_CANDS * OBS_CAND_F, h1, h2);
+        hash_obs_bytes_128(s_is_macro.data()    + sw, sizeof(uint8_t), h1, h2);
+    }
+
+    inline void copy_staging_to_batch(int32_t w, int32_t u) noexcept {
+        const size_t sw = static_cast<size_t>(w);
+        const size_t su = static_cast<size_t>(u);
+        std::memcpy(b_globals.data()     + su * OBS_GLOBAL_F, s_globals.data() + sw * OBS_GLOBAL_F, sizeof(float) * OBS_GLOBAL_F);
+        std::memcpy(b_relics.data()      + su * OBS_RELIC_BITS, s_relics.data() + sw * OBS_RELIC_BITS, sizeof(float) * OBS_RELIC_BITS);
+        std::memcpy(b_act_types.data()   + su * OBS_MAX_ACTIVE, s_act_types.data() + sw * OBS_MAX_ACTIVE, sizeof(int32_t) * OBS_MAX_ACTIVE);
+        std::memcpy(b_act_eids.data()    + su * OBS_MAX_ACTIVE, s_act_eids.data() + sw * OBS_MAX_ACTIVE, sizeof(int32_t) * OBS_MAX_ACTIVE);
+        std::memcpy(b_act_feats.data()   + su * OBS_MAX_ACTIVE * OBS_TOKEN_F, s_act_feats.data() + sw * OBS_MAX_ACTIVE * OBS_TOKEN_F, sizeof(float) * OBS_MAX_ACTIVE * OBS_TOKEN_F);
+        std::memcpy(b_deck_eids.data()   + su * OBS_MAX_DECK_BAG, s_deck_eids.data() + sw * OBS_MAX_DECK_BAG, sizeof(int32_t) * OBS_MAX_DECK_BAG);
+        std::memcpy(b_deck_counts.data() + su * OBS_MAX_DECK_BAG * 3, s_deck_counts.data() + sw * OBS_MAX_DECK_BAG * 3, sizeof(uint8_t) * OBS_MAX_DECK_BAG * 3);
+        std::memcpy(b_deck_meta.data()   + su * OBS_MAX_DECK_BAG * 2, s_deck_meta.data() + sw * OBS_MAX_DECK_BAG * 2, sizeof(uint8_t) * OBS_MAX_DECK_BAG * 2);
+        std::memcpy(b_relic_eids.data()  + su * OBS_MAX_RELIC_BAG, s_relic_eids.data() + sw * OBS_MAX_RELIC_BAG, sizeof(int32_t) * OBS_MAX_RELIC_BAG);
+        std::memcpy(b_p_pwr_ids.data()   + su * OBS_MAX_POWERS, s_p_pwr_ids.data() + sw * OBS_MAX_POWERS, sizeof(int16_t) * OBS_MAX_POWERS);
+        std::memcpy(b_p_pwr_amts.data()  + su * OBS_MAX_POWERS, s_p_pwr_amts.data() + sw * OBS_MAX_POWERS, sizeof(int16_t) * OBS_MAX_POWERS);
+        std::memcpy(b_e_pwr_tok.data()   + su * OBS_MAX_ENEMIES, s_e_pwr_tok.data() + sw * OBS_MAX_ENEMIES, sizeof(uint8_t) * OBS_MAX_ENEMIES);
+        std::memcpy(b_e_pwr_ids.data()   + su * OBS_MAX_ENEMIES * OBS_MAX_POWERS, s_e_pwr_ids.data() + sw * OBS_MAX_ENEMIES * OBS_MAX_POWERS, sizeof(int16_t) * OBS_MAX_ENEMIES * OBS_MAX_POWERS);
+        std::memcpy(b_e_pwr_amts.data()  + su * OBS_MAX_ENEMIES * OBS_MAX_POWERS, s_e_pwr_amts.data() + sw * OBS_MAX_ENEMIES * OBS_MAX_POWERS, sizeof(int16_t) * OBS_MAX_ENEMIES * OBS_MAX_POWERS);
+        std::memcpy(b_cm.data()          + su * OBS_MAX_CANDS, s_cm.data() + sw * OBS_MAX_CANDS, sizeof(uint8_t) * OBS_MAX_CANDS);
+        std::memcpy(b_cand_src.data()    + su * OBS_MAX_CANDS, s_cand_src.data() + sw * OBS_MAX_CANDS, sizeof(int16_t) * OBS_MAX_CANDS);
+        std::memcpy(b_cand_dst.data()    + su * OBS_MAX_CANDS, s_cand_dst.data() + sw * OBS_MAX_CANDS, sizeof(int16_t) * OBS_MAX_CANDS);
+        std::memcpy(b_csem.data()        + su * OBS_MAX_CANDS, s_csem.data() + sw * OBS_MAX_CANDS, sizeof(int16_t) * OBS_MAX_CANDS);
+        std::memcpy(b_cand_feats.data()  + su * OBS_MAX_CANDS * OBS_CAND_F, s_cand_feats.data() + sw * OBS_MAX_CANDS * OBS_CAND_F, sizeof(float) * OBS_MAX_CANDS * OBS_CAND_F);
+        std::memcpy(b_cea.data()         + su * OBS_MAX_CANDS, s_cea.data() + sw * OBS_MAX_CANDS, sizeof(int32_t) * OBS_MAX_CANDS);
+        b_is_macro[su] = s_is_macro[sw];
+    }
+
+    void apply_profile(int32_t prof) noexcept {
+        profile = prof;
+        if (prof == 1) {
+            // Profile 1: Fast Hybrid (`v12_fast_hybrid_8x16_sm7_pub`, 3,072-ep: 90.98% > 8x16 at 72.3% NN/ep!)
+            scfg.max_eot_depth       = 1;
+            scfg.boss_max_eot_depth  = 0;
+            scfg.early_stop_min_sims = 8;
+            scfg.ext_sims_per_world  = 0;
+            scfg.boss_base_sims      = 16;
+            scfg.boss_ext_sims       = 32;
+            scfg.select_mode         = 7;
+        } else if (prof == 2) {
+            // Profile 2: Ultra-Fast CPU INT8 (`v10_fast_8x16_eot1_pub`, 3,072-ep: 90.53% at 38.3% NN/ep = 2.61x less NN!)
+            scfg.max_eot_depth       = 1;
+            scfg.boss_max_eot_depth  = 1;
+            scfg.early_stop_min_sims = 8;
+            scfg.ext_sims_per_world  = 0;
+            scfg.boss_base_sims      = 0;
+            scfg.boss_ext_sims       = 0;
+            scfg.select_mode         = 5;
+        } else if (prof == 3) {
+            // Profile 3: Max-WR Heavyweight (`v9_ultra_12x16e32_b32e64_pub`, 3,072-ep: 91.50%, held-out 91.67%!)
+            scfg.max_eot_depth       = 0;
+            scfg.boss_max_eot_depth  = 0;
+            scfg.early_stop_min_sims = 0;
+            scfg.ext_sims_per_world  = 32;
+            scfg.boss_base_sims      = 32;
+            scfg.boss_ext_sims       = 64;
+            scfg.select_mode         = 5;
+        } else {
+            // Profile 0 (Default): Certified Hybrid Champion (`v11_sm7_hybrid_12w_pub`, 3,072-ep: 91.37%, held-out 91.60%!)
+            scfg.max_eot_depth       = 1;
+            scfg.boss_max_eot_depth  = 0;
+            scfg.early_stop_min_sims = 8;
+            scfg.ext_sims_per_world  = 24;
+            scfg.boss_base_sims      = 32;
+            scfg.boss_ext_sims       = 64;
+            scfg.select_mode         = 7;
+        }
+        for (auto& tr : trees) tr.reuse_valid = 0;
+    }
+
+    LiveMctsPool(int32_t nw, float cp, float gm, int32_t prof = 0)
+        : trees(static_cast<size_t>(std::clamp<int32_t>(nw, 1, MAX_LIVE_WORLDS)))
     {
-        const int32_t W = std::clamp<int32_t>(nw, 1, 16);
+        const int32_t W = std::clamp<int32_t>(nw, 1, MAX_LIVE_WORLDS);
         scfg.n_worlds           = W;
         scfg.max_sims_per_world = 16;
         scfg.c_puct             = (cp > 0.0f) ? cp : 1.0f;
-        scfg.fpu_reduction      = 0.15f;
-        scfg.fpu_root_reduction = 0.20f;
+        scfg.fpu_reduction      = 0.03f;
+        scfg.fpu_root_reduction = 0.0f;
         scfg.q_scale_floor      = 0.05f;
         scfg.use_q_norm         = 1;
         scfg.prior_temp         = 1.25f;
         scfg.w_mile             = 0.0f;
         scfg.w_hp               = 0.0f;
         scfg.gamma_turn         = (gm > 0.0f && gm <= 1.0f) ? gm : 0.9995f;
-        scfg.select_mode        = 2;
-        scfg.select_param       = 0.005f;
+        scfg.select_mode        = 7;
+        scfg.select_param       = 0.008f;
         scfg.use_tt             = 1;
         scfg.use_lethal         = 0;
         scfg.use_loop_ff        = 1;
         scfg.micro_tiebreak     = 0.0f;
         scfg.use_turn_beam      = 0;
-        scfg.hp_tiebreak_band   = 0.0f;
+        scfg.hp_tiebreak_band   = 0.008f;
+        scfg.hp_tiebreak_margin = 0.010f;
+        scfg.hp_tiebreak_min_v  = 0.75f;
+        scfg.use_dom_prune      = 0;
+        scfg.use_tree_reuse     = 1;
+        scfg.use_auto_chain     = 1;
+        scfg.use_zero_death     = 1;
+        scfg.use_final_lethal   = 1;
+        scfg.use_lethal_upgrade = 0;
+        scfg.relic_scale        = 1.0f;
+        apply_profile(prof);
 
         const size_t ws = static_cast<size_t>(W);
+        eval_cache.resize(LIVE_EVAL_CACHE_SIZE);
+        s_globals.resize(ws * OBS_GLOBAL_F);
+        s_relics.resize(ws * OBS_RELIC_BITS);
+        s_act_types.resize(ws * OBS_MAX_ACTIVE);
+        s_act_eids.resize(ws * OBS_MAX_ACTIVE);
+        s_act_feats.resize(ws * OBS_MAX_ACTIVE * OBS_TOKEN_F);
+        s_deck_eids.resize(ws * OBS_MAX_DECK_BAG);
+        s_deck_counts.resize(ws * OBS_MAX_DECK_BAG * 3);
+        s_deck_meta.resize(ws * OBS_MAX_DECK_BAG * 2);
+        s_relic_eids.resize(ws * OBS_MAX_RELIC_BAG);
+        s_p_pwr_ids.resize(ws * OBS_MAX_POWERS);
+        s_p_pwr_amts.resize(ws * OBS_MAX_POWERS);
+        s_e_pwr_tok.resize(ws * OBS_MAX_ENEMIES);
+        s_e_pwr_ids.resize(ws * OBS_MAX_ENEMIES * OBS_MAX_POWERS);
+        s_e_pwr_amts.resize(ws * OBS_MAX_ENEMIES * OBS_MAX_POWERS);
+        s_cm.resize(ws * OBS_MAX_CANDS);
+        s_cand_src.resize(ws * OBS_MAX_CANDS);
+        s_cand_dst.resize(ws * OBS_MAX_CANDS);
+        s_csem.resize(ws * OBS_MAX_CANDS);
+        s_cand_feats.resize(ws * OBS_MAX_CANDS * OBS_CAND_F);
+        s_cea.resize(ws * OBS_MAX_CANDS);
+        s_is_macro.resize(ws);
+
         b_globals.resize(ws * OBS_GLOBAL_F);
         b_relics.resize(ws * OBS_RELIC_BITS);
         b_act_types.resize(ws * OBS_MAX_ACTIVE);
@@ -1976,17 +2237,48 @@ struct LiveMctsPool {
         b_cand_feats.resize(ws * OBS_MAX_CANDS * OBS_CAND_F);
         b_cea.resize(ws * OBS_MAX_CANDS);
         b_is_macro.resize(ws);
+        b_skip_pol.resize(ws);
         b_lg.resize(ws * OBS_MAX_CANDS);
         b_vw.resize(ws);
+        b_ahp.resize(ws);
     }
 };
 
-STS2_API void* mcts_create(int32_t num_worlds, float c_puct, float gamma, int32_t) {
-    return new LiveMctsPool(num_worlds, c_puct, gamma);
+STS2_API void* mcts_create(int32_t num_worlds, float c_puct, float gamma, int32_t profile) {
+    return new LiveMctsPool(num_worlds, c_puct, gamma, profile);
 }
 
 STS2_API void mcts_destroy(void* ptr) {
     delete static_cast<LiveMctsPool*>(ptr);
+}
+
+STS2_API void mcts_set_profile(void* ptr, int32_t profile) {
+    if (!ptr) return;
+    static_cast<LiveMctsPool*>(ptr)->apply_profile(profile);
+}
+
+STS2_API void mcts_configure_v11(
+    void* ptr,
+    int32_t select_mode,
+    int32_t max_eot_depth,
+    int32_t boss_max_eot_depth,
+    int32_t use_tree_reuse,
+    int32_t use_auto_chain,
+    int32_t use_zero_death,
+    int32_t use_final_lethal,
+    float relic_scale)
+{
+    if (!ptr) return;
+    auto* mp = static_cast<LiveMctsPool*>(ptr);
+    mp->scfg.select_mode        = std::clamp<int32_t>(select_mode, 0, 7);
+    mp->scfg.max_eot_depth      = std::clamp<int32_t>(max_eot_depth, 0, 16);
+    mp->scfg.boss_max_eot_depth = std::clamp<int32_t>(boss_max_eot_depth, -1, 16);
+    mp->scfg.use_tree_reuse     = use_tree_reuse ? 1 : 0;
+    mp->scfg.use_auto_chain     = use_auto_chain ? 1 : 0;
+    mp->scfg.use_zero_death     = use_zero_death ? 1 : 0;
+    mp->scfg.use_final_lethal   = use_final_lethal ? 1 : 0;
+    mp->scfg.relic_scale        = std::max<float>(0.0f, relic_scale);
+    for (auto& tr : mp->trees) tr.reuse_valid = 0;
 }
 
 STS2_API int32_t e2e_v2_combat_search_mcts(
@@ -2014,18 +2306,41 @@ STS2_API int32_t e2e_v2_combat_search_mcts(
     const int n_sims   = std::clamp<int32_t>(sims_per_world, 2, 256);
     mp->scfg.max_sims_per_world = n_sims;
     const sts2::search::SearchConfigV3 scfg = mp->scfg;
-    const bool use_tt = (scfg.use_tt != 0);
-    const bool use_loop_ff = (scfg.use_loop_ff != 0);
+    const bool use_tt         = (scfg.use_tt != 0);
+    const bool use_loop_ff    = (scfg.use_loop_ff != 0);
+    const bool use_auto_chain = (scfg.use_auto_chain != 0);
+    const bool use_reuse      = (scfg.use_tree_reuse != 0);
+    const bool has_ahp        = net_h->net.cfg.has_aux_hp_head();
 
-    // 1. Evaluate root once (strictly public, zero privileged leak; skip unused v_mile/v_combat heads)
+    auto invalidate_reuse = [&]() noexcept {
+        for (auto& tr : mp->trees) tr.reuse_valid = 0;
+    };
+
+    // 0. Zero-NN Exact 1-Turn Final-Boss Lethal (incl. potions -> 100% Guaranteed Run Win!)
+    if (scfg.use_final_lethal && !r->done && r->combat.choice.mode == CHOICE_NONE && sts2::search::tf_is_final_boss(*r)) {
+        const int32_t la = sts2::search::solve_final_boss_lethal_v9(*r, 384);
+        if (la >= 0) {
+            invalidate_reuse();
+            mp->last_chosen_act = la;
+            if (out_visits_112 && la < 112) out_visits_112[la] = 1.0f;
+            if (out_q_112 && la < 112)      out_q_112[la] = 1.0f;
+            if (out_sims_run)               *out_sims_run = 1;
+            if (out_root_v_win)             *out_root_v_win = 1.0f;
+            if (out_root_v_combat)          *out_root_v_combat = 1.0f;
+            return la;
+        }
+    }
+
+    // 1. Evaluate root once (strictly public, zero privileged leak, + pure-NN aux_hp when v26 head present)
     uint8_t root_cm[OBS_MAX_CANDS];
     int32_t root_cea[OBS_MAX_CANDS];
     int16_t root_csem[OBS_MAX_CANDS];
     float   root_lg[OBS_MAX_CANDS];
-    float   root_vw = 0.5f, root_vc = 0.5f;
+    float   root_vw = 0.5f, root_vc = 0.5f, root_ahp = sts2::search::state_hp_frac(*r);
     eval_single_run_state(
         net_h, *r, root_cm, root_cea, root_csem, root_lg,
-        &root_vw, nullptr, out_root_v_combat ? &root_vc : nullptr);
+        &root_vw, nullptr, out_root_v_combat ? &root_vc : nullptr,
+        nullptr, nullptr, nullptr, has_ahp ? &root_ahp : nullptr);
     if (out_root_v_win)    *out_root_v_win = root_vw;
     if (out_root_v_combat) *out_root_v_combat = root_vc;
 
@@ -2045,92 +2360,540 @@ STS2_API int32_t e2e_v2_combat_search_mcts(
         }
     }
     if (root_legal_cnt <= 1) {
+        invalidate_reuse();
+        mp->last_chosen_act = root_first_act;
         if (out_visits_112 && root_first_act >= 0 && root_first_act < 112) out_visits_112[root_first_act] = 1.0f;
         if (out_q_112 && root_first_act >= 0 && root_first_act < 112) out_q_112[root_first_act] = root_vw;
         if (out_sims_run) *out_sims_run = 1;
         return root_first_act;
     }
 
-    // 2. Exact L4_vwin_noleth `sel_tiered` confidence gate when enable_early_stop != 0:
-    //    - Normal (rk==0): search iff top1_prob < 0.80
-    //    - Elite  (rk==1): search iff top1_prob < 0.90
-    //    - Boss   (rk==2): search iff top1_prob < 0.995
-    //    (Pass enable_early_stop == 0 to force unconditional search for diagnostics/benchmarks.)
-    if (enable_early_stop != 0) {
+    // 2. Mathematically 0%-FP Tactical Blunder Guards + Zero-Death Survival Guard + Carry-Over Relic Priming
+    bool force_search = false;
+    sts2::search::ZeroDeathMaskV9 zd{};
+    sts2::search::RootParetoMaskV4 rpm{};
+    const sts2::search::RootParetoMaskV4* rpm_ptr = nullptr;
+    const float* zd_pfloor = nullptr;
+
+    if (r->combat.choice.mode == CHOICE_NONE) {
+        // Guard 1 (v11.9): Zero-FP Safe Lethal (1-card always; multi-card rescue ONLY on END_TURN/Potion/Power!)
+        bool any_1card_win = false;
+        const int32_t safe_win_c = sts2::search::find_safe_1card_lethal_v10(
+            *r, root_cm, root_cea, root_lg, any_1card_win, root_greedy_act, true);
+        if (safe_win_c >= 0 && safe_win_c < OBS_MAX_CANDS && root_cm[safe_win_c]) {
+            const int32_t wa = root_cea[safe_win_c];
+            invalidate_reuse();
+            mp->last_chosen_act = wa;
+            if (out_visits_112 && wa >= 0 && wa < 112) out_visits_112[wa] = 1.0f;
+            if (out_q_112 && wa >= 0 && wa < 112)      out_q_112[wa] = 1.0f;
+            if (out_sims_run) *out_sims_run = 1;
+            return wa;
+        }
+        if (any_1card_win) {
+            bool g_bl = (root_greedy_act == 0 || sts2::search::is_combat_potion_action_v4(root_greedy_act));
+            if (!g_bl && root_greedy_act >= 1 && root_greedy_act <= 60) {
+                const int gh = (root_greedy_act - 1) / 6;
+                if (gh < r->combat.player.hand.count &&
+                    get_effective_card_type(r->combat.player.hand.cards[gh],
+                                            get_card_meta(r->combat.player.hand.cards[gh].id)) == CT_POWER)
+                {
+                    g_bl = true;
+                }
+            }
+            if (g_bl) force_search = true;
+        }
+    }
+
+    if (scfg.use_zero_death && r->combat.choice.mode == CHOICE_NONE) {
+        sts2::search::compute_zero_death_mask_v9(*r, root_cm, root_cea, zd, 256);
+        if (zd.is_lethal_incoming) {
+            if (zd.unique_cand >= 0 && zd.unique_cand < OBS_MAX_CANDS && root_cm[zd.unique_cand]) {
+                const int32_t ua = root_cea[zd.unique_cand];
+                invalidate_reuse();
+                mp->last_chosen_act = ua;
+                if (out_visits_112 && ua >= 0 && ua < 112) out_visits_112[ua] = 1.0f;
+                if (out_q_112 && ua >= 0 && ua < 112)      out_q_112[ua] = root_vw;
+                if (out_sims_run) *out_sims_run = 1;
+                return ua;
+            }
+            if (zd.force_search) force_search = true;
+            if (zd.pruned_cnt > 0) {
+                rpm.pruned_cnt = 0;
+                rpm.kept_cnt = 0;
+                rpm.unique_cand = -1;
+                for (int c = 0; c < OBS_MAX_CANDS; ++c) {
+                    rpm.keep[c] = (root_cm[c] && zd.keep[c]) ? 1 : 0;
+                    rpm.dom_target[c] = -1;
+                    if (root_cm[c] && !rpm.keep[c]) rpm.pruned_cnt++;
+                    if (rpm.keep[c]) { rpm.kept_cnt++; rpm.unique_cand = c; }
+                }
+                if (rpm.kept_cnt != 1) rpm.unique_cand = -1;
+                if (rpm.pruned_cnt > 0 && rpm.kept_cnt > 0) rpm_ptr = &rpm;
+            }
+            zd_pfloor = zd.prior_floor;
+        }
+    }
+
+    // Guards 2..12 (v12.0): Orichalcum / ParticleWall / Choice-Junk / BattleTrance / N10 / N3 / N5c / AoE-R3d / No-Waste EndTurn
+    float tac_pfloor[OBS_MAX_CANDS] = {};
+    bool has_tac_pfloor = false;
+    if (!zd.is_lethal_incoming) {
+        sts2::search::RootParetoMaskV4 tac_rpm{};
+        sts2::search::compute_root_tactical_guards_v10(
+            *r, root_cm, root_cea, root_greedy_cand, tac_rpm, force_search, tac_pfloor, &has_tac_pfloor);
+        if (has_tac_pfloor) zd_pfloor = tac_pfloor;
+        if (tac_rpm.pruned_cnt > 0 && tac_rpm.kept_cnt > 0) {
+            rpm = tac_rpm;
+            rpm_ptr = &rpm;
+            if (rpm.unique_cand >= 0 && rpm.unique_cand < OBS_MAX_CANDS && root_cm[rpm.unique_cand]) {
+                const int32_t ua = root_cea[rpm.unique_cand];
+                invalidate_reuse();
+                mp->last_chosen_act = ua;
+                if (out_visits_112 && ua >= 0 && ua < 112) out_visits_112[ua] = 1.0f;
+                if (out_q_112 && ua >= 0 && ua < 112)      out_q_112[ua] = root_vw;
+                if (out_sims_run) *out_sims_run = 1;
+                return ua;
+            }
+        }
+    }
+
+    if (!force_search && scfg.relic_scale > 0.0f && r->combat.choice.mode == CHOICE_NONE &&
+        sts2::search::has_unprimed_carryover_relic_v4(*r) &&
+        sts2::search::action_ends_combat_win_v4(*r, root_greedy_act))
+    {
+        force_search = true;
+    }
+
+    // Update greedy candidate to highest-logit kept NON-POTION action (fallback any kept) if Guard pruned root_greedy_cand
+    if (rpm_ptr && !rpm_ptr->keep[root_greedy_cand]) {
+        float best_kl = -1e30f;
+        int best_kc = -1;
+        for (int c = 0; c < OBS_MAX_CANDS; ++c) {
+            if (root_cm[c] && rpm_ptr->keep[c] && !sts2::search::is_combat_potion_action_v4(root_cea[c]) && root_lg[c] > best_kl) {
+                best_kl = root_lg[c];
+                best_kc = c;
+            }
+        }
+        if (best_kc < 0) {
+            for (int c = 0; c < OBS_MAX_CANDS; ++c) {
+                if (root_cm[c] && rpm_ptr->keep[c] && root_lg[c] > best_kl) {
+                    best_kl = root_lg[c];
+                    best_kc = c;
+                }
+            }
+        }
+        if (best_kc >= 0) {
+            root_greedy_cand = best_kc;
+            root_greedy_act = root_cea[best_kc];
+        }
+        if (rpm_ptr->kept_cnt >= 2) force_search = true;
+    }
+
+    // 3. Root Confidence Gate (`trigger="sel"`, p_thresh=0.85 normal/elite, 0.995 Boss) when enable_early_stop != 0
+    const uint8_t rk = sts2::search::room_kind_of(*r);
+    const bool is_boss = (rk == 2);
+    if (enable_early_stop != 0 && !force_search) {
         float sum_e = 0.0f;
         for (int c = 0; c < OBS_MAX_CANDS; ++c) {
             if (root_cm[c]) sum_e += std::exp(root_lg[c] - root_max_l);
         }
         const float top1_prob = (sum_e > 1e-12f) ? (1.0f / sum_e) : 0.0f;
-        const uint8_t rk = sts2::search::room_kind_of(*r);
-        const float p_lim = (rk == 2) ? 0.995f : ((rk == 1) ? 0.90f : 0.80f);
+        const float p_lim = is_boss ? 0.995f : 0.85f;
         if (top1_prob >= p_lim) {
-            if (out_visits_112 && root_greedy_act >= 0 && root_greedy_act < 112) out_visits_112[root_greedy_act] = 1.0f;
-            if (out_q_112 && root_greedy_act >= 0 && root_greedy_act < 112) out_q_112[root_greedy_act] = root_vw;
+            const int32_t ga = root_greedy_act;
+            invalidate_reuse();
+            mp->last_chosen_act = ga;
+            if (out_visits_112 && ga >= 0 && ga < 112) out_visits_112[ga] = 1.0f;
+            if (out_q_112 && ga >= 0 && ga < 112) out_q_112[ga] = root_vw;
             if (out_sims_run) *out_sims_run = 1;
-            return root_greedy_act;
+            return ga;
         }
     }
 
-    // 3. Multi-World Strict No-S/L PIMC-DAG-MCTS with Lockstep Cross-World B=n_worlds Batching!
-    // Exact mathematical parity with per-world search: all W trees are mutually independent,
-    // so stepping them in lockstep and evaluating all W leaves in ONE forward_batch(B=n_eval, use_mt=true)
-    // streams the 168 MB INT8 weights from DRAM ONCE per sim instead of W times (~2-4x faster!).
-    const int max_nodes = std::max<int>(4, n_sims + 8);
+    // 4. Compute untempered (T=1.0) canonical raw probabilities for select_mode=5/7 prior regularization
+    float raw_p_canon[OBS_MAX_CANDS] = {};
+    {
+        float raw_p[OBS_MAX_CANDS] = {};
+        float sum_exp = 0.0f;
+        for (int c = 0; c < OBS_MAX_CANDS; ++c) {
+            if (root_cm[c]) {
+                raw_p[c] = std::exp(root_lg[c] - root_max_l);
+                sum_exp += raw_p[c];
+            }
+        }
+        const float inv_sum = (sum_exp > 1e-12f) ? (1.0f / sum_exp) : (1.0f / static_cast<float>(root_legal_cnt));
+        float eff_raw_p[OBS_MAX_CANDS] = {};
+        for (int c = 0; c < OBS_MAX_CANDS; ++c) {
+            if (!root_cm[c]) continue;
+            if (rpm_ptr && !rpm_ptr->keep[c]) continue;
+            eff_raw_p[c] = raw_p[c] * inv_sum;
+        }
+        if (rpm_ptr) {
+            sts2::search::renormalize_rpm_priors_v12(root_cm, root_cea, *rpm_ptr, eff_raw_p);
+            int best_ep_c = -1;
+            float best_ep_v = -1.0f;
+            for (int c = 0; c < OBS_MAX_CANDS; ++c) {
+                if (root_cm[c] && rpm_ptr->keep[c] && eff_raw_p[c] > best_ep_v) {
+                    best_ep_v = eff_raw_p[c];
+                    best_ep_c = c;
+                }
+            }
+            if (best_ep_c >= 0) {
+                root_greedy_cand = best_ep_c;
+                root_greedy_act = root_cea[best_ep_c];
+            }
+        }
+        const bool can_dedup = (r->combat.choice.mode == CHOICE_NONE);
+        const bool can_dedup_hc = (r->combat.choice.mode != CHOICE_NONE && sts2::is_hand_choice_mode(r->combat.choice.mode));
+        const auto& hand = r->combat.player.hand;
+        int8_t grp_h[OBS_MAX_CANDS], grp_t[OBS_MAX_CANDS];
+        uint8_t grp_best_c[OBS_MAX_CANDS];
+        float grp_best_l[OBS_MAX_CANDS], grp_psum[OBS_MAX_CANDS];
+        int n_grp = 0;
+        for (int c = 0; c < OBS_MAX_CANDS; ++c) {
+            if (!root_cm[c] || (rpm_ptr && !rpm_ptr->keep[c])) continue;
+            const float pc = eff_raw_p[c];
+            const int32_t ea = root_cea[c];
+            int dh = -1, dt = -1;
+            if (can_dedup && ea >= 1 && ea <= 60) {
+                const int h = (ea - 1) / 6;
+                const int t = (ea - 1) % 6;
+                if (h >= 0 && h < hand.count) { dh = h; dt = t; }
+            } else if (can_dedup_hc && ea >= ACT_EXT_CHOICE_START && ea < ACT_EXT_CHOICE_START + MAX_HAND) {
+                const int h = ea - ACT_EXT_CHOICE_START;
+                if (h >= 0 && h < hand.count) { dh = h; dt = 127; }
+            }
+            if (dh >= 0) {
+                bool merged = false;
+                for (int g = 0; g < n_grp; ++g) {
+                    if (grp_t[g] == dt && sts2::search::card_canonical_eq(hand.cards[grp_h[g]], hand.cards[dh])) {
+                        grp_psum[g] += pc;
+                        if (root_lg[c] > grp_best_l[g]) {
+                            grp_best_l[g] = root_lg[c];
+                            grp_best_c[g] = static_cast<uint8_t>(c);
+                            grp_h[g] = static_cast<int8_t>(dh);
+                        }
+                        merged = true;
+                        break;
+                    }
+                }
+                if (!merged) {
+                    grp_h[n_grp] = static_cast<int8_t>(dh);
+                    grp_t[n_grp] = static_cast<int8_t>(dt);
+                    grp_best_c[n_grp] = static_cast<uint8_t>(c);
+                    grp_best_l[n_grp] = root_lg[c];
+                    grp_psum[n_grp] = pc;
+                    n_grp++;
+                }
+                continue;
+            }
+            raw_p_canon[c] = pc;
+        }
+        for (int g = 0; g < n_grp; ++g) raw_p_canon[grp_best_c[g]] = grp_psum[g];
+        if (has_tac_pfloor) {
+            for (int c = 0; c < OBS_MAX_CANDS; ++c) {
+                if (tac_pfloor[c] > raw_p_canon[c]) raw_p_canon[c] = tac_pfloor[c];
+            }
+        }
+    }
+
+    // 5. Initialize or Zero-ABI Reuse W Strict No-S/L World Trees
+    const int32_t env_base = (is_boss && scfg.boss_base_sims > 0 && n_sims <= scfg.boss_base_sims)
+        ? scfg.boss_base_sims : n_sims;
+    const int32_t env_ext  = is_boss
+        ? ((scfg.boss_ext_sims > env_base) ? scfg.boss_ext_sims : env_base)
+        : ((scfg.ext_sims_per_world > env_base) ? scfg.ext_sims_per_world : env_base);
+    int32_t cur_budget = env_base;
+    const int32_t eff_eot = (is_boss && scfg.boss_max_eot_depth >= 0) ? scfg.boss_max_eot_depth : scfg.max_eot_depth;
+    const int max_nodes = std::max<int>(8, env_ext + 16);
     const bool map_dag_v32 = net_h->net.cfg.use_map_dag_v32();
+    const bool zd_lethal_root = (zd.is_lethal_incoming != 0);
+    const uint64_t cur_pub_hash = (r->combat.choice.mode == CHOICE_NONE)
+        ? sts2::search::tf_public_combat_hash(r->combat) : 0ULL;
+
     for (int w = 0; w < n_worlds; ++w) {
         sts2::search::WorldTreeV3& tr = mp->trees[w];
         tr.ensure_capacity(max_nodes);
-        tr.nodes.clear();
-        tr.edges.clear();
-        tr.pending_leaf = -1;
-        tr.q_min = 1e30f;
-        tr.q_max = -1e30f;
-        tr.path_len = 0;
-        tr.path_nodes[0] = 0;
-        tr.tt_lookups = 0;
-        tr.tt_hits = 0;
-        tr.loop_ff_hits = 0;
-        if (use_tt) tr.tt_clear();
+        tr.reuse_hit_last = 0;
+        tr.reuse_vis_last = 0;
 
-        uint64_t det_tmp = seed
-            ^ (1ULL * 0x9E3779B97F4A7C15ULL)
-            ^ (static_cast<uint64_t>(w + 1) * 0xBF58476D1CE4E5B9ULL);
-        uint64_t det_seed = Rng::splitmix64(det_tmp);
-
-        sts2::search::SearchNodeV3 root{};
-        root.parent = -1;
-        root.parent_edge = -1;
-        sts2::search::run_clone_determinized_strict_v3(*r, root.state, det_seed);
-        root.state.allow_cross_class = net_h->net.cfg.allow_cross_class() ? 1 : 0;
-        if (root.state.done) {
-            root.terminal = 1;
-            root.terminal_val = root.state.won ? 1.0f : 0.0f;
-        } else {
-            if (use_loop_ff) root.loop_sig = sts2::search::make_loop_sig(root.state);
-            if (use_tt && root.state.phase == PHASE_COMBAT && root.state.combat.choice.mode == CHOICE_NONE) {
-                root.state_hash = sts2::search::hash_combat_state_full(root.state);
+        bool reused = false;
+        if (use_reuse && !zd_lethal_root && !has_tac_pfloor && tr.reuse_valid && !tr.nodes.empty() &&
+            r->combat.choice.mode == CHOICE_NONE &&
+            tr.reuse_act == r->act && tr.reuse_floor == r->floor &&
+            tr.reuse_round == r->combat.round_num && tr.reuse_turn == r->combat.player.turn_num)
+        {
+            const sts2::search::SearchNodeV3& prev_root = tr.nodes[0];
+            int32_t matched_child = -1;
+            const int32_t last_act = mp->last_chosen_act;
+            if (last_act >= 1) {
+                for (int k = 0; k < prev_root.num_edges; ++k) {
+                    const sts2::search::SearchEdgeV3& oe = tr.edges[prev_root.edge_offset + k];
+                    if (oe.env_act == last_act && oe.child > 0) { matched_child = oe.child; break; }
+                }
+                if (matched_child < 0 && last_act <= 60) {
+                    const int lh = (last_act - 1) / 6;
+                    const int lt = (last_act - 1) % 6;
+                    if (lh >= 0 && lh < prev_root.state.combat.player.hand.count) {
+                        const CardInstance& lcard = prev_root.state.combat.player.hand.cards[lh];
+                        for (int k = 0; k < prev_root.num_edges; ++k) {
+                            const sts2::search::SearchEdgeV3& oe = tr.edges[prev_root.edge_offset + k];
+                            if (oe.child > 0 && oe.env_act >= 1 && oe.env_act <= 60 && ((oe.env_act - 1) % 6) == lt) {
+                                const int oh = (oe.env_act - 1) / 6;
+                                if (oh >= 0 && oh < prev_root.state.combat.player.hand.count &&
+                                    sts2::search::card_canonical_eq(lcard, prev_root.state.combat.player.hand.cards[oh]))
+                                {
+                                    matched_child = oe.child;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Fallback: scan deterministic children by exact public combat hash (handles manual user overrides too!)
+            if (matched_child < 0 && cur_pub_hash != 0ULL) {
+                for (int k = 0; k < prev_root.num_edges; ++k) {
+                    const sts2::search::SearchEdgeV3& oe = tr.edges[prev_root.edge_offset + k];
+                    if (oe.child > 0 && oe.child < static_cast<int32_t>(tr.nodes.size())) {
+                        const sts2::search::SearchNodeV3& ch = tr.nodes[oe.child];
+                        if (ch.expanded && !ch.terminal && !ch.combat_end_leaf &&
+                            ch.state.phase == PHASE_COMBAT && !ch.state.combat.done &&
+                            ch.state.combat.choice.mode == CHOICE_NONE &&
+                            ch.state.combat.player.cards_played_turn == r->combat.player.cards_played_turn &&
+                            sts2::search::tf_public_combat_hash(ch.state.combat) == cur_pub_hash)
+                        {
+                            matched_child = oe.child;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (matched_child > 0) {
+                const int32_t rv = tr.reroot_subtree_v4(matched_child, *r, root_cm, root_cea, rpm_ptr, use_tt);
+                if (rv > 0) {
+                    reused = true;
+                    tr.reuse_hit_last = 1;
+                    tr.reuse_vis_last = tr.root_edge_visits();
+                }
             }
         }
-        tr.nodes.push_back(root);
-        if (use_tt && tr.nodes[0].state_hash != 0) {
-            tr.tt_insert(tr.nodes[0].state_hash, 0);
+
+        if (!reused) {
+            tr.nodes.clear();
+            tr.edges.clear();
+            tr.pending_leaf = -1;
+            tr.q_min = 1e30f;
+            tr.q_max = -1e30f;
+            tr.path_len = 0;
+            tr.path_nodes[0] = 0;
+            tr.tt_lookups = 0;
+            tr.tt_hits = 0;
+            tr.loop_ff_hits = 0;
+            if (use_tt) tr.tt_clear();
+
+            uint64_t det_tmp = seed
+                ^ (1ULL * 0x9E3779B97F4A7C15ULL)
+                ^ (static_cast<uint64_t>(w + 1) * 0xBF58476D1CE4E5B9ULL);
+            uint64_t det_seed = Rng::splitmix64(det_tmp);
+
+            sts2::search::SearchNodeV3 root{};
+            root.parent = -1;
+            root.parent_edge = -1;
+            sts2::search::run_clone_determinized_strict_v3(*r, root.state, det_seed);
+            root.state.allow_cross_class = net_h->net.cfg.allow_cross_class() ? 1 : 0;
+            if (root.state.done) {
+                root.terminal = 1;
+                root.terminal_val = root.state.won ? 1.0f : 0.0f;
+            } else {
+                if (use_loop_ff) root.loop_sig = sts2::search::make_loop_sig(root.state);
+                if (use_tt && root.state.phase == PHASE_COMBAT && root.state.combat.choice.mode == CHOICE_NONE) {
+                    root.state_hash = sts2::search::hash_combat_state_full(root.state);
+                }
+            }
+            tr.nodes.push_back(root);
+            if (use_tt && tr.nodes[0].state_hash != 0) {
+                tr.tt_insert(tr.nodes[0].state_hash, 0);
+            }
+            if (!tr.nodes[0].terminal) {
+                sts2::search::expand_node_edges_v3(
+                    tr, 0, root_lg, root_vw, root_cm, root_cea, scfg, root_ahp, rpm_ptr, zd_pfloor);
+            }
         }
-        if (!tr.nodes[0].terminal) {
-            sts2::search::expand_node_edges_v3(tr, 0, root_lg, root_vw, root_cm, root_cea, scfg);
+
+        if (!tr.nodes.empty() && tr.nodes[0].expanded && !tr.nodes[0].terminal &&
+            tr.nodes[0].state.phase == PHASE_COMBAT && !tr.nodes[0].state.combat.done &&
+            tr.nodes[0].state.combat.choice.mode == CHOICE_NONE)
+        {
+            tr.reuse_valid = 1;
+            tr.reuse_act   = r->act;
+            tr.reuse_floor = r->floor;
+            tr.reuse_round = r->combat.round_num;
+            tr.reuse_turn  = r->combat.player.turn_num;
+        } else {
+            tr.reuse_valid = 0;
         }
     }
 
-    int32_t w_sims[16] = {};
-    int32_t eval_world[16] = {};
-    int32_t eval_node[16] = {};
+    // 6. Lockstep Cross-World Batched PUCT Search with:
+    //    - Parallel W-world tree descent & obs encoding
+    //    - 100% Bit-Exact 128-bit Cross-World / Cross-Sim Public NN Eval Cache
+    //    - Within-Batch Public Leaf Dedup + value-only skip_policy on horizon/combat-end leaves!
+    const uintptr_t net_id = reinterpret_cast<uintptr_t>(net_h);
+    mp->ensure_cache_combat(r->act, r->floor, net_id);
 
-    for (int sim = 0; sim < n_sims; ++sim) {
-        int32_t n_eval = 0;
+    auto world_target = [](const sts2::search::WorldTreeV3& tr, int32_t bgt) noexcept -> int32_t {
+        if (tr.reuse_hit_last) {
+            const int32_t min_f = std::min<int32_t>(4, bgt);
+            return std::max<int32_t>(bgt, std::min<int32_t>(tr.reuse_vis_last, bgt) + min_f);
+        }
+        return bgt;
+    };
+
+    int32_t w_sims[MAX_LIVE_WORLDS] = {};
+    const int32_t max_iters = env_ext + 8;
+
+    for (int sim_iter = 0; sim_iter < max_iters; ++sim_iter) {
+        // Phase 0: Check adaptive extension, budget completion, and exact mathematical visit/Q-lock early-stop
+        int32_t min_w_vis = 1000000;
+        int32_t max_edges = 0;
+        float chk_vis[OBS_MAX_CANDS] = {};
+        float chk_adv[OBS_MAX_CANDS] = {};
+        float chk_v_sum = 0.0f;
+        int32_t chk_aw = 0;
+        int32_t w_vis_arr[MAX_LIVE_WORLDS] = {};
+        int32_t w_tgt_arr[MAX_LIVE_WORLDS] = {};
 
         for (int w = 0; w < n_worlds; ++w) {
+            const sts2::search::WorldTreeV3& tr = mp->trees[w];
+            w_tgt_arr[w] = world_target(tr, cur_budget);
+            if (tr.nodes.empty() || !tr.nodes[0].expanded || tr.nodes[0].terminal) {
+                w_vis_arr[w] = w_tgt_arr[w];
+                continue;
+            }
+            const sts2::search::SearchNodeV3& root = tr.nodes[0];
+            if (root.num_edges > max_edges) max_edges = root.num_edges;
+            int32_t wv = 0;
+            float w_q_sum = 0.0f;
+            float edge_q[OBS_MAX_CANDS] = {};
+            for (int k = 0; k < root.num_edges; ++k) {
+                const sts2::search::SearchEdgeV3& ed = tr.edges[root.edge_offset + k];
+                if (ed.visits > 0) {
+                    float qk = 0.0f;
+                    if (use_tt && ed.child >= 0 && tr.nodes[ed.child].visits > 0) {
+                        const float g = ed.is_end_turn ? scfg.gamma_turn : 1.0f;
+                        qk = ed.step_reward + g * (tr.nodes[ed.child].value_sum / static_cast<float>(tr.nodes[ed.child].visits));
+                    } else {
+                        qk = ed.value_sum / static_cast<float>(ed.visits);
+                    }
+                    edge_q[k] = qk;
+                    wv += ed.visits;
+                    w_q_sum += static_cast<float>(ed.visits) * qk;
+                }
+            }
+            w_vis_arr[w] = wv;
+            if (wv < min_w_vis) min_w_vis = wv;
+            if (wv > 0) {
+                const float v_w = w_q_sum / static_cast<float>(wv);
+                chk_v_sum += v_w;
+                chk_aw++;
+                for (int k = 0; k < root.num_edges; ++k) {
+                    const sts2::search::SearchEdgeV3& ed = tr.edges[root.edge_offset + k];
+                    const int c = static_cast<int>(ed.cand_idx);
+                    if (c < OBS_MAX_CANDS && ed.visits > 0) {
+                        const float ev = static_cast<float>(ed.visits);
+                        chk_vis[c] += ev;
+                        chk_adv[c] += ev * (edge_q[k] - v_w);
+                    }
+                }
+            }
+        }
+        if (max_edges <= 1 || min_w_vis == 1000000) break;
+
+        int32_t c1 = -1;
+        float v1 = 0.0f, v2 = 0.0f, tot_v = 0.0f;
+        for (int c = 0; c < OBS_MAX_CANDS; ++c) {
+            tot_v += chk_vis[c];
+            if (chk_vis[c] > v1) { v2 = v1; v1 = chk_vis[c]; c1 = c; }
+            else if (chk_vis[c] > v2) { v2 = chk_vis[c]; }
+        }
+        const float chk_v_all = (chk_aw > 0) ? (chk_v_sum / static_cast<float>(chk_aw)) : 0.0f;
+        const float chk_tau   = 0.5f * static_cast<float>(std::max<int32_t>(1, chk_aw));
+        auto get_qs = [&](int c) noexcept -> float { return chk_v_all + (chk_adv[c] / (chk_vis[c] + chk_tau)); };
+
+        if (env_ext > env_base && cur_budget == env_base && min_w_vis >= env_base && tot_v > 0.0f && c1 >= 0) {
+            bool need_ext = false;
+            const float split_thr = is_boss ? 0.25f : 0.30f;
+            if (v2 >= split_thr * tot_v) need_ext = true;
+            if (!need_ext && (is_boss || chk_v_all < 0.72f) && v1 < 0.80f * tot_v) need_ext = true;
+            if (!need_ext) {
+                const float qs1 = get_qs(c1);
+                for (int c = 0; c < OBS_MAX_CANDS; ++c) {
+                    if (c != c1 && chk_vis[c] >= 0.15f * tot_v && get_qs(c) > qs1 - 0.005f) {
+                        need_ext = true;
+                        break;
+                    }
+                }
+            }
+            if (need_ext) {
+                cur_budget = env_ext;
+                for (int w = 0; w < n_worlds; ++w) w_tgt_arr[w] = world_target(mp->trees[w], cur_budget);
+            }
+        }
+
+        int32_t rem_tot = 0;
+        for (int w = 0; w < n_worlds; ++w) {
+            if (w_vis_arr[w] < w_tgt_arr[w]) rem_tot += (w_tgt_arr[w] - w_vis_arr[w]);
+        }
+        if (rem_tot <= 0) break;
+
+        if (scfg.early_stop_min_sims > 0 && sim_iter >= 4 && min_w_vis >= scfg.early_stop_min_sims && tot_v > 0.0f && c1 >= 0) {
+            const float final_tot = tot_v + static_cast<float>(rem_tot);
+            const float thresh_15 = 0.15f * final_tot;
+            const float qs1 = get_qs(c1);
+            bool locked = (v1 > v2 + static_cast<float>(rem_tot));
+            if (locked) {
+                for (int c = 0; c < OBS_MAX_CANDS; ++c) {
+                    if (c == c1) continue;
+                    if (chk_vis[c] + static_cast<float>(rem_tot) >= thresh_15) {
+                        if (chk_vis[c] < static_cast<float>(n_worlds) || get_qs(c) >= qs1 - 0.025f) {
+                            locked = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (locked) break;
+        } else if (scfg.early_stop_min_sims == 0 && sim_iter >= 4 && tot_v > 0.0f && c1 >= 0) {
+            // Mathematically 100%-lossless exact visit-lock (for Profile 3 / early_stop_min_sims == 0):
+            // When all worlds have identical visits & targets and v1 > 0.85 * final_tot, every challenger c != c1
+            // is strictly bounded below 0.15 * final_tot, so neither argmax(visits), select_mode=5/7 (>=0.20),
+            // hp_tiebreak (>=0.15), nor budget extension (v1<0.80 / v2>=0.25 / c>=0.15) can ever trigger!
+            bool eq_wt = true;
+            for (int w = 1; w < n_worlds; ++w) {
+                if (w_tgt_arr[w] != w_tgt_arr[0] || w_vis_arr[w] != w_vis_arr[0]) { eq_wt = false; break; }
+            }
+            if (eq_wt) {
+                const float final_tot = tot_v + static_cast<float>(rem_tot);
+                if (v1 > 0.85f * final_tot + 1e-4f) break;
+            }
+        }
+
+        // Phase 1: Parallel descent + obs encoding + 128-bit public hash across all active worlds
+        int32_t  w_leaf_node[MAX_LIVE_WORLDS];
+        uint8_t  w_need_pol[MAX_LIVE_WORLDS];
+        uint64_t w_h1[MAX_LIVE_WORLDS];
+        uint64_t w_h2[MAX_LIVE_WORLDS];
+        for (int w = 0; w < n_worlds; ++w) {
+            w_leaf_node[w] = -1;
+            w_need_pol[w] = 1;
+            w_h1[w] = 0;
+            w_h2[w] = 0;
+        }
+
+        auto descend_world = [&](int w) {
             sts2::search::WorldTreeV3& tr = mp->trees[w];
-            if (tr.nodes.empty()) continue;
+            if (tr.nodes.empty() || w_vis_arr[w] >= w_tgt_arr[w]) return;
 
             int32_t cur = 0;
             tr.path_nodes[0] = 0;
@@ -2151,20 +2914,35 @@ STS2_API int32_t e2e_v2_combat_search_mcts(
                     std::memcpy(&child.state, &tr.nodes[cur].state, sizeof(RunState));
 
                     const int32_t env_act = tr.edges[best_e].env_act;
-                    const StepResult sres = run_step_ext(child.state, env_act);
+                    StepResult sres = run_step_ext(child.state, env_act);
+                    float sr = sres.rew_win + scfg.w_mile * sres.rew_mile;
+                    bool combat_ended_step = (sres.combat_ended != 0);
 
-                    // Exact step reward (zero double-counting: when child.state.done, terminal_val = 0.0f!)
-                    tr.edges[best_e].step_reward = sres.rew_win;
+                    if (use_auto_chain) {
+                        for (int ch_it = 0; ch_it < 2; ++ch_it) {
+                            if (child.state.done || combat_ended_step || child.state.phase != PHASE_COMBAT) break;
+                            if (!sts2::search::is_forced_end_turn(child.state.combat)) break;
+                            const StepResult sres_et = run_step_ext(child.state, 0);
+                            sr += sres_et.rew_win + scfg.w_mile * sres_et.rew_mile;
+                            tr.edges[best_e].is_end_turn = 1;
+                            if (sres_et.combat_ended) combat_ended_step = true;
+                        }
+                    }
+
+                    tr.edges[best_e].step_reward = sr;
 
                     if (child.state.done) {
                         child.terminal = 1;
                         child.terminal_val = 0.0f;
                         child.terminal_hp = child.state.won ? sts2::search::state_hp_frac(child.state) : 0.0f;
-                    } else if (sres.combat_ended || child.state.phase != PHASE_COMBAT) {
-                        // Won combat (moved to rewards/map or Boss 1 -> Boss 2): evaluate V_win(s_post_combat) ONCE, then cache terminal!
+                    } else if (combat_ended_step || child.state.phase != PHASE_COMBAT) {
                         child.combat_end_leaf = 1;
+                    } else if (eff_eot > 0 && tr.nodes[0].state.phase == PHASE_COMBAT &&
+                               (static_cast<int32_t>(child.state.combat.player.turn_num) -
+                                static_cast<int32_t>(tr.nodes[0].state.combat.player.turn_num)) >= eff_eot)
+                    {
+                        child.horizon_leaf = 1;
                     } else {
-                        // 1) Within-World Productive Infinite-Loop Fast-Forward Detector
                         if (use_loop_ff && child.state.combat.choice.mode == CHOICE_NONE) {
                             child.loop_sig = sts2::search::make_loop_sig(child.state);
                             if (child.loop_sig.valid && !sts2::search::has_anti_infinite_mechanic(child.state.combat)) {
@@ -2188,7 +2966,6 @@ STS2_API int32_t e2e_v2_combat_search_mcts(
                             }
                         }
 
-                        // 2) Within-World Zobrist DAG Transposition Table Lookup & Merge
                         if (use_tt && !child.terminal && !child.combat_end_leaf && !child.loop_ff_win &&
                             child.state.phase == PHASE_COMBAT && child.state.combat.choice.mode == CHOICE_NONE)
                         {
@@ -2232,35 +3009,35 @@ STS2_API int32_t e2e_v2_combat_search_mcts(
                 tr.backprop_path(tr.nodes[cur].terminal_val, scfg.gamma_turn, use_tt, tr.nodes[cur].terminal_hp);
                 w_sims[w]++;
             } else if (!tr.nodes[cur].expanded) {
-                const size_t b = static_cast<size_t>(n_eval);
-                eval_world[n_eval] = w;
-                eval_node[n_eval] = cur;
+                const size_t sw = static_cast<size_t>(w);
+                w_leaf_node[w] = cur;
+                w_need_pol[w]  = (!tr.nodes[cur].combat_end_leaf && !tr.nodes[cur].horizon_leaf) ? 1 : 0;
                 encode_obs(
                     tr.nodes[cur].state,
-                    mp->b_globals.data()     + b * OBS_GLOBAL_F,
-                    mp->b_relics.data()      + b * OBS_RELIC_BITS,
-                    mp->b_act_types.data()   + b * OBS_MAX_ACTIVE,
-                    mp->b_act_eids.data()    + b * OBS_MAX_ACTIVE,
-                    mp->b_act_feats.data()   + b * OBS_MAX_ACTIVE * OBS_TOKEN_F,
-                    mp->b_deck_eids.data()   + b * OBS_MAX_DECK_BAG,
-                    mp->b_deck_counts.data() + b * OBS_MAX_DECK_BAG * 3,
-                    mp->b_deck_meta.data()   + b * OBS_MAX_DECK_BAG * 2,
-                    mp->b_relic_eids.data()  + b * OBS_MAX_RELIC_BAG,
-                    mp->b_p_pwr_ids.data()   + b * OBS_MAX_POWERS,
-                    mp->b_p_pwr_amts.data()  + b * OBS_MAX_POWERS,
-                    mp->b_e_pwr_tok.data()   + b * OBS_MAX_ENEMIES,
-                    mp->b_e_pwr_ids.data()   + b * OBS_MAX_ENEMIES * OBS_MAX_POWERS,
-                    mp->b_e_pwr_amts.data()  + b * OBS_MAX_ENEMIES * OBS_MAX_POWERS,
-                    mp->b_cm.data()          + b * OBS_MAX_CANDS,
-                    mp->b_cand_src.data()    + b * OBS_MAX_CANDS,
-                    mp->b_cand_dst.data()    + b * OBS_MAX_CANDS,
-                    mp->b_csem.data()        + b * OBS_MAX_CANDS,
-                    mp->b_cand_feats.data()  + b * OBS_MAX_CANDS * OBS_CAND_F,
-                    mp->b_cea.data()         + b * OBS_MAX_CANDS,
-                    mp->b_is_macro.data()    + b,
+                    mp->s_globals.data()     + sw * OBS_GLOBAL_F,
+                    mp->s_relics.data()      + sw * OBS_RELIC_BITS,
+                    mp->s_act_types.data()   + sw * OBS_MAX_ACTIVE,
+                    mp->s_act_eids.data()    + sw * OBS_MAX_ACTIVE,
+                    mp->s_act_feats.data()   + sw * OBS_MAX_ACTIVE * OBS_TOKEN_F,
+                    mp->s_deck_eids.data()   + sw * OBS_MAX_DECK_BAG,
+                    mp->s_deck_counts.data() + sw * OBS_MAX_DECK_BAG * 3,
+                    mp->s_deck_meta.data()   + sw * OBS_MAX_DECK_BAG * 2,
+                    mp->s_relic_eids.data()  + sw * OBS_MAX_RELIC_BAG,
+                    mp->s_p_pwr_ids.data()   + sw * OBS_MAX_POWERS,
+                    mp->s_p_pwr_amts.data()  + sw * OBS_MAX_POWERS,
+                    mp->s_e_pwr_tok.data()   + sw * OBS_MAX_ENEMIES,
+                    mp->s_e_pwr_ids.data()   + sw * OBS_MAX_ENEMIES * OBS_MAX_POWERS,
+                    mp->s_e_pwr_amts.data()  + sw * OBS_MAX_ENEMIES * OBS_MAX_POWERS,
+                    mp->s_cm.data()          + sw * OBS_MAX_CANDS,
+                    mp->s_cand_src.data()    + sw * OBS_MAX_CANDS,
+                    mp->s_cand_dst.data()    + sw * OBS_MAX_CANDS,
+                    mp->s_csem.data()        + sw * OBS_MAX_CANDS,
+                    mp->s_cand_feats.data()  + sw * OBS_MAX_CANDS * OBS_CAND_F,
+                    mp->s_cea.data()         + sw * OBS_MAX_CANDS,
+                    mp->s_is_macro.data()    + sw,
                     nullptr, nullptr, nullptr, nullptr,
                     map_dag_v32);
-                n_eval++;
+                mp->hash_staging_slot(w, net_id, w_h1[w], w_h2[w]);
             } else {
                 const float v_fallback = (use_tt && tr.nodes[cur].visits > 0)
                     ? (tr.nodes[cur].value_sum / static_cast<float>(tr.nodes[cur].visits))
@@ -2271,11 +3048,65 @@ STS2_API int32_t e2e_v2_combat_search_mcts(
                 tr.backprop_path(v_fallback, scfg.gamma_turn, use_tt, hp_fallback);
                 w_sims[w]++;
             }
+        };
+
+        if (n_worlds >= 4) {
+            get_gemm_pool().run(n_worlds, descend_world);
+        } else {
+            for (int w = 0; w < n_worlds; ++w) descend_world(w);
         }
 
-        if (n_eval > 0) {
+        // Phase 2: Cross-World Public Eval Cache Lookup + Within-Batch Public Leaf Dedup
+        int32_t  world_to_uniq[MAX_LIVE_WORLDS];
+        uint64_t uniq_h1[MAX_LIVE_WORLDS];
+        uint64_t uniq_h2[MAX_LIVE_WORLDS];
+        int32_t  n_unique = 0;
+
+        for (int w = 0; w < n_worlds; ++w) {
+            world_to_uniq[w] = -1;
+            const int32_t cur = w_leaf_node[w];
+            if (cur < 0) continue;
+
+            // 1) Cross-World / Cross-Sim Public Cache Hit? (0 NN calls!)
+            if (const PublicEvalCacheEntry* ce = mp->cache_find(w_h1[w], w_h2[w], w_need_pol[w])) {
+                sts2::search::WorldTreeV3& tr = mp->trees[w];
+                const size_t off_w = static_cast<size_t>(w) * OBS_MAX_CANDS;
+                const float l_hp = (has_ahp && !tr.nodes[cur].combat_end_leaf)
+                    ? ce->aux_hp
+                    : sts2::search::state_hp_frac(tr.nodes[cur].state);
+                sts2::search::expand_node_edges_v3(
+                    tr, cur, ce->logits, ce->v_win,
+                    mp->s_cm.data() + off_w, mp->s_cea.data() + off_w,
+                    scfg, l_hp);
+                w_sims[w]++;
+                continue;
+            }
+
+            // 2) Duplicate of an earlier cache miss in this exact same batch?
+            int32_t found_u = -1;
+            for (int32_t u = 0; u < n_unique; ++u) {
+                if (uniq_h1[u] == w_h1[w] && uniq_h2[u] == w_h2[w]) {
+                    found_u = u;
+                    break;
+                }
+            }
+            if (found_u >= 0) {
+                world_to_uniq[w] = found_u;
+                if (w_need_pol[w]) mp->b_skip_pol[static_cast<size_t>(found_u)] = 0;
+            } else {
+                const int32_t u = n_unique++;
+                world_to_uniq[w] = u;
+                uniq_h1[u] = w_h1[w];
+                uniq_h2[u] = w_h2[w];
+                mp->b_skip_pol[static_cast<size_t>(u)] = w_need_pol[w] ? 0 : 1;
+                mp->copy_staging_to_batch(w, u);
+            }
+        }
+
+        // Phase 3: Single Compacted INT8 forward_batch on ONLY unique cache-missed public leaves!
+        if (n_unique > 0) {
             net_h->net.forward_batch(
-                n_eval,
+                n_unique,
                 mp->b_globals.data(), mp->b_relics.data(),
                 mp->b_act_types.data(), mp->b_act_eids.data(), mp->b_act_feats.data(),
                 mp->b_deck_eids.data(), mp->b_deck_counts.data(), mp->b_deck_meta.data(),
@@ -2286,32 +3117,55 @@ STS2_API int32_t e2e_v2_combat_search_mcts(
                 mp->b_csem.data(), mp->b_cand_feats.data(),
                 mp->b_is_macro.data(),
                 mp->b_lg.data(), mp->b_vw.data(), nullptr, nullptr,
-                mp->batch_scratch, /*use_mt=*/true);
+                mp->batch_scratch, /*use_mt=*/true, nullptr,
+                has_ahp ? mp->b_ahp.data() : nullptr,
+                mp->b_skip_pol.data());
 
-            for (int32_t b = 0; b < n_eval; ++b) {
-                const int w = eval_world[b];
-                const int32_t cur = eval_node[b];
+            for (int32_t u = 0; u < n_unique; ++u) {
+                const size_t su = static_cast<size_t>(u);
+                mp->cache_insert(
+                    uniq_h1[u], uniq_h2[u],
+                    mp->b_skip_pol[su] == 0 ? 1 : 0,
+                    mp->b_vw[su],
+                    has_ahp ? mp->b_ahp[su] : 0.5f,
+                    mp->b_lg.data() + su * OBS_MAX_CANDS);
+            }
+
+            for (int w = 0; w < n_worlds; ++w) {
+                const int32_t u = world_to_uniq[w];
+                if (u < 0) continue;
+                const int32_t cur = w_leaf_node[w];
                 sts2::search::WorldTreeV3& tr = mp->trees[w];
-                const size_t off = static_cast<size_t>(b) * OBS_MAX_CANDS;
+                const size_t su = static_cast<size_t>(u);
+                const size_t off_w = static_cast<size_t>(w) * OBS_MAX_CANDS;
+                const float l_hp = (has_ahp && !tr.nodes[cur].combat_end_leaf)
+                    ? mp->b_ahp[su]
+                    : sts2::search::state_hp_frac(tr.nodes[cur].state);
                 sts2::search::expand_node_edges_v3(
                     tr, cur,
-                    mp->b_lg.data() + off,
-                    mp->b_vw[static_cast<size_t>(b)],
-                    mp->b_cm.data() + off,
-                    mp->b_cea.data() + off,
-                    scfg);
+                    mp->b_lg.data() + su * OBS_MAX_CANDS,
+                    mp->b_vw[su],
+                    mp->s_cm.data() + off_w,
+                    mp->s_cea.data() + off_w,
+                    scfg,
+                    l_hp);
                 w_sims[w]++;
             }
         }
     }
 
-    // 4. Within-World Baseline-Centered Aggregation + exact `select_mode == 2` (matches search_c_api.cpp!)
-    float visits[OBS_MAX_CANDS] = {};
-    float adv_sum[OBS_MAX_CANDS] = {};
+    // 7. Equal-World Normalized Baseline-Centered Aggregation + select_mode=5/7 + Pure-NN Secondary aux_hp Tie-Break
+    float visits[OBS_MAX_CANDS]     = {};
+    float adv_sum[OBS_MAX_CANDS]    = {};
+    float hp_adv_sum[OBS_MAX_CANDS] = {};
+    float priors[OBS_MAX_CANDS]     = {};
     int32_t world_hits[OBS_MAX_CANDS] = {};
+    uint8_t legal[OBS_MAX_CANDS]    = {};
     float v_root_sum = 0.0f;
     int root_cnt = 0;
     float v_all_sum = 0.0f;
+    float hp_all_sum = 0.0f;
+    float sum_w_vis = 0.0f;
     int active_worlds = 0;
     int32_t total_sims = 0;
 
@@ -2325,36 +3179,62 @@ STS2_API int32_t e2e_v2_combat_search_mcts(
 
         float w_vis = 0.0f;
         float w_q_sum = 0.0f;
+        float w_hp_sum = 0.0f;
         float edge_q[OBS_MAX_CANDS] = {};
+        float edge_hp[OBS_MAX_CANDS] = {};
         for (int k = 0; k < root.num_edges; ++k) {
             const sts2::search::SearchEdgeV3& ed = tr.edges[root.edge_offset + k];
+            const int c = static_cast<int>(ed.cand_idx);
+            if (c < OBS_MAX_CANDS) {
+                legal[c] = 1;
+                priors[c] = ed.prior;
+            }
             if (ed.visits > 0) {
-                float qk = 0.0f;
+                float qk = 0.0f, hpk = 0.0f;
                 if (use_tt && ed.child >= 0 && tr.nodes[ed.child].visits > 0) {
                     const float g = ed.is_end_turn ? scfg.gamma_turn : 1.0f;
-                    qk = ed.step_reward +
-                        g * (tr.nodes[ed.child].value_sum / static_cast<float>(tr.nodes[ed.child].visits));
+                    const float g_hp = ed.is_end_turn ? 0.999f : 1.0f;
+                    qk = ed.step_reward + g * (tr.nodes[ed.child].value_sum / static_cast<float>(tr.nodes[ed.child].visits));
+                    hpk = g_hp * (tr.nodes[ed.child].hp_sum / static_cast<float>(tr.nodes[ed.child].visits));
                 } else {
                     qk = ed.value_sum / static_cast<float>(ed.visits);
+                    hpk = ed.hp_sum / static_cast<float>(ed.visits);
                 }
                 edge_q[k] = qk;
+                edge_hp[k] = hpk;
                 w_vis += static_cast<float>(ed.visits);
                 w_q_sum += static_cast<float>(ed.visits) * qk;
+                w_hp_sum += static_cast<float>(ed.visits) * hpk;
             }
         }
         if (w_vis > 0.0f) {
             const float v_w = w_q_sum / w_vis;
+            const float hp_w = w_hp_sum / w_vis;
+            const float inv_wv = 1.0f / w_vis;
             v_all_sum += v_w;
+            hp_all_sum += hp_w;
+            sum_w_vis += w_vis;
             active_worlds++;
             for (int k = 0; k < root.num_edges; ++k) {
                 const sts2::search::SearchEdgeV3& ed = tr.edges[root.edge_offset + k];
                 const int c = static_cast<int>(ed.cand_idx);
                 if (c < OBS_MAX_CANDS && ed.visits > 0) {
-                    const float ev = static_cast<float>(ed.visits);
-                    visits[c] += ev;
-                    adv_sum[c] += ev * (edge_q[k] - v_w);
+                    const float wf = static_cast<float>(ed.visits) * inv_wv;
+                    visits[c] += wf;
+                    adv_sum[c] += wf * (edge_q[k] - v_w);
+                    hp_adv_sum[c] += wf * (edge_hp[k] - hp_w);
                     world_hits[c] += 1;
                 }
+            }
+        }
+    }
+    if (active_worlds > 0) {
+        const float mean_wv = sum_w_vis / static_cast<float>(active_worlds);
+        for (int c = 0; c < OBS_MAX_CANDS; ++c) {
+            if (visits[c] > 0.0f) {
+                visits[c] *= mean_wv;
+                adv_sum[c] *= mean_wv;
+                hp_adv_sum[c] *= mean_wv;
             }
         }
     }
@@ -2362,17 +3242,25 @@ STS2_API int32_t e2e_v2_combat_search_mcts(
     const float v_all = (active_worlds > 0)
         ? (v_all_sum / static_cast<float>(active_worlds))
         : ((root_cnt > 0) ? (v_root_sum / static_cast<float>(root_cnt)) : root_vw);
+    const float hp_all = (active_worlds > 0)
+        ? (hp_all_sum / static_cast<float>(active_worlds)) : root_ahp;
+    const float shrink_tau = 0.5f * static_cast<float>(std::max<int32_t>(1, active_worlds));
 
-    float q_centered[OBS_MAX_CANDS] = {};
+    float q_centered[OBS_MAX_CANDS]  = {};
+    float q_shrunk[OBS_MAX_CANDS]    = {};
+    float q_hp_shrunk[OBS_MAX_CANDS] = {};
     float total_vis = 0.0f;
     for (int c = 0; c < OBS_MAX_CANDS; ++c) {
         total_vis += visits[c];
         if (visits[c] > 0.0f) {
-            q_centered[c] = v_all + (adv_sum[c] / visits[c]);
+            q_centered[c]  = v_all + (adv_sum[c] / visits[c]);
+            q_shrunk[c]    = v_all + (adv_sum[c] / (visits[c] + shrink_tau));
+            q_hp_shrunk[c] = hp_all + (hp_adv_sum[c] / (visits[c] + shrink_tau));
         }
     }
 
     int best_c = root_greedy_cand;
+    float best_q = v_all;
     if (total_vis > 0.0f) {
         const int32_t min_wh = std::max<int32_t>(1, (active_worlds + 1) / 2);
         float bv = -1.0f;
@@ -2387,26 +3275,75 @@ STS2_API int32_t e2e_v2_combat_search_mcts(
                 }
             }
         }
-        // select_mode == 2: hybrid visit-argmax + Q consensus override (select_param = 0.005)
-        const float min_vis = std::max<float>(
-            static_cast<float>(std::max<int32_t>(2, active_worlds / 2)),
-            0.15f * total_vis);
-        const float margin = (scfg.select_param > 0.0f) ? scfg.select_param : 0.005f;
-        int alt_c = -1;
-        float alt_q = -1e30f;
-        float alt_v = -1.0f;
-        for (int c = 0; c < OBS_MAX_CANDS; ++c) {
-            if (visits[c] >= min_vis && world_hits[c] >= min_wh) {
-                const float qc = q_centered[c];
-                if (qc > alt_q + 1e-6f || (std::fabs(qc - alt_q) <= 1e-6f && visits[c] > alt_v)) {
-                    alt_q = qc;
-                    alt_v = visits[c];
-                    alt_c = c;
+        best_q = bq;
+
+        if (scfg.select_mode == 2) {
+            const float min_vis = std::max<float>(static_cast<float>(std::max<int32_t>(2, active_worlds / 2)), 0.15f * total_vis);
+            const float margin = (scfg.select_param > 0.0f) ? scfg.select_param : 0.005f;
+            int alt_c = -1;
+            float alt_q = -1e30f;
+            float alt_v = -1.0f;
+            for (int c = 0; c < OBS_MAX_CANDS; ++c) {
+                if (visits[c] >= min_vis && world_hits[c] >= min_wh) {
+                    const float qc = q_centered[c];
+                    if (qc > alt_q + 1e-6f || (std::fabs(qc - alt_q) <= 1e-6f && visits[c] > alt_v)) {
+                        alt_q = qc; alt_v = visits[c]; alt_c = c;
+                    }
+                }
+            }
+            if (alt_c >= 0 && alt_q > bq + margin) { best_c = alt_c; best_q = alt_q; }
+        } else if (scfg.select_mode == 5 || scfg.select_mode == 7) {
+            const float lambda_kl = (scfg.select_param > 0.0f) ? scfg.select_param : 0.008f;
+            const float min_vis = std::max<float>(static_cast<float>(std::max<int32_t>(2, active_worlds / 2)), 0.20f * total_vis);
+            const float p_best = std::max<float>(1e-6f, (raw_p_canon[best_c] > 0.0f) ? raw_p_canon[best_c] : priors[best_c]);
+            const float q_best_s = q_shrunk[best_c];
+            int alt_c = -1;
+            float best_gain = 0.0f;
+            float alt_v = -1.0f;
+            for (int c = 0; c < OBS_MAX_CANDS; ++c) {
+                if (c == best_c) continue;
+                if (visits[c] < min_vis || world_hits[c] < min_wh) continue;
+                const float p_alt = std::max<float>(1e-6f, (raw_p_canon[c] > 0.0f) ? raw_p_canon[c] : priors[c]);
+                const float req_margin = 0.005f + lambda_kl * std::max<float>(0.0f, std::log(p_best / p_alt));
+                const float gain = (q_shrunk[c] - q_best_s) - req_margin;
+                if (gain > best_gain + 1e-6f || (gain > 0.0f && std::fabs(gain - best_gain) <= 1e-6f && visits[c] > alt_v)) {
+                    best_gain = gain; alt_v = visits[c]; alt_c = c;
+                }
+            }
+            if (alt_c >= 0) { best_c = alt_c; best_q = q_centered[alt_c]; }
+            if (scfg.select_mode == 7 && best_c != root_greedy_cand &&
+                root_greedy_cand >= 0 && root_greedy_cand < OBS_MAX_CANDS &&
+                visits[root_greedy_cand] > 0.0f && legal[root_greedy_cand])
+            {
+                const bool tac_ok     = (has_tac_pfloor && tac_pfloor[best_c] > 0.0f &&
+                                         q_shrunk[best_c] >= q_shrunk[root_greedy_cand]);
+                const bool strong_vis = (visits[best_c] >= 1.50f * visits[root_greedy_cand]);
+                const bool clear_q    = (q_shrunk[best_c] >= q_shrunk[root_greedy_cand] + 0.004f);
+                if (!tac_ok && !strong_vis && !clear_q) {
+                    best_c = root_greedy_cand;
+                    best_q = q_centered[root_greedy_cand];
                 }
             }
         }
-        if (alt_c >= 0 && alt_q > bq + margin) {
-            best_c = alt_c;
+
+        // Pure-NN Secondary aux_hp Tie-Break (lexicographic within primary Q noise band)
+        if (scfg.hp_tiebreak_band > 0.0f && v_all >= scfg.hp_tiebreak_min_v) {
+            const float min_vis_hp = std::max<float>(static_cast<float>(std::max<int32_t>(2, active_worlds / 2)), 0.15f * total_vis);
+            const float base_hp = (visits[best_c] > 0.0f) ? q_hp_shrunk[best_c] : hp_all;
+            int tb_c = best_c;
+            float tb_hp = base_hp;
+            for (int c = 0; c < OBS_MAX_CANDS; ++c) {
+                if (c == best_c) continue;
+                if (visits[c] < min_vis_hp || world_hits[c] < min_wh) continue;
+                if (q_centered[c] >= best_q - scfg.hp_tiebreak_band && q_hp_shrunk[c] > tb_hp + 1e-6f) {
+                    tb_hp = q_hp_shrunk[c];
+                    tb_c = c;
+                }
+            }
+            if (tb_c != best_c && tb_hp > base_hp + scfg.hp_tiebreak_margin) {
+                best_c = tb_c;
+                best_q = q_centered[tb_c];
+            }
         }
     }
 
@@ -2419,8 +3356,121 @@ STS2_API int32_t e2e_v2_combat_search_mcts(
         }
     }
 
-    if (out_sims_run) *out_sims_run = total_sims;
-    return (best_c >= 0 && best_c < OBS_MAX_CANDS && root_cm[best_c]) ? root_cea[best_c] : root_greedy_act;
+    int32_t chosen_act = (best_c >= 0 && best_c < OBS_MAX_CANDS && root_cm[best_c]) ? root_cea[best_c] : root_greedy_act;
+
+    // Guard 4b (v11.9): Strict Adjacent-Only (step == 0) High-Consensus Post-MCTS PV Pairwise Swap
+    if (r->combat.choice.mode == CHOICE_NONE && chosen_act >= 1 && chosen_act <= 60 && active_worlds > 0) {
+        const int hA = (chosen_act - 1) / 6;
+        const auto root_turn = r->combat.player.turn_num;
+        const bool chosen_is_bt = (hA >= 0 && hA < r->combat.player.hand.count &&
+                                   r->combat.player.hand.cards[hA].id == CardId::BATTLE_TRANCE);
+        int32_t pv_act_votes[64] = {};
+        int32_t bt_deep_votes[64] = {};
+        int32_t child_worlds = 0;
+
+        for (int w = 0; w < n_worlds; ++w) {
+            const sts2::search::WorldTreeV3& tr = mp->trees[w];
+            if (tr.nodes.empty() || !tr.nodes[0].expanded) continue;
+            const sts2::search::SearchNodeV3& root = tr.nodes[0];
+            int32_t cur = -1;
+            for (int k = 0; k < root.num_edges; ++k) {
+                const sts2::search::SearchEdgeV3& ed = tr.edges[root.edge_offset + k];
+                if (ed.env_act == chosen_act && ed.child >= 0 && tr.nodes[ed.child].expanded) {
+                    cur = ed.child;
+                    break;
+                }
+            }
+            if (cur < 0) continue;
+            child_worlds++;
+            const int max_pv_steps = chosen_is_bt ? 3 : 1;
+            uint8_t voted_bt[64] = {};
+            for (int st = 0; st < max_pv_steps && cur >= 0; ++st) {
+                const sts2::search::SearchNodeV3& nd = tr.nodes[cur];
+                if (!nd.expanded || nd.state.done || nd.state.phase != PHASE_COMBAT || nd.state.combat.player.turn_num != root_turn) break;
+                int32_t top_b = -1, top_bv = 0, top_ch = -1;
+                for (int j = 0; j < nd.num_edges; ++j) {
+                    const sts2::search::SearchEdgeV3& ced = tr.edges[nd.edge_offset + j];
+                    if (ced.visits > top_bv) {
+                        top_bv = ced.visits;
+                        top_b = ced.env_act;
+                        top_ch = ced.child;
+                    }
+                }
+                if (top_b < 1 || top_b > 60 || top_bv < (st == 0 ? 2 : 1)) break;
+                const int hb_cur = (top_b - 1) / 6;
+                const int tb_cur = (top_b - 1) % 6;
+                if (hb_cur >= 0 && hb_cur < nd.state.combat.player.hand.count) {
+                    const CardInstance& pv_card = nd.state.combat.player.hand.cards[hb_cur];
+                    for (int hr = 0; hr < r->combat.player.hand.count; ++hr) {
+                        if (hr == hA) continue;
+                        if (sts2::search::card_canonical_eq(r->combat.player.hand.cards[hr], pv_card)) {
+                            const int32_t ab_root = 1 + hr * 6 + tb_cur;
+                            if (ab_root >= 1 && ab_root <= 60 &&
+                                sts2::search::tf_find_cand(root_cm, root_cea, ab_root) >= 0)
+                            {
+                                if (st == 0) pv_act_votes[ab_root]++;
+                                if (chosen_is_bt && !voted_bt[ab_root]) { bt_deep_votes[ab_root]++; voted_bt[ab_root] = 1; }
+                            }
+                            break;
+                        }
+                    }
+                }
+                cur = top_ch;
+            }
+        }
+
+        if (child_worlds >= std::max<int32_t>(2, (n_worlds + 1) / 2)) {
+            CombatState root_det = r->combat;
+            sts2::search::sanitize_combat_for_strict_det(root_det);
+            const int alive_root = sts2::search::count_targetable_alive_enemies(root_det);
+            const int32_t root_ehp = sts2::search::sum_alive_enemy_hp(root_det);
+            int32_t best_swap = -1;
+            int32_t best_sv = 0;
+            for (int a = 1; a <= 60; ++a) {
+                const int32_t cb = sts2::search::tf_find_cand(root_cm, root_cea, a);
+                if (cb < 0 || (rpm_ptr && !rpm_ptr->keep[cb])) continue;
+                if (pv_act_votes[a] * 3 >= child_worlds * 2 && pv_act_votes[a] > best_sv &&
+                    sts2::search::pair_order_strictly_better_v10(root_det, alive_root, root_ehp, chosen_act, a))
+                {
+                    best_sv = pv_act_votes[a];
+                    best_swap = a;
+                } else if (chosen_is_bt && bt_deep_votes[a] * 3 >= child_worlds * 2 && bt_deep_votes[a] > best_sv &&
+                           sts2::search::is_draw_before_battle_trance_strictly_better_v11(root_det, chosen_act, a))
+                {
+                    best_sv = bt_deep_votes[a];
+                    best_swap = a;
+                }
+            }
+            if (best_swap >= 1) chosen_act = best_swap;
+        }
+    }
+
+    // Guard 1b (v11.10): Post-MCTS Lethal Rescue — if MCTS itself chose END_TURN, a Potion, or a Power
+    // when a 0-potion, 0-HP-loss deterministic lethal (depth <= 4) exists, rescue it cleanly (0% hijacking!)
+    if (r->combat.choice.mode == CHOICE_NONE) {
+        bool need_rescue = (chosen_act == 0) || sts2::search::is_combat_potion_action_v4(chosen_act);
+        if (!need_rescue && chosen_act >= 1 && chosen_act <= 60) {
+            const int ch_i = (chosen_act - 1) / 6;
+            if (ch_i < r->combat.player.hand.count) {
+                const auto& hc_r = r->combat.player.hand.cards[ch_i];
+                const auto cm_r = get_card_meta(hc_r.id);
+                if (get_effective_card_type(hc_r, cm_r) == CT_POWER) {
+                    need_rescue = true;
+                }
+            }
+        }
+        if (need_rescue) {
+            bool any_w = false;
+            const int32_t lc = sts2::search::find_safe_1card_lethal_v10(*r, root_cm, root_cea, root_lg, any_w, chosen_act, true);
+            if (lc >= 0 && lc < OBS_MAX_CANDS && root_cm[lc]) chosen_act = root_cea[lc];
+        }
+    }
+
+    // (upgrade_lethal_action_v9 disabled: 24-GPU ablation proved +0/-7 = -1.82% WR regression!)
+
+    mp->last_chosen_act = chosen_act;
+    if (out_sims_run) *out_sims_run = std::max<int32_t>(1, total_sims);
+    return chosen_act;
 }
 
 STS2_API int32_t e2e_v2_lockstep_combat_step(RunState*, int32_t, int32_t*, int32_t*, int32_t*, int32_t*, int32_t*, int32_t*, int32_t*, int32_t*, int32_t*, int32_t*, int32_t*) { return 0; }

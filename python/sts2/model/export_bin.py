@@ -230,12 +230,14 @@ def export_e2e_v3_bin(
         | ((1 if cfg.use_conseq_1ply else 0) << 3)
         | ((1 if cfg.use_pos_equivariant else 0) << 4)
     )
+    export_aux_hp = bool(cfg.use_aux_hp and "aux_hp_head.0.weight" in sd)
     v26_flags = (
         (1 if cfg.use_full_entity_seq else 0)
         | ((1 if cfg.qk_norm else 0) << 1)
         | ((1 if allow_cross_class else 0) << 2)
         | ((1 if map_dag_v32 else 0) << 3)
         | ((1 if packed_i8_blocks else 0) << 4)
+        | ((1 if export_aux_hp else 0) << 5)
     )
 
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
@@ -436,6 +438,18 @@ def export_e2e_v3_bin(
                 emit(f"{prefix}.1.weight", d)
                 emit(f"{prefix}.3.weight", out_dim * d)
                 emit(f"{prefix}.3.bias", out_dim)
+
+            # 11. Optional aux_hp_head (v26_flags bit 5: exact has_priv=0 sliced fc0 [d//2, 2*d] -> 1)
+            if export_aux_hp:
+                w0_hp = sd["aux_hp_head.0.weight"]
+                d_hp = d // 2
+                if w0_hp.ndim != 2 or w0_hp.shape[0] != d_hp or w0_hp.shape[1] < 2 * d:
+                    raise ValueError(f"Unexpected shape for 'aux_hp_head.0.weight': {tuple(w0_hp.shape)}")
+                emit("aux_hp_head.0.weight", d_hp * (2 * d), tensor_override=w0_hp[:, : 2 * d].contiguous())
+                emit("aux_hp_head.0.bias", d_hp)
+                emit("aux_hp_head.1.weight", d_hp)
+                emit("aux_hp_head.3.weight", 1 * d_hp)
+                emit("aux_hp_head.3.bias", 1)
 
         # Strict accounting BEFORE atomic rename: only training-only priv_enc.* and aux_hp_head.* may be omitted!
         extra_keys = sorted(

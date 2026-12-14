@@ -22,11 +22,15 @@ $src = Join-Path $nativeRoot "src\live_sync_c_api.cpp"
 $inc = Join-Path $repoRoot "cpp\include"
 $out = Join-Path $buildDir "sts2_mcts.dll"
 
-# Auto-enable hardware AVX-VNNI on supported local CPUs (e.g. Intel 12th-14th gen / AMD Zen 4+) unless -Portable is passed.
+# Auto-enable hardware AVX-512 VNNI or AVX-VNNI on supported local CPUs (Intel 12th-14th gen / AMD Zen 4+) unless -Portable is passed.
 $simdFlags = @("-mavx2", "-mfma")
 if (-not $Portable) {
-    $probe = & $gpp -march=native -dM -E -x c++ NUL 2>$null | Select-String "__AVXVNNI__"
-    if ($probe) {
+    $probe512 = & $gpp -march=native -dM -E -x c++ NUL 2>$null | Select-String "__AVX512VNNI__"
+    $probe256 = & $gpp -march=native -dM -E -x c++ NUL 2>$null | Select-String "__AVXVNNI__"
+    if ($probe512) {
+        $simdFlags += @("-mavx512f", "-mavx512bw", "-mavx512vl", "-mavx512vnni")
+        Write-Host "CPU supports AVX-512 VNNI: enabling 512-bit ZMM INT8 kernel (~2.5-3x faster INT8 inference)"
+    } elseif ($probe256) {
         $simdFlags += "-mavxvnni"
         Write-Host "CPU supports AVX-VNNI: enabling -mavxvnni (~1.5x faster INT8 inference)"
     }

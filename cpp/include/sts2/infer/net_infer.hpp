@@ -65,6 +65,7 @@ struct E2Ev3Config {
     bool allow_cross_class() const noexcept    { return (v26_flags & (1u << 2)) != 0; }
     bool use_map_dag_v32() const noexcept      { return (v26_flags & (1u << 3)) != 0; }
     bool has_packed_i8_blocks() const noexcept { return (v26_flags & (1u << 4)) != 0; }
+    bool has_aux_hp_head() const noexcept      { return (v26_flags & (1u << 5)) != 0; }
 };
 
 struct E2Ev3NetScratch {
@@ -101,7 +102,7 @@ struct E2Ev3NetScratch {
     AlignedFloatBuf cand_h, cand_norm, cand_qkv, cand_attn;
     AlignedFloatBuf cand_ca_q, cand_ca_kv, cand_ff_gu, cand_ff_act;
     AlignedFloatBuf cand_out_c, cand_out_m;
-    std::vector<int32_t> leaf_cand_off, leaf_cand_cnt;
+    std::vector<int32_t> leaf_cand_off, leaf_cand_cnt, ca_tok_off;
     std::vector<int32_t> cand_all_b, cand_all_c;
 
     // Per-batch scratch for PowerAttachment & Pooled bags
@@ -161,6 +162,7 @@ struct E2Ev3NetScratch {
                 cand_g_proj.resize(static_cast<size_t>(max_batch) * D);
                 leaf_cand_off.resize(static_cast<size_t>(max_batch) + 1);
                 leaf_cand_cnt.resize(static_cast<size_t>(max_batch));
+                ca_tok_off.resize(static_cast<size_t>(max_batch));
             }
         }
 
@@ -273,6 +275,30 @@ static inline void rmsnorm_heads_strided_inplace(
     }
 }
 
+static inline void rmsnorm_heads_strided_inplace_mt(
+    float* base,
+    int32_t n_rows,
+    int32_t row_stride,
+    int32_t col_off,
+    int32_t H,
+    int32_t HD,
+    const float* w_hd,
+    bool use_mt) noexcept
+{
+    if (!use_mt || n_rows < 16) {
+        rmsnorm_heads_strided_inplace(base, n_rows, row_stride, col_off, H, HD, w_hd);
+        return;
+    }
+    const int32_t chunk = (n_rows <= 64) ? 4 : 16;
+    const int32_t n_chunks = (n_rows + chunk - 1) / chunk;
+    get_gemm_pool().run(n_chunks, [&](int c) {
+        const int32_t r0 = c * chunk;
+        const int32_t rc = std::min(chunk, n_rows - r0);
+        rmsnorm_heads_strided_inplace(
+            base + static_cast<size_t>(r0) * row_stride, rc, row_stride, col_off, H, HD, w_hd);
+    });
+}
+
 // Native C++20 AVX2/AVX-VNNI Inference Engine for E2Ev3/v4 Entity Transformer (STSN v25 & v26).
 // Supports:
 //   - STSN v25: all v3 presets (d=256/384/512, 6L, T=48 native mean-pooled bags + full 304 PowerAttachment)
@@ -359,6 +385,7 @@ struct E2Ev3Net {
     E2Ev2ValueHead v_win_head;
     E2Ev2ValueHead v_mile_head;
     E2Ev2ValueHead v_combat_head;
+    E2Ev2ValueHead aux_hp_head;
     std::vector<float> mile_support;
     std::vector<float> combat_support;
 
@@ -655,6 +682,12 @@ struct E2Ev3Net {
         if (!load_vhead(v_win_head, 1)) return fail();
         if (!load_vhead(v_mile_head, cfg.mile_bins)) return fail();
         if (!load_vhead(v_combat_head, cfg.combat_bins)) return fail();
+        if (cfg.has_aux_hp_head()) {
+            const int32_t d_hp = D / 2;
+            if (!load_f32(aux_hp_head.fc0, 2 * D, d_hp, true)) return fail();
+            if (!read_tensor_exact(fp, aux_hp_head.norm1_w, static_cast<size_t>(d_hp))) return fail();
+            if (!load_f32(aux_hp_head.fc3, d_hp, 1, true)) return fail();
+        }
 
         std::fclose(fp);
 
@@ -698,10 +731,18 @@ struct E2Ev3Net {
         }
     }
 
-    // Helper: dot product of two contiguous float[HD] head vectors (AVX2 FMA)
+    // Helper: dot product of two contiguous float[HD] head vectors (AVX-512 / AVX2 FMA)
     static inline float dot_hd(const float* a, const float* b, int32_t HD) noexcept {
         float dot = 0.0f;
-#if defined(__AVX2__)
+#if defined(__AVX512F__)
+        __m512 vacc = _mm512_setzero_ps();
+        int32_t d = 0;
+        for (; d + 15 < HD; d += 16) {
+            vacc = _mm512_fmadd_ps(_mm512_loadu_ps(a + d), _mm512_loadu_ps(b + d), vacc);
+        }
+        dot = _mm512_reduce_add_ps(vacc);
+        for (; d < HD; ++d) dot += a[d] * b[d];
+#elif defined(__AVX2__)
         __m256 vacc = _mm256_setzero_ps();
         int32_t d = 0;
         for (; d + 7 < HD; d += 8) {
@@ -715,9 +756,18 @@ struct E2Ev3Net {
         return dot;
     }
 
-    // Helper: out[0..HD-1] += w * v[0..HD-1] (AVX2 FMA)
+    // Helper: out[0..HD-1] += w * v[0..HD-1] (AVX-512 / AVX2 FMA)
     static inline void axpy_hd(float* out, float w, const float* v, int32_t HD) noexcept {
-#if defined(__AVX2__)
+#if defined(__AVX512F__)
+        const __m512 vw = _mm512_set1_ps(w);
+        int32_t d = 0;
+        for (; d + 15 < HD; d += 16) {
+            __m512 cur = _mm512_loadu_ps(out + d);
+            cur = _mm512_fmadd_ps(vw, _mm512_loadu_ps(v + d), cur);
+            _mm512_storeu_ps(out + d, cur);
+        }
+        for (; d < HD; ++d) out[d] += w * v[d];
+#elif defined(__AVX2__)
         const __m256 vw = _mm256_set1_ps(w);
         int32_t d = 0;
         for (; d + 7 < HD; d += 8) {
@@ -760,7 +810,9 @@ struct E2Ev3Net {
         float* out_v_combat,          // [B]
         E2Ev3NetScratch& sc,
         bool use_mt = true,
-        float* out_v_win_logit = nullptr) const
+        float* out_v_win_logit = nullptr,
+        float* out_aux_hp = nullptr,
+        const uint8_t* skip_policy = nullptr) const
     {
         if (!loaded || B <= 0) return;
 
@@ -1143,17 +1195,18 @@ struct E2Ev3Net {
         for (int32_t l = 0; l < cfg.n_layers; ++l) {
             const auto& blk = blocks[static_cast<size_t>(l)];
 
-            rmsnorm_batch(sc.seq.data(), total_toks, D, blk.norm1_w.data(), sc.norm_buf.data());
             if (use_int8) {
-                quantize_rows_u8_avx2(sc.norm_buf.data(), total_toks, D, sc.q_u8.data(), sc.q_scale.data(), sc.q_min.data());
+                rmsnorm_quant_u8_mt(sc.seq.data(), total_toks, D, blk.norm1_w.data(), sc.q_u8.data(), sc.q_scale.data(), sc.q_min.data(), use_mt);
                 run_linear_i8_mt<false, false>(sc.q_u8.data(), sc.q_scale.data(), sc.q_min.data(), total_toks, blk.qkv_i8, sc.qkv.data(), 3 * D, use_mt);
             } else {
+                rmsnorm_batch_mt(sc.seq.data(), total_toks, D, blk.norm1_w.data(), sc.norm_buf.data(), use_mt);
                 run_linear_f32_mt<false, false>(sc.norm_buf.data(), total_toks, blk.qkv_f32, sc.qkv.data(), 3 * D, use_mt);
             }
 
-            if (use_qkn) {
-                rmsnorm_heads_strided_inplace(sc.qkv.data(), total_toks, 3 * D, 0, H, HD, blk.q_norm_w.data());
-                rmsnorm_heads_strided_inplace(sc.qkv.data(), total_toks, 3 * D, D, H, HD, blk.k_norm_w.data());
+            const bool fuse_qkn_in_sdpa = (HD == 64);
+            if (use_qkn && !fuse_qkn_in_sdpa) {
+                rmsnorm_heads_strided_inplace_mt(sc.qkv.data(), total_toks, 3 * D, 0, H, HD, blk.q_norm_w.data(), use_mt);
+                rmsnorm_heads_strided_inplace_mt(sc.qkv.data(), total_toks, 3 * D, D, H, HD, blk.k_norm_w.data(), use_mt);
             }
 
             auto run_attn_bh = [&](int32_t b, int32_t h) {
@@ -1163,7 +1216,144 @@ struct E2Ev3Net {
                 float* ao_b = sc.attn_out.data() + static_cast<size_t>(off) * D;
                 const int32_t h_off = h * HD;
 
-                float scores[MAX_INFER_SEQ_LEN];
+                if (fuse_qkn_in_sdpa && cnt <= MAX_INFER_SEQ_LEN) {
+                    // L1D-packed contiguous Q, K, V [cnt, 64] with fused QK-norm + 4-query K/V reuse!
+                    alignas(64) float Qh[MAX_INFER_SEQ_LEN * 64];
+                    alignas(64) float Kh[MAX_INFER_SEQ_LEN * 64];
+                    alignas(64) float Vh[MAX_INFER_SEQ_LEN * 64];
+                    const float* qw = use_qkn ? blk.q_norm_w.data() : nullptr;
+                    const float* kw = use_qkn ? blk.k_norm_w.data() : nullptr;
+                    for (int32_t t = 0; t < cnt; ++t) {
+                        const float* row = qkv_b + static_cast<size_t>(t) * (3 * D) + h_off;
+                        float* qd = Qh + static_cast<size_t>(t) * 64;
+                        float* kd = Kh + static_cast<size_t>(t) * 64;
+                        float* vd = Vh + static_cast<size_t>(t) * 64;
+                        if (use_qkn) {
+                            rmsnorm_batch(row, 1, 64, qw, qd);
+                            rmsnorm_batch(row + D, 1, 64, kw, kd);
+                        } else {
+                            std::memcpy(qd, row, sizeof(float) * 64);
+                            std::memcpy(kd, row + D, sizeof(float) * 64);
+                        }
+                        std::memcpy(vd, row + 2 * D, sizeof(float) * 64);
+                    }
+
+                    alignas(32) float s0[MAX_INFER_SEQ_LEN], s1[MAX_INFER_SEQ_LEN], s2[MAX_INFER_SEQ_LEN], s3[MAX_INFER_SEQ_LEN];
+                    int32_t i = 0;
+                    for (; i + 3 < cnt; i += 4) {
+                        const float* q0 = Qh + static_cast<size_t>(i + 0) * 64;
+                        const float* q1 = Qh + static_cast<size_t>(i + 1) * 64;
+                        const float* q2 = Qh + static_cast<size_t>(i + 2) * 64;
+                        const float* q3 = Qh + static_cast<size_t>(i + 3) * 64;
+                        float m0 = -1e30f, m1 = -1e30f, m2 = -1e30f, m3 = -1e30f;
+                        for (int32_t j = 0; j < cnt; ++j) {
+                            const float* kj = Kh + static_cast<size_t>(j) * 64;
+#if defined(__AVX512F__)
+                            __m512 k0 = _mm512_load_ps(kj + 0),  k1 = _mm512_load_ps(kj + 16);
+                            __m512 k2 = _mm512_load_ps(kj + 32), k3 = _mm512_load_ps(kj + 48);
+                            auto dot4_z = [&](const float* q) -> float {
+                                __m512 a = _mm512_mul_ps(_mm512_load_ps(q + 0), k0);
+                                a = _mm512_fmadd_ps(_mm512_load_ps(q + 16), k1, a);
+                                a = _mm512_fmadd_ps(_mm512_load_ps(q + 32), k2, a);
+                                a = _mm512_fmadd_ps(_mm512_load_ps(q + 48), k3, a);
+                                return _mm512_reduce_add_ps(a) * attn_scale;
+                            };
+                            float d0 = dot4_z(q0), d1 = dot4_z(q1), d2 = dot4_z(q2), d3 = dot4_z(q3);
+#else
+                            float d0 = dot_hd(q0, kj, 64) * attn_scale;
+                            float d1 = dot_hd(q1, kj, 64) * attn_scale;
+                            float d2 = dot_hd(q2, kj, 64) * attn_scale;
+                            float d3 = dot_hd(q3, kj, 64) * attn_scale;
+#endif
+                            s0[j] = d0; if (d0 > m0) m0 = d0;
+                            s1[j] = d1; if (d1 > m1) m1 = d1;
+                            s2[j] = d2; if (d2 > m2) m2 = d2;
+                            s3[j] = d3; if (d3 > m3) m3 = d3;
+                        }
+#if defined(__AVX2__)
+                        softmax_inplace_avx2(s0, cnt, m0);
+                        softmax_inplace_avx2(s1, cnt, m1);
+                        softmax_inplace_avx2(s2, cnt, m2);
+                        softmax_inplace_avx2(s3, cnt, m3);
+#else
+                        auto sm_sc = [&](float* sc_arr, float mv) {
+                            float se = 0.0f;
+                            for (int32_t j = 0; j < cnt; ++j) { sc_arr[j] = std::exp(sc_arr[j] - mv); se += sc_arr[j]; }
+                            const float ie = 1.0f / se;
+                            for (int32_t j = 0; j < cnt; ++j) sc_arr[j] *= ie;
+                        };
+                        sm_sc(s0, m0); sm_sc(s1, m1); sm_sc(s2, m2); sm_sc(s3, m3);
+#endif
+                        float* o0 = ao_b + static_cast<size_t>(i + 0) * D + h_off;
+                        float* o1 = ao_b + static_cast<size_t>(i + 1) * D + h_off;
+                        float* o2 = ao_b + static_cast<size_t>(i + 2) * D + h_off;
+                        float* o3 = ao_b + static_cast<size_t>(i + 3) * D + h_off;
+#if defined(__AVX512F__)
+                        __m512 a00 = _mm512_setzero_ps(), a01 = _mm512_setzero_ps(), a02 = _mm512_setzero_ps(), a03 = _mm512_setzero_ps();
+                        __m512 a10 = _mm512_setzero_ps(), a11 = _mm512_setzero_ps(), a12 = _mm512_setzero_ps(), a13 = _mm512_setzero_ps();
+                        __m512 a20 = _mm512_setzero_ps(), a21 = _mm512_setzero_ps(), a22 = _mm512_setzero_ps(), a23 = _mm512_setzero_ps();
+                        __m512 a30 = _mm512_setzero_ps(), a31 = _mm512_setzero_ps(), a32 = _mm512_setzero_ps(), a33 = _mm512_setzero_ps();
+                        for (int32_t j = 0; j < cnt; ++j) {
+                            const float* vj = Vh + static_cast<size_t>(j) * 64;
+                            __m512 v0 = _mm512_load_ps(vj + 0),  v1 = _mm512_load_ps(vj + 16);
+                            __m512 v2 = _mm512_load_ps(vj + 32), v3 = _mm512_load_ps(vj + 48);
+                            __m512 w0 = _mm512_set1_ps(s0[j]);
+                            a00 = _mm512_fmadd_ps(w0, v0, a00); a01 = _mm512_fmadd_ps(w0, v1, a01);
+                            a02 = _mm512_fmadd_ps(w0, v2, a02); a03 = _mm512_fmadd_ps(w0, v3, a03);
+                            __m512 w1 = _mm512_set1_ps(s1[j]);
+                            a10 = _mm512_fmadd_ps(w1, v0, a10); a11 = _mm512_fmadd_ps(w1, v1, a11);
+                            a12 = _mm512_fmadd_ps(w1, v2, a12); a13 = _mm512_fmadd_ps(w1, v3, a13);
+                            __m512 w2 = _mm512_set1_ps(s2[j]);
+                            a20 = _mm512_fmadd_ps(w2, v0, a20); a21 = _mm512_fmadd_ps(w2, v1, a21);
+                            a22 = _mm512_fmadd_ps(w2, v2, a22); a23 = _mm512_fmadd_ps(w2, v3, a23);
+                            __m512 w3 = _mm512_set1_ps(s3[j]);
+                            a30 = _mm512_fmadd_ps(w3, v0, a30); a31 = _mm512_fmadd_ps(w3, v1, a31);
+                            a32 = _mm512_fmadd_ps(w3, v2, a32); a33 = _mm512_fmadd_ps(w3, v3, a33);
+                        }
+                        _mm512_storeu_ps(o0 + 0, a00); _mm512_storeu_ps(o0 + 16, a01); _mm512_storeu_ps(o0 + 32, a02); _mm512_storeu_ps(o0 + 48, a03);
+                        _mm512_storeu_ps(o1 + 0, a10); _mm512_storeu_ps(o1 + 16, a11); _mm512_storeu_ps(o1 + 32, a12); _mm512_storeu_ps(o1 + 48, a13);
+                        _mm512_storeu_ps(o2 + 0, a20); _mm512_storeu_ps(o2 + 16, a21); _mm512_storeu_ps(o2 + 32, a22); _mm512_storeu_ps(o2 + 48, a23);
+                        _mm512_storeu_ps(o3 + 0, a30); _mm512_storeu_ps(o3 + 16, a31); _mm512_storeu_ps(o3 + 32, a32); _mm512_storeu_ps(o3 + 48, a33);
+#else
+                        std::memset(o0, 0, sizeof(float) * 64);
+                        std::memset(o1, 0, sizeof(float) * 64);
+                        std::memset(o2, 0, sizeof(float) * 64);
+                        std::memset(o3, 0, sizeof(float) * 64);
+                        for (int32_t j = 0; j < cnt; ++j) {
+                            const float* vj = Vh + static_cast<size_t>(j) * 64;
+                            axpy_hd(o0, s0[j], vj, 64);
+                            axpy_hd(o1, s1[j], vj, 64);
+                            axpy_hd(o2, s2[j], vj, 64);
+                            axpy_hd(o3, s3[j], vj, 64);
+                        }
+#endif
+                    }
+                    for (; i < cnt; ++i) {
+                        const float* qi = Qh + static_cast<size_t>(i) * 64;
+                        float max_s = -1e30f;
+                        for (int32_t j = 0; j < cnt; ++j) {
+                            float s = dot_hd(qi, Kh + static_cast<size_t>(j) * 64, 64) * attn_scale;
+                            s0[j] = s;
+                            if (s > max_s) max_s = s;
+                        }
+#if defined(__AVX2__)
+                        softmax_inplace_avx2(s0, cnt, max_s);
+#else
+                        float sum_e = 0.0f;
+                        for (int32_t j = 0; j < cnt; ++j) { s0[j] = std::exp(s0[j] - max_s); sum_e += s0[j]; }
+                        const float inv_e = 1.0f / sum_e;
+                        for (int32_t j = 0; j < cnt; ++j) s0[j] *= inv_e;
+#endif
+                        float* out_i = ao_b + static_cast<size_t>(i) * D + h_off;
+                        std::memset(out_i, 0, sizeof(float) * 64);
+                        for (int32_t j = 0; j < cnt; ++j) {
+                            axpy_hd(out_i, s0[j], Vh + static_cast<size_t>(j) * 64, 64);
+                        }
+                    }
+                    return;
+                }
+
+                alignas(32) float scores[MAX_INFER_SEQ_LEN];
                 for (int32_t i = 0; i < cnt; ++i) {
                     const float* qi = qkv_b + static_cast<size_t>(i) * (3 * D) + h_off;
                     float max_s = -1e30f;
@@ -1173,6 +1363,9 @@ struct E2Ev3Net {
                         scores[j] = s;
                         if (s > max_s) max_s = s;
                     }
+#if defined(__AVX2__)
+                    softmax_inplace_avx2(scores, cnt, max_s);
+#else
                     float sum_e = 0.0f;
                     for (int32_t j = 0; j < cnt; ++j) {
                         float e = std::exp(scores[j] - max_s);
@@ -1180,21 +1373,18 @@ struct E2Ev3Net {
                         sum_e += e;
                     }
                     const float inv_e = 1.0f / sum_e;
+                    for (int32_t j = 0; j < cnt; ++j) scores[j] *= inv_e;
+#endif
                     float* out_i = ao_b + static_cast<size_t>(i) * D + h_off;
                     std::memset(out_i, 0, sizeof(float) * HD);
                     for (int32_t j = 0; j < cnt; ++j) {
-                        const float w = scores[j] * inv_e;
                         const float* vj = qkv_b + static_cast<size_t>(j) * (3 * D) + 2 * D + h_off;
-                        axpy_hd(out_i, w, vj, HD);
+                        axpy_hd(out_i, scores[j], vj, HD);
                     }
                 }
             };
 
-            if (use_mt && B >= 4) {
-                get_gemm_pool().run(B, [&](int32_t b) {
-                    for (int32_t h = 0; h < H; ++h) run_attn_bh(b, h);
-                });
-            } else if (use_mt && total_toks >= 32 && H >= 4) {
+            if (use_mt && (B * H >= 8 || total_toks >= 32)) {
                 get_gemm_pool().run(B * H, [&](int32_t bh) {
                     run_attn_bh(bh / H, bh % H);
                 });
@@ -1205,70 +1395,75 @@ struct E2Ev3Net {
             }
 
             if (use_int8) {
-                quantize_rows_u8_avx2(sc.attn_out.data(), total_toks, D, sc.q_u8.data(), sc.q_scale.data(), sc.q_min.data());
+                quantize_rows_u8_avx2_mt(sc.attn_out.data(), total_toks, D, sc.q_u8.data(), sc.q_scale.data(), sc.q_min.data(), use_mt);
                 run_linear_i8_mt<true, false>(sc.q_u8.data(), sc.q_scale.data(), sc.q_min.data(), total_toks, blk.proj_i8, sc.seq.data(), D, use_mt);
             } else {
                 run_linear_f32_mt<true, false>(sc.attn_out.data(), total_toks, blk.proj_f32, sc.seq.data(), D, use_mt);
             }
 
-            rmsnorm_batch(sc.seq.data(), total_toks, D, blk.norm2_w.data(), sc.norm_buf.data());
             if (use_int8) {
-                quantize_rows_u8_avx2(sc.norm_buf.data(), total_toks, D, sc.q_u8.data(), sc.q_scale.data(), sc.q_min.data());
+                rmsnorm_quant_u8_mt(sc.seq.data(), total_toks, D, blk.norm2_w.data(), sc.q_u8.data(), sc.q_scale.data(), sc.q_min.data(), use_mt);
                 run_linear_i8_mt<false, false>(sc.q_u8.data(), sc.q_scale.data(), sc.q_min.data(), total_toks, blk.gate_up_i8, sc.ff_gu.data(), 2 * DFF, use_mt);
-                swiglu_batch(sc.ff_gu.data(), total_toks, DFF, sc.ff_act.data());
-                quantize_rows_u8_avx2(sc.ff_act.data(), total_toks, DFF, sc.q_u8.data(), sc.q_scale.data(), sc.q_min.data());
+                swiglu_quant_u8_mt(sc.ff_gu.data(), total_toks, DFF, sc.q_u8.data(), sc.q_scale.data(), sc.q_min.data(), use_mt);
                 run_linear_i8_mt<true, false>(sc.q_u8.data(), sc.q_scale.data(), sc.q_min.data(), total_toks, blk.down_i8, sc.seq.data(), D, use_mt);
             } else {
+                rmsnorm_batch_mt(sc.seq.data(), total_toks, D, blk.norm2_w.data(), sc.norm_buf.data(), use_mt);
                 run_linear_f32_mt<false, false>(sc.norm_buf.data(), total_toks, blk.gate_up_f32, sc.ff_gu.data(), 2 * DFF, use_mt);
-                swiglu_batch(sc.ff_gu.data(), total_toks, DFF, sc.ff_act.data());
+                swiglu_batch_mt(sc.ff_gu.data(), total_toks, DFF, sc.ff_act.data(), use_mt);
                 run_linear_f32_mt<true, false>(sc.ff_act.data(), total_toks, blk.down_f32, sc.seq.data(), D, use_mt);
             }
         }
 
         // 7. Final RMSNorm
-        rmsnorm_batch(sc.seq.data(), total_toks, D, final_norm_w.data(), sc.seq.data());
+        rmsnorm_batch_mt(sc.seq.data(), total_toks, D, final_norm_w.data(), sc.seq.data(), use_mt);
 
         // 8. Multi-Query Cross-Attention Pooling (5 learned queries)
         run_linear_f32_mt<false, false>(sc.seq.data(), total_toks, mq_kv_proj, sc.mq_kv.data(), 2 * D, use_mt);
-        auto run_mq_b = [&](int32_t b) {
+        auto run_mq_bh = [&](int32_t b, int32_t h) {
             const int32_t off = sc.leaf_tok_off[b];
             const int32_t cnt = sc.leaf_tok_cnt[b];
             const float* kv_b = sc.mq_kv.data() + static_cast<size_t>(off) * (2 * D);
             float* y_b = sc.mq_y.data() + static_cast<size_t>(b) * (5 * D);
+            const int32_t h_off = h * HD;
 
-            float scores[MAX_INFER_SEQ_LEN];
-            for (int32_t h = 0; h < H; ++h) {
-                const int32_t h_off = h * HD;
-                for (int32_t qi_idx = 0; qi_idx < 5; ++qi_idx) {
-                    const float* qi = mq_q_precomp.data() + static_cast<size_t>(qi_idx) * D + h_off;
-                    float max_s = -1e30f;
-                    for (int32_t j = 0; j < cnt; ++j) {
-                        const float* kj = kv_b + static_cast<size_t>(j) * (2 * D) + h_off;
-                        float s = dot_hd(qi, kj, HD) * attn_scale;
-                        scores[j] = s;
-                        if (s > max_s) max_s = s;
-                    }
-                    float sum_e = 0.0f;
-                    for (int32_t j = 0; j < cnt; ++j) {
-                        float e = std::exp(scores[j] - max_s);
-                        scores[j] = e;
-                        sum_e += e;
-                    }
-                    const float inv_e = 1.0f / sum_e;
-                    float* out_q = y_b + static_cast<size_t>(qi_idx) * D + h_off;
-                    std::memset(out_q, 0, sizeof(float) * HD);
-                    for (int32_t j = 0; j < cnt; ++j) {
-                        const float w = scores[j] * inv_e;
-                        const float* vj = kv_b + static_cast<size_t>(j) * (2 * D) + D + h_off;
-                        axpy_hd(out_q, w, vj, HD);
-                    }
+            alignas(32) float scores[MAX_INFER_SEQ_LEN];
+            for (int32_t qi_idx = 0; qi_idx < 5; ++qi_idx) {
+                const float* qi = mq_q_precomp.data() + static_cast<size_t>(qi_idx) * D + h_off;
+                float max_s = -1e30f;
+                for (int32_t j = 0; j < cnt; ++j) {
+                    const float* kj = kv_b + static_cast<size_t>(j) * (2 * D) + h_off;
+                    float s = dot_hd(qi, kj, HD) * attn_scale;
+                    scores[j] = s;
+                    if (s > max_s) max_s = s;
+                }
+#if defined(__AVX2__)
+                softmax_inplace_avx2(scores, cnt, max_s);
+#else
+                float sum_e = 0.0f;
+                for (int32_t j = 0; j < cnt; ++j) {
+                    float e = std::exp(scores[j] - max_s);
+                    scores[j] = e;
+                    sum_e += e;
+                }
+                const float inv_e = 1.0f / sum_e;
+                for (int32_t j = 0; j < cnt; ++j) scores[j] *= inv_e;
+#endif
+                float* out_q = y_b + static_cast<size_t>(qi_idx) * D + h_off;
+                std::memset(out_q, 0, sizeof(float) * HD);
+                for (int32_t j = 0; j < cnt; ++j) {
+                    const float* vj = kv_b + static_cast<size_t>(j) * (2 * D) + D + h_off;
+                    axpy_hd(out_q, scores[j], vj, HD);
                 }
             }
         };
-        if (use_mt && B >= 4) {
-            get_gemm_pool().run(B, run_mq_b);
+        if (use_mt && B * H >= 8) {
+            get_gemm_pool().run(B * H, [&](int32_t bh) {
+                run_mq_bh(bh / H, bh % H);
+            });
         } else {
-            for (int32_t b = 0; b < B; ++b) run_mq_b(b);
+            for (int32_t b = 0; b < B; ++b)
+                for (int32_t h = 0; h < H; ++h)
+                    run_mq_bh(b, h);
         }
         run_linear_f32_mt<false, false>(sc.mq_y.data(), B * 5, mq_out_proj, sc.mq_proj.data(), D, use_mt);
         for (int32_t b = 0; b < B; ++b) {
@@ -1284,6 +1479,7 @@ struct E2Ev3Net {
             int32_t c_cnt = 0;
             int32_t m_cnt = 0;
             for (int32_t b = 0; b < B; ++b) {
+                if (skip_policy && skip_policy[b] != 0) continue;
                 const bool macro = (is_macro[b] != 0);
                 const float* g_pol = sc.mq_out.data() + static_cast<size_t>(b * 5 + (macro ? 1 : 0)) * D;
                 const int32_t off = sc.leaf_tok_off[b];
@@ -1354,15 +1550,20 @@ struct E2Ev3Net {
             eval_scorer(macro_scorer, m_cnt, sc.ptr_m_in.data(), sc.ptr_m_h1.data(), sc.ptr_m_h2.data(), sc.ptr_m_out.data(),
                         sc.m_cand_b.data(), sc.m_cand_c.data());
         } else if (total_all_cands > 0) {
-            // 9b. v4.0 Joint Candidate Decoder (compacted strictly to legal candidates!)
+            // 9b. v4.0 Joint Candidate Decoder (compacted strictly to active policy items & legal candidates!)
             const int32_t TAIL_DIM = DSEM + cfg.cand_f;
             int32_t cand_cur = 0;
+            int32_t n_pol_items = 0;
             for (int32_t b = 0; b < B; ++b) {
                 const bool macro = (is_macro[b] != 0);
                 const float* g_pol = sc.mq_out.data() + static_cast<size_t>(b * 5 + (macro ? 1 : 0)) * D;
                 std::memcpy(sc.cand_g_in.data() + static_cast<size_t>(b) * D, g_pol, sizeof(float) * D);
 
                 sc.leaf_cand_off[b] = cand_cur;
+                if (skip_policy && skip_policy[b] != 0) {
+                    sc.leaf_cand_cnt[b] = 0;
+                    continue;
+                }
                 const int32_t off = sc.leaf_tok_off[b];
                 const int32_t* o2c = sc.orig_to_comp.data() + static_cast<size_t>(b) * S_FULL;
 
@@ -1410,47 +1611,68 @@ struct E2Ev3Net {
                     local_c++;
                 }
                 sc.leaf_cand_cnt[b] = local_c;
+                if (local_c > 0) n_pol_items++;
             }
             sc.leaf_cand_off[B] = cand_cur;
 
-            // Input stem: cand_in_norm(cand_in_g(g_pol) + cand_in_s(h_src) + cand_in_d(h_dst) + cand_in_t(tail))
-            run_linear_f32_mt<false, false>(sc.cand_g_in.data(), B, cand_in_g, sc.cand_g_proj.data(), D, use_mt);
-            run_linear_f32_mt<false, false>(sc.cand_s_in.data(), cand_cur, cand_in_s, sc.cand_h.data(), D, use_mt);
-            run_linear_f32_mt<true, false>(sc.cand_d_in.data(), cand_cur, cand_in_d, sc.cand_h.data(), D, use_mt);
-            run_linear_f32_mt<true, false>(sc.cand_t_in.data(), cand_cur, cand_in_t, sc.cand_h.data(), D, use_mt);
-            for (int32_t idx = 0; idx < cand_cur; ++idx) {
-                const float* gp = sc.cand_g_proj.data() + static_cast<size_t>(sc.cand_all_b[idx]) * D;
-                float* ch = sc.cand_h.data() + static_cast<size_t>(idx) * D;
-                for (int32_t j = 0; j < D; ++j) ch[j] += gp[j];
-            }
-            rmsnorm_batch(sc.cand_h.data(), cand_cur, D, cand_in_norm_w.data(), sc.cand_h.data());
-
-            // Candidate Joint Decoder Blocks
-            for (int32_t l = 0; l < cfg.cand_decoder_layers; ++l) {
-                const auto& cb = cand_blocks[static_cast<size_t>(l)];
-
-                // 1. Masked Candidate Self-Attention
-                rmsnorm_batch(sc.cand_h.data(), cand_cur, D, cb.sa_norm_w.data(), sc.cand_norm.data());
-                if (use_int8) {
-                    quantize_rows_u8_avx2(sc.cand_norm.data(), cand_cur, D, sc.q_u8.data(), sc.q_scale.data(), sc.q_min.data());
-                    run_linear_i8_mt<false, false>(sc.q_u8.data(), sc.q_scale.data(), sc.q_min.data(), cand_cur, cb.sa_qkv_i8, sc.cand_qkv.data(), 3 * D, use_mt);
-                } else {
-                    run_linear_f32_mt<false, false>(sc.cand_norm.data(), cand_cur, cb.sa_qkv_f32, sc.cand_qkv.data(), 3 * D, use_mt);
+            if (cand_cur > 0) {
+                // Input stem: cand_in_norm(cand_in_g(g_pol) + cand_in_s(h_src) + cand_in_d(h_dst) + cand_in_t(tail))
+                run_linear_f32_mt<false, false>(sc.cand_g_in.data(), B, cand_in_g, sc.cand_g_proj.data(), D, use_mt);
+                run_linear_f32_mt<false, false>(sc.cand_s_in.data(), cand_cur, cand_in_s, sc.cand_h.data(), D, use_mt);
+                run_linear_f32_mt<true, false>(sc.cand_d_in.data(), cand_cur, cand_in_d, sc.cand_h.data(), D, use_mt);
+                run_linear_f32_mt<true, false>(sc.cand_t_in.data(), cand_cur, cand_in_t, sc.cand_h.data(), D, use_mt);
+                for (int32_t idx = 0; idx < cand_cur; ++idx) {
+                    const float* gp = sc.cand_g_proj.data() + static_cast<size_t>(sc.cand_all_b[idx]) * D;
+                    float* ch = sc.cand_h.data() + static_cast<size_t>(idx) * D;
+                    for (int32_t j = 0; j < D; ++j) ch[j] += gp[j];
                 }
-                if (use_qkn) {
-                    rmsnorm_heads_strided_inplace(sc.cand_qkv.data(), cand_cur, 3 * D, 0, H, HD, cb.sa_q_norm_w.data());
-                    rmsnorm_heads_strided_inplace(sc.cand_qkv.data(), cand_cur, 3 * D, D, H, HD, cb.sa_k_norm_w.data());
-                }
+                rmsnorm_batch_mt(sc.cand_h.data(), cand_cur, D, cand_in_norm_w.data(), sc.cand_h.data(), use_mt);
 
-                auto run_sa_b = [&](int32_t b) {
-                    const int32_t coff = sc.leaf_cand_off[b];
-                    const int32_t ccnt = sc.leaf_cand_cnt[b];
-                    if (ccnt <= 0) return;
-                    const float* qkv_b = sc.cand_qkv.data() + static_cast<size_t>(coff) * (3 * D);
-                    float* ao_b = sc.cand_attn.data() + static_cast<size_t>(coff) * D;
-                    float scores[OBS_MAX_CANDS];
-                    for (int32_t h = 0; h < H; ++h) {
+                // Compact sc.seq tokens strictly for active policy items if any items were skipped!
+                const bool compact_ca_seq = (n_pol_items < B);
+                int32_t ca_tok_total = total_toks;
+                if (compact_ca_seq) {
+                    int32_t cur_t = 0;
+                    for (int32_t b = 0; b < B; ++b) {
+                        sc.ca_tok_off[b] = cur_t;
+                        if (sc.leaf_cand_cnt[b] > 0) {
+                            const int32_t tcnt = sc.leaf_tok_cnt[b];
+                            std::memcpy(
+                                sc.norm_buf.data() + static_cast<size_t>(cur_t) * D,
+                                sc.seq.data() + static_cast<size_t>(sc.leaf_tok_off[b]) * D,
+                                sizeof(float) * static_cast<size_t>(tcnt) * D);
+                            cur_t += tcnt;
+                        }
+                    }
+                    ca_tok_total = cur_t;
+                }
+                const float* ca_seq_ptr = compact_ca_seq ? sc.norm_buf.data() : sc.seq.data();
+
+                // Candidate Joint Decoder Blocks
+                for (int32_t l = 0; l < cfg.cand_decoder_layers; ++l) {
+                    const auto& cb = cand_blocks[static_cast<size_t>(l)];
+
+                    // 1. Masked Candidate Self-Attention
+                    if (use_int8) {
+                        rmsnorm_quant_u8_mt(sc.cand_h.data(), cand_cur, D, cb.sa_norm_w.data(), sc.q_u8.data(), sc.q_scale.data(), sc.q_min.data(), use_mt);
+                        run_linear_i8_mt<false, false>(sc.q_u8.data(), sc.q_scale.data(), sc.q_min.data(), cand_cur, cb.sa_qkv_i8, sc.cand_qkv.data(), 3 * D, use_mt);
+                    } else {
+                        rmsnorm_batch_mt(sc.cand_h.data(), cand_cur, D, cb.sa_norm_w.data(), sc.cand_norm.data(), use_mt);
+                        run_linear_f32_mt<false, false>(sc.cand_norm.data(), cand_cur, cb.sa_qkv_f32, sc.cand_qkv.data(), 3 * D, use_mt);
+                    }
+                    if (use_qkn) {
+                        rmsnorm_heads_strided_inplace_mt(sc.cand_qkv.data(), cand_cur, 3 * D, 0, H, HD, cb.sa_q_norm_w.data(), use_mt);
+                        rmsnorm_heads_strided_inplace_mt(sc.cand_qkv.data(), cand_cur, 3 * D, D, H, HD, cb.sa_k_norm_w.data(), use_mt);
+                    }
+
+                    auto run_sa_bh = [&](int32_t b, int32_t h) {
+                        const int32_t coff = sc.leaf_cand_off[b];
+                        const int32_t ccnt = sc.leaf_cand_cnt[b];
+                        if (ccnt <= 0) return;
+                        const float* qkv_b = sc.cand_qkv.data() + static_cast<size_t>(coff) * (3 * D);
+                        float* ao_b = sc.cand_attn.data() + static_cast<size_t>(coff) * D;
                         const int32_t h_off = h * HD;
+                        alignas(32) float scores[OBS_MAX_CANDS];
                         for (int32_t i = 0; i < ccnt; ++i) {
                             const float* qi = qkv_b + static_cast<size_t>(i) * (3 * D) + h_off;
                             float max_s = -1e30f;
@@ -1460,6 +1682,9 @@ struct E2Ev3Net {
                                 scores[j] = s;
                                 if (s > max_s) max_s = s;
                             }
+#if defined(__AVX2__)
+                            softmax_inplace_avx2(scores, ccnt, max_s);
+#else
                             float sum_e = 0.0f;
                             for (int32_t j = 0; j < ccnt; ++j) {
                                 float e = std::exp(scores[j] - max_s);
@@ -1467,128 +1692,132 @@ struct E2Ev3Net {
                                 sum_e += e;
                             }
                             const float inv_e = 1.0f / sum_e;
+                            for (int32_t j = 0; j < ccnt; ++j) scores[j] *= inv_e;
+#endif
                             float* out_i = ao_b + static_cast<size_t>(i) * D + h_off;
                             std::memset(out_i, 0, sizeof(float) * HD);
                             for (int32_t j = 0; j < ccnt; ++j) {
-                                const float w = scores[j] * inv_e;
                                 const float* vj = qkv_b + static_cast<size_t>(j) * (3 * D) + 2 * D + h_off;
-                                axpy_hd(out_i, w, vj, HD);
+                                axpy_hd(out_i, scores[j], vj, HD);
                             }
                         }
+                    };
+                    if (use_mt && B * H >= 8) {
+                        get_gemm_pool().run(B * H, [&](int32_t bh) {
+                            run_sa_bh(bh / H, bh % H);
+                        });
+                    } else {
+                        for (int32_t b = 0; b < B; ++b)
+                            for (int32_t h = 0; h < H; ++h)
+                                run_sa_bh(b, h);
                     }
-                };
-                if (use_mt && B >= 4) {
-                    get_gemm_pool().run(B, run_sa_b);
-                } else {
-                    for (int32_t b = 0; b < B; ++b) run_sa_b(b);
-                }
 
-                if (use_int8) {
-                    quantize_rows_u8_avx2(sc.cand_attn.data(), cand_cur, D, sc.q_u8.data(), sc.q_scale.data(), sc.q_min.data());
-                    run_linear_i8_mt<true, false>(sc.q_u8.data(), sc.q_scale.data(), sc.q_min.data(), cand_cur, cb.sa_proj_i8, sc.cand_h.data(), D, use_mt);
-                } else {
-                    run_linear_f32_mt<true, false>(sc.cand_attn.data(), cand_cur, cb.sa_proj_f32, sc.cand_h.data(), D, use_mt);
-                }
-
-                // 2. Candidate -> Full-Board Cross-Attention
-                rmsnorm_batch(sc.cand_h.data(), cand_cur, D, cb.ca_q_norm_in_w.data(), sc.cand_norm.data());
-                if (use_int8) {
-                    quantize_rows_u8_avx2(sc.cand_norm.data(), cand_cur, D, sc.q_u8.data(), sc.q_scale.data(), sc.q_min.data());
-                    run_linear_i8_mt<false, false>(sc.q_u8.data(), sc.q_scale.data(), sc.q_min.data(), cand_cur, cb.ca_q_proj_i8, sc.cand_ca_q.data(), D, use_mt);
-                    quantize_rows_u8_avx2(sc.seq.data(), total_toks, D, sc.q_u8.data(), sc.q_scale.data(), sc.q_min.data());
-                    run_linear_i8_mt<false, false>(sc.q_u8.data(), sc.q_scale.data(), sc.q_min.data(), total_toks, cb.ca_kv_proj_i8, sc.cand_ca_kv.data(), 2 * D, use_mt);
-                } else {
-                    run_linear_f32_mt<false, false>(sc.cand_norm.data(), cand_cur, cb.ca_q_proj_f32, sc.cand_ca_q.data(), D, use_mt);
-                    run_linear_f32_mt<false, false>(sc.seq.data(), total_toks, cb.ca_kv_proj_f32, sc.cand_ca_kv.data(), 2 * D, use_mt);
-                }
-                if (use_qkn) {
-                    rmsnorm_heads_strided_inplace(sc.cand_ca_q.data(), cand_cur, D, 0, H, HD, cb.ca_q_norm_w.data());
-                    rmsnorm_heads_strided_inplace(sc.cand_ca_kv.data(), total_toks, 2 * D, 0, H, HD, cb.ca_k_norm_w.data());
-                }
-
-                auto run_ca_bh = [&](int32_t b, int32_t h) {
-                    const int32_t coff = sc.leaf_cand_off[b];
-                    const int32_t ccnt = sc.leaf_cand_cnt[b];
-                    if (ccnt <= 0) return;
-                    const int32_t toff = sc.leaf_tok_off[b];
-                    const int32_t tcnt = sc.leaf_tok_cnt[b];
-                    const float* q_b = sc.cand_ca_q.data() + static_cast<size_t>(coff) * D;
-                    const float* kv_b = sc.cand_ca_kv.data() + static_cast<size_t>(toff) * (2 * D);
-                    float* ao_b = sc.cand_attn.data() + static_cast<size_t>(coff) * D;
-                    const int32_t h_off = h * HD;
-
-                    float scores[MAX_INFER_SEQ_LEN];
-                    for (int32_t i = 0; i < ccnt; ++i) {
-                        const float* qi = q_b + static_cast<size_t>(i) * D + h_off;
-                        float max_s = -1e30f;
-                        for (int32_t j = 0; j < tcnt; ++j) {
-                            const float* kj = kv_b + static_cast<size_t>(j) * (2 * D) + h_off;
-                            float s = dot_hd(qi, kj, HD) * attn_scale;
-                            scores[j] = s;
-                            if (s > max_s) max_s = s;
-                        }
-                        float sum_e = 0.0f;
-                        for (int32_t j = 0; j < tcnt; ++j) {
-                            float e = std::exp(scores[j] - max_s);
-                            scores[j] = e;
-                            sum_e += e;
-                        }
-                        const float inv_e = 1.0f / sum_e;
-                        float* out_i = ao_b + static_cast<size_t>(i) * D + h_off;
-                        std::memset(out_i, 0, sizeof(float) * HD);
-                        for (int32_t j = 0; j < tcnt; ++j) {
-                            const float w = scores[j] * inv_e;
-                            const float* vj = kv_b + static_cast<size_t>(j) * (2 * D) + D + h_off;
-                            axpy_hd(out_i, w, vj, HD);
-                        }
+                    if (use_int8) {
+                        quantize_rows_u8_avx2_mt(sc.cand_attn.data(), cand_cur, D, sc.q_u8.data(), sc.q_scale.data(), sc.q_min.data(), use_mt);
+                        run_linear_i8_mt<true, false>(sc.q_u8.data(), sc.q_scale.data(), sc.q_min.data(), cand_cur, cb.sa_proj_i8, sc.cand_h.data(), D, use_mt);
+                    } else {
+                        run_linear_f32_mt<true, false>(sc.cand_attn.data(), cand_cur, cb.sa_proj_f32, sc.cand_h.data(), D, use_mt);
                     }
-                };
-                if (use_mt && B >= 4) {
-                    get_gemm_pool().run(B, [&](int32_t b) {
-                        for (int32_t h = 0; h < H; ++h) run_ca_bh(b, h);
-                    });
-                } else if (use_mt && total_toks >= 32 && H >= 4) {
-                    get_gemm_pool().run(B * H, [&](int32_t bh) {
-                        run_ca_bh(bh / H, bh % H);
-                    });
-                } else {
-                    for (int32_t b = 0; b < B; ++b)
-                        for (int32_t h = 0; h < H; ++h)
-                            run_ca_bh(b, h);
+
+                    // 2. Candidate -> Full-Board Cross-Attention
+                    if (use_int8) {
+                        rmsnorm_quant_u8_mt(sc.cand_h.data(), cand_cur, D, cb.ca_q_norm_in_w.data(), sc.q_u8.data(), sc.q_scale.data(), sc.q_min.data(), use_mt);
+                        run_linear_i8_mt<false, false>(sc.q_u8.data(), sc.q_scale.data(), sc.q_min.data(), cand_cur, cb.ca_q_proj_i8, sc.cand_ca_q.data(), D, use_mt);
+                        quantize_rows_u8_avx2_mt(ca_seq_ptr, ca_tok_total, D, sc.q_u8.data(), sc.q_scale.data(), sc.q_min.data(), use_mt);
+                        run_linear_i8_mt<false, false>(sc.q_u8.data(), sc.q_scale.data(), sc.q_min.data(), ca_tok_total, cb.ca_kv_proj_i8, sc.cand_ca_kv.data(), 2 * D, use_mt);
+                    } else {
+                        rmsnorm_batch_mt(sc.cand_h.data(), cand_cur, D, cb.ca_q_norm_in_w.data(), sc.cand_norm.data(), use_mt);
+                        run_linear_f32_mt<false, false>(sc.cand_norm.data(), cand_cur, cb.ca_q_proj_f32, sc.cand_ca_q.data(), D, use_mt);
+                        run_linear_f32_mt<false, false>(ca_seq_ptr, ca_tok_total, cb.ca_kv_proj_f32, sc.cand_ca_kv.data(), 2 * D, use_mt);
+                    }
+                    if (use_qkn) {
+                        rmsnorm_heads_strided_inplace_mt(sc.cand_ca_q.data(), cand_cur, D, 0, H, HD, cb.ca_q_norm_w.data(), use_mt);
+                        rmsnorm_heads_strided_inplace_mt(sc.cand_ca_kv.data(), ca_tok_total, 2 * D, 0, H, HD, cb.ca_k_norm_w.data(), use_mt);
+                    }
+
+                    auto run_ca_bh = [&](int32_t b, int32_t h) {
+                        const int32_t coff = sc.leaf_cand_off[b];
+                        const int32_t ccnt = sc.leaf_cand_cnt[b];
+                        if (ccnt <= 0) return;
+                        const int32_t toff = compact_ca_seq ? sc.ca_tok_off[b] : sc.leaf_tok_off[b];
+                        const int32_t tcnt = sc.leaf_tok_cnt[b];
+                        const float* q_b = sc.cand_ca_q.data() + static_cast<size_t>(coff) * D;
+                        const float* kv_b = sc.cand_ca_kv.data() + static_cast<size_t>(toff) * (2 * D);
+                        float* ao_b = sc.cand_attn.data() + static_cast<size_t>(coff) * D;
+                        const int32_t h_off = h * HD;
+
+                        alignas(32) float scores[MAX_INFER_SEQ_LEN];
+                        for (int32_t i = 0; i < ccnt; ++i) {
+                            const float* qi = q_b + static_cast<size_t>(i) * D + h_off;
+                            float max_s = -1e30f;
+                            for (int32_t j = 0; j < tcnt; ++j) {
+                                const float* kj = kv_b + static_cast<size_t>(j) * (2 * D) + h_off;
+                                float s = dot_hd(qi, kj, HD) * attn_scale;
+                                scores[j] = s;
+                                if (s > max_s) max_s = s;
+                            }
+#if defined(__AVX2__)
+                            softmax_inplace_avx2(scores, tcnt, max_s);
+#else
+                            float sum_e = 0.0f;
+                            for (int32_t j = 0; j < tcnt; ++j) {
+                                float e = std::exp(scores[j] - max_s);
+                                scores[j] = e;
+                                sum_e += e;
+                            }
+                            const float inv_e = 1.0f / sum_e;
+                            for (int32_t j = 0; j < tcnt; ++j) scores[j] *= inv_e;
+#endif
+                            float* out_i = ao_b + static_cast<size_t>(i) * D + h_off;
+                            std::memset(out_i, 0, sizeof(float) * HD);
+                            for (int32_t j = 0; j < tcnt; ++j) {
+                                const float* vj = kv_b + static_cast<size_t>(j) * (2 * D) + D + h_off;
+                                axpy_hd(out_i, scores[j], vj, HD);
+                            }
+                        }
+                    };
+                    if (use_mt && (B * H >= 8 || ca_tok_total >= 32)) {
+                        get_gemm_pool().run(B * H, [&](int32_t bh) {
+                            run_ca_bh(bh / H, bh % H);
+                        });
+                    } else {
+                        for (int32_t b = 0; b < B; ++b)
+                            for (int32_t h = 0; h < H; ++h)
+                                run_ca_bh(b, h);
+                    }
+
+                    if (use_int8) {
+                        quantize_rows_u8_avx2_mt(sc.cand_attn.data(), cand_cur, D, sc.q_u8.data(), sc.q_scale.data(), sc.q_min.data(), use_mt);
+                        run_linear_i8_mt<true, false>(sc.q_u8.data(), sc.q_scale.data(), sc.q_min.data(), cand_cur, cb.ca_proj_i8, sc.cand_h.data(), D, use_mt);
+                    } else {
+                        run_linear_f32_mt<true, false>(sc.cand_attn.data(), cand_cur, cb.ca_proj_f32, sc.cand_h.data(), D, use_mt);
+                    }
+
+                    // 3. SwiGLU FFN
+                    if (use_int8) {
+                        rmsnorm_quant_u8_mt(sc.cand_h.data(), cand_cur, D, cb.ffn_norm_w.data(), sc.q_u8.data(), sc.q_scale.data(), sc.q_min.data(), use_mt);
+                        run_linear_i8_mt<false, false>(sc.q_u8.data(), sc.q_scale.data(), sc.q_min.data(), cand_cur, cb.gate_up_i8, sc.cand_ff_gu.data(), 2 * DFF, use_mt);
+                        swiglu_quant_u8_mt(sc.cand_ff_gu.data(), cand_cur, DFF, sc.q_u8.data(), sc.q_scale.data(), sc.q_min.data(), use_mt);
+                        run_linear_i8_mt<true, false>(sc.q_u8.data(), sc.q_scale.data(), sc.q_min.data(), cand_cur, cb.down_i8, sc.cand_h.data(), D, use_mt);
+                    } else {
+                        rmsnorm_batch_mt(sc.cand_h.data(), cand_cur, D, cb.ffn_norm_w.data(), sc.cand_norm.data(), use_mt);
+                        run_linear_f32_mt<false, false>(sc.cand_norm.data(), cand_cur, cb.gate_up_f32, sc.cand_ff_gu.data(), 2 * DFF, use_mt);
+                        swiglu_batch_mt(sc.cand_ff_gu.data(), cand_cur, DFF, sc.cand_ff_act.data(), use_mt);
+                        run_linear_f32_mt<true, false>(sc.cand_ff_act.data(), cand_cur, cb.down_f32, sc.cand_h.data(), D, use_mt);
+                    }
                 }
 
-                if (use_int8) {
-                    quantize_rows_u8_avx2(sc.cand_attn.data(), cand_cur, D, sc.q_u8.data(), sc.q_scale.data(), sc.q_min.data());
-                    run_linear_i8_mt<true, false>(sc.q_u8.data(), sc.q_scale.data(), sc.q_min.data(), cand_cur, cb.ca_proj_i8, sc.cand_h.data(), D, use_mt);
-                } else {
-                    run_linear_f32_mt<true, false>(sc.cand_attn.data(), cand_cur, cb.ca_proj_f32, sc.cand_h.data(), D, use_mt);
+                // Output norm + linear heads
+                rmsnorm_batch_mt(sc.cand_h.data(), cand_cur, D, cand_out_norm_w.data(), sc.cand_h.data(), use_mt);
+                for (int32_t idx = 0; idx < cand_cur; ++idx) {
+                    const int32_t b = sc.cand_all_b[idx];
+                    const int32_t c = sc.cand_all_c[idx];
+                    const bool macro = (is_macro[b] != 0);
+                    const float* w_out = macro ? cand_macro_out_w.data() : cand_combat_out_w.data();
+                    const float b_out = macro ? cand_macro_out_b : cand_combat_out_b;
+                    const float* ch = sc.cand_h.data() + static_cast<size_t>(idx) * D;
+                    out_logits[static_cast<size_t>(b) * M_CAND + c] = dot_hd(ch, w_out, D) + b_out;
                 }
-
-                // 3. SwiGLU FFN
-                rmsnorm_batch(sc.cand_h.data(), cand_cur, D, cb.ffn_norm_w.data(), sc.cand_norm.data());
-                if (use_int8) {
-                    quantize_rows_u8_avx2(sc.cand_norm.data(), cand_cur, D, sc.q_u8.data(), sc.q_scale.data(), sc.q_min.data());
-                    run_linear_i8_mt<false, false>(sc.q_u8.data(), sc.q_scale.data(), sc.q_min.data(), cand_cur, cb.gate_up_i8, sc.cand_ff_gu.data(), 2 * DFF, use_mt);
-                    swiglu_batch(sc.cand_ff_gu.data(), cand_cur, DFF, sc.cand_ff_act.data());
-                    quantize_rows_u8_avx2(sc.cand_ff_act.data(), cand_cur, DFF, sc.q_u8.data(), sc.q_scale.data(), sc.q_min.data());
-                    run_linear_i8_mt<true, false>(sc.q_u8.data(), sc.q_scale.data(), sc.q_min.data(), cand_cur, cb.down_i8, sc.cand_h.data(), D, use_mt);
-                } else {
-                    run_linear_f32_mt<false, false>(sc.cand_norm.data(), cand_cur, cb.gate_up_f32, sc.cand_ff_gu.data(), 2 * DFF, use_mt);
-                    swiglu_batch(sc.cand_ff_gu.data(), cand_cur, DFF, sc.cand_ff_act.data());
-                    run_linear_f32_mt<true, false>(sc.cand_ff_act.data(), cand_cur, cb.down_f32, sc.cand_h.data(), D, use_mt);
-                }
-            }
-
-            // Output norm + linear heads
-            rmsnorm_batch(sc.cand_h.data(), cand_cur, D, cand_out_norm_w.data(), sc.cand_h.data());
-            for (int32_t idx = 0; idx < cand_cur; ++idx) {
-                const int32_t b = sc.cand_all_b[idx];
-                const int32_t c = sc.cand_all_c[idx];
-                const bool macro = (is_macro[b] != 0);
-                const float* w_out = macro ? cand_macro_out_w.data() : cand_combat_out_w.data();
-                const float b_out = macro ? cand_macro_out_b : cand_combat_out_b;
-                const float* ch = sc.cand_h.data() + static_cast<size_t>(idx) * D;
-                out_logits[static_cast<size_t>(b) * M_CAND + c] = dot_hd(ch, w_out, D) + b_out;
             }
         }
 
@@ -1637,6 +1866,28 @@ struct E2Ev3Net {
 
         eval_twohot(v_mile_head, 3, 0, cfg.mile_bins, mile_support.data(), out_v_mile);
         eval_twohot(v_combat_head, 4, 1, cfg.combat_bins, combat_support.data(), out_v_combat);
+
+        // 11. Optional aux_hp_head (sigmoid(aux_hp_logit) on vc_in = [q_val_combat, g1])
+        if (out_aux_hp) {
+            if (cfg.has_aux_hp_head()) {
+                const int32_t d_hp = D / 2;
+                for (int32_t b = 0; b < B; ++b) {
+                    float* dst = sc.v_in.data() + static_cast<size_t>(b) * (2 * D);
+                    std::memcpy(dst, sc.mq_out.data() + static_cast<size_t>(b * 5 + 4) * D, sizeof(float) * D);
+                    std::memcpy(dst + D, sc.seq.data() + static_cast<size_t>(sc.leaf_tok_off[b] + 1) * D, sizeof(float) * D);
+                }
+                run_linear_f32_mt<false, false>(sc.v_in.data(), B, aux_hp_head.fc0, sc.v_mid.data(), d_hp, use_mt);
+                rmsnorm_batch(sc.v_mid.data(), B, d_hp, aux_hp_head.norm1_w.data(), sc.v_mid.data());
+                silu_inplace(sc.v_mid.data(), B * d_hp);
+                run_linear_f32_mt<false, false>(sc.v_mid.data(), B, aux_hp_head.fc3, sc.v_out.data(), 1, false);
+                for (int32_t b = 0; b < B; ++b) {
+                    const float lg = sc.v_out.data()[b];
+                    out_aux_hp[b] = 1.0f / (1.0f + std::exp(-lg));
+                }
+            } else {
+                for (int32_t b = 0; b < B; ++b) out_aux_hp[b] = 0.5f;
+            }
+        }
     }
 };
 

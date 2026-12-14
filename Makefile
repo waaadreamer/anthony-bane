@@ -59,6 +59,14 @@ build/test_search_unit: cpp/tests/test_search_unit.cpp cpp/src/search_c_api.cpp 
 	@mkdir -p build
 	$(CXX) $(BASE_FLAGS) $< -o $@.tmp && mv -f $@.tmp $@
 
+build/test_turn_frontier: cpp/tests/test_turn_frontier.cpp $(HEADERS)
+	@mkdir -p build
+	$(CXX) $(BASE_FLAGS) $< -o $@.tmp && mv -f $@.tmp $@
+
+build/test_mcts_v4: cpp/tests/test_mcts_v4.cpp $(HEADERS)
+	@mkdir -p build
+	$(CXX) $(BASE_FLAGS) $< -o $@.tmp && mv -f $@.tmp $@
+
 build/test_silent: cpp/tests/test_silent.cpp $(HEADERS)
 	@mkdir -p build
 	$(CXX) $(BASE_FLAGS) $< -o $@.tmp && mv -f $@.tmp $@

@@ -1,6 +1,9 @@
 #pragma once
 #include <vector>
 #include "sts2/search/lethal_solver.hpp"
+#include "sts2/search/turn_frontier.hpp"
+#include "sts2/search/mcts_v4_opt.hpp"
+#include "sts2/search/blunder_audit.hpp"
 #include "sts2/core/thread_pool.hpp"
 
 namespace sts2::search {
@@ -210,6 +213,7 @@ struct SearchNodeV3 {
     uint8_t  expanded = 0;
     uint8_t  terminal = 0;
     uint8_t  combat_end_leaf = 0; // 1 = combat ended (!done), needs 1 public NN V_win eval then becomes terminal!
+    uint8_t  horizon_leaf = 0;    // 1 = cross-turn horizon cap reached (in combat), eval V_win+aux_hp ONCE then cache terminal!
     uint8_t  loop_ff_win = 0;     // 1 = verified productive infinite loop fast-forwarded to combat win!
     float    terminal_val = 0.0f;
     float    terminal_hp = 0.0f;
@@ -488,6 +492,206 @@ struct WorldTreeV3 {
     uint64_t tt_hits = 0;
     uint64_t loop_ff_hits = 0;
 
+    // Strict No-S/L Same-Turn Subtree Reuse metadata
+    uint8_t  reuse_valid = 0;
+    uint8_t  reuse_act   = 0;
+    uint8_t  reuse_floor = 0;
+    uint8_t  reuse_round = 0;
+    uint8_t  reuse_turn  = 0;
+    uint8_t  reuse_hit_last = 0;
+    int32_t  reuse_vis_last = 0;
+
+    inline int32_t root_edge_visits() const noexcept {
+        if (nodes.empty() || !nodes[0].expanded) return 0;
+        const SearchNodeV3& root = nodes[0];
+        int32_t s = 0;
+        for (int k = 0; k < root.num_edges; ++k) s += edges[root.edge_offset + k].visits;
+        return s;
+    }
+
+    // Re-root this world's DAG at an already-expanded deterministic child node!
+    // Strict No-S/L invariant: caller MUST verify `real_r` matches `child.state` on public hash & draw.count!
+    // Returns reused root visits (> 0 on success, 0 on bailout -> build fresh).
+    int32_t reroot_subtree_v4(
+        int32_t child_idx,
+        const RunState& real_r,
+        const uint8_t* mask64,
+        const int32_t* env_acts64,
+        const RootParetoMaskV4* root_pm,
+        bool use_tt) noexcept
+    {
+        if (child_idx <= 0 || child_idx >= static_cast<int32_t>(nodes.size())) return 0;
+        const SearchNodeV3& prev_root = nodes[0];
+        const SearchNodeV3& ch = nodes[child_idx];
+        if (!ch.expanded || ch.terminal || ch.combat_end_leaf || ch.visits <= 0 || ch.num_edges == 0) return 0;
+        if (real_r.done || real_r.phase != PHASE_COMBAT || real_r.combat.done || real_r.combat.choice.mode != CHOICE_NONE) return 0;
+        if (ch.state.done || ch.state.phase != PHASE_COMBAT || ch.state.combat.done || ch.state.combat.choice.mode != CHOICE_NONE) return 0;
+        if (ch.state.act != real_r.act || ch.state.floor != real_r.floor ||
+            ch.state.combat.round_num != real_r.combat.round_num ||
+            ch.state.combat.player.turn_num != real_r.combat.player.turn_num) return 0;
+        // Strict No-S/L deterministic transition guard: zero cards drawn & zero RNG consumed on root->child!
+        if (ch.state.combat.player.cards_played_turn != real_r.combat.player.cards_played_turn) return 0;
+        if (ch.state.combat.player.cards_drawn_combat != real_r.combat.player.cards_drawn_combat) return 0;
+        if (ch.state.combat.player.cards_drawn_combat != prev_root.state.combat.player.cards_drawn_combat) return 0;
+        if (ch.state.combat.target_rng.counter != prev_root.state.combat.target_rng.counter ||
+            ch.state.combat.combat_rng.counter != prev_root.state.combat.combat_rng.counter) return 0;
+        if (ch.state.combat.player.draw.count != real_r.combat.player.draw.count) return 0;
+        if (tf_public_combat_hash(ch.state.combat) != tf_public_combat_hash(real_r.combat)) return 0;
+
+        const int32_t old_n = static_cast<int32_t>(nodes.size());
+        thread_local std::vector<int32_t> old_to_new;
+        thread_local std::vector<int32_t> bfs_q;
+        thread_local std::vector<SearchNodeV3> new_nodes;
+        thread_local std::vector<SearchEdgeV3> new_edges;
+        old_to_new.assign(static_cast<size_t>(old_n), -1);
+        bfs_q.clear();
+        new_nodes.clear();
+        new_edges.clear();
+
+        old_to_new[child_idx] = 0;
+        bfs_q.push_back(child_idx);
+
+        // First validate & remap root edges against current legal `mask64/env_acts64` (and optional `root_pm`!)
+        int32_t mapped_root_cands[OBS_MAX_CANDS];
+        int n_valid_root_edges = 0;
+        for (int k = 0; k < ch.num_edges; ++k) {
+            const SearchEdgeV3& oe = edges[ch.edge_offset + k];
+            int mc = tf_find_cand(mask64, env_acts64, oe.env_act);
+            if (mc < 0) {
+                // Canonical hand card slot might have shifted? Try matching canonical card if card play
+                if (oe.env_act >= 1 && oe.env_act <= 60) {
+                    const int oh = (oe.env_act - 1) / 6;
+                    const int ot = (oe.env_act - 1) % 6;
+                    if (oh >= 0 && oh < ch.state.combat.player.hand.count) {
+                        const CardInstance& oc = ch.state.combat.player.hand.cards[oh];
+                        for (int c = 0; c < OBS_MAX_CANDS; ++c) {
+                            if (!mask64[c]) continue;
+                            const int32_t ea = env_acts64[c];
+                            if (ea >= 1 && ea <= 60 && ((ea - 1) % 6) == ot) {
+                                const int nh = (ea - 1) / 6;
+                                if (nh >= 0 && nh < real_r.combat.player.hand.count &&
+                                    card_canonical_eq(oc, real_r.combat.player.hand.cards[nh])) {
+                                    mc = c;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (mc >= 0 && root_pm && root_pm->pruned_cnt > 0 && !root_pm->keep[mc]) {
+                mc = -1; // Pruned by root Pareto mask!
+            }
+            mapped_root_cands[k] = mc;
+            if (mc >= 0) n_valid_root_edges++;
+        }
+        if (n_valid_root_edges <= 0) return 0;
+
+        // Collect all reachable nodes via BFS from child_idx
+        for (size_t qi = 0; qi < bfs_q.size(); ++qi) {
+            const int32_t oi = bfs_q[qi];
+            const SearchNodeV3& on = nodes[oi];
+            for (int k = 0; k < on.num_edges; ++k) {
+                if (oi == child_idx && mapped_root_cands[k] < 0) continue;
+                const int32_t oc = edges[on.edge_offset + k].child;
+                if (oc >= 0 && oc < old_n && old_to_new[oc] < 0) {
+                    old_to_new[oc] = static_cast<int32_t>(bfs_q.size());
+                    bfs_q.push_back(oc);
+                }
+            }
+        }
+
+        new_nodes.reserve(bfs_q.size() + 16);
+        new_edges.reserve(bfs_q.size() * 8 + 32);
+
+        q_min = 1e30f;
+        q_max = -1e30f;
+
+        for (size_t ni = 0; ni < bfs_q.size(); ++ni) {
+            const int32_t oi = bfs_q[ni];
+            SearchNodeV3 nn = nodes[oi];
+            nn.parent = (ni == 0) ? -1 : -1;
+            nn.parent_edge = -1;
+            nn.edge_offset = static_cast<int32_t>(new_edges.size());
+            uint8_t kept_e = 0;
+
+            // Collect prior transfer mass for root if pruned
+            float extra_p[OBS_MAX_CANDS] = {};
+            if (ni == 0 && root_pm && root_pm->pruned_cnt > 0) {
+                for (int k = 0; k < nodes[oi].num_edges; ++k) {
+                    if (mapped_root_cands[k] < 0) {
+                        const int raw_c = tf_find_cand(mask64, env_acts64, edges[nodes[oi].edge_offset + k].env_act);
+                        if (raw_c >= 0 && root_pm->dom_target[raw_c] >= 0) {
+                            extra_p[root_pm->dom_target[raw_c]] += edges[nodes[oi].edge_offset + k].prior;
+                        }
+                    }
+                }
+            }
+
+            for (int k = 0; k < nodes[oi].num_edges; ++k) {
+                if (ni == 0 && mapped_root_cands[k] < 0) continue;
+                SearchEdgeV3 ne = edges[nodes[oi].edge_offset + k];
+                if (ni == 0) {
+                    const int mc = mapped_root_cands[k];
+                    ne.cand_idx = static_cast<uint8_t>(mc);
+                    ne.env_act = env_acts64[mc];
+                    ne.prior += extra_p[mc];
+                }
+                if (ne.child >= 0 && ne.child < old_n) {
+                    ne.child = old_to_new[ne.child];
+                } else {
+                    ne.child = -1;
+                }
+                if (ne.visits > 0) {
+                    update_q_bounds(ne.value_sum / static_cast<float>(ne.visits));
+                }
+                new_edges.push_back(ne);
+                kept_e++;
+            }
+            nn.num_edges = kept_e;
+            new_nodes.push_back(nn);
+        }
+
+        // Normalize root priors if any were pruned (v11.12: never inflate combat-potion priors!)
+        if (new_nodes[0].num_edges > 0) {
+            float p_nonpot = 0.0f, p_pot = 0.0f;
+            int n_nonpot = 0;
+            for (int k = 0; k < new_nodes[0].num_edges; ++k) {
+                const auto& ne = new_edges[new_nodes[0].edge_offset + k];
+                if (is_combat_potion_action_v4(ne.env_act)) p_pot += ne.prior;
+                else { p_nonpot += ne.prior; n_nonpot++; }
+            }
+            if (n_nonpot > 0 && p_nonpot > 1e-6f && p_pot < 0.999f) {
+                const float scale = std::max<float>(0.0f, 1.0f - p_pot) / p_nonpot;
+                for (int k = 0; k < new_nodes[0].num_edges; ++k) {
+                    auto& ne = new_edges[new_nodes[0].edge_offset + k];
+                    if (!is_combat_potion_action_v4(ne.env_act)) ne.prior *= scale;
+                }
+            } else if (p_nonpot + p_pot > 1e-6f) {
+                const float invp = 1.0f / (p_nonpot + p_pot);
+                for (int k = 0; k < new_nodes[0].num_edges; ++k) new_edges[new_nodes[0].edge_offset + k].prior *= invp;
+            }
+        }
+
+        nodes.swap(new_nodes);
+        edges.swap(new_edges);
+        pending_leaf = -1;
+        path_len = 0;
+        path_nodes[0] = 0;
+        tt_lookups = 0;
+        tt_hits = 0;
+        loop_ff_hits = 0;
+        if (use_tt) {
+            tt_clear();
+            for (int32_t i = 0; i < static_cast<int32_t>(nodes.size()); ++i) {
+                if (nodes[i].state_hash != 0 && !nodes[i].terminal && !nodes[i].combat_end_leaf && !nodes[i].loop_ff_win) {
+                    tt_insert(nodes[i].state_hash, i);
+                }
+            }
+        }
+        return nodes[0].visits;
+    }
+
     void ensure_capacity(int max_nodes) {
         if (static_cast<int>(nodes.capacity()) < max_nodes) {
             nodes.reserve(static_cast<size_t>(max_nodes));
@@ -636,7 +840,34 @@ struct SearchConfigV3 {
     float   hp_tiebreak_band = 0.0f;    // 0.0 = off; e.g. 0.004..0.008 primary Q band
     float   hp_tiebreak_margin = 0.003f;// Minimum world-centered shrunk aux_hp gain required to flip tie
     float   hp_tiebreak_min_v = 0.0f;   // Optional minimum v_all (e.g. 0.75 for saturated fights only)
+
+    // MCTS v4/v5 Pruning, Reuse, Early-Stop, Auto-Chain & Better-Eval toggles (all independently ablatable!)
+    int32_t use_dom_prune = 0;          // 1 = Zero-FP C++20 Root Pareto Edge Pruning + prior transfer
+    int32_t use_tree_reuse = 0;         // 1 = Strict No-S/L Same-Turn MCTS Subtree Reuse
+    int32_t early_stop_min_sims = 0;    // 0 = off; e.g. 8..10 = exact mathematical Visit-Lock early stop
+    int32_t ext_sims_per_world = 0;     // 0 = fixed max_sims_per_world; e.g. 32 = adaptive extension on hard/Boss turns
+    float   relic_scale = 0.0f;         // 0.0 = off; e.g. 1.0 = carry-over relic setup bonus on combat_end_leaf
+    int32_t use_auto_chain = 0;         // 1 = 100%-lossless forced-END_TURN auto-chaining inside MCTS tree!
+    float   potion_prior_floor = 0.0f;  // e.g. 0.06 = danger-gated root exploration prior floor on combat potions
+    int32_t boss_base_sims = 0;         // 0 = use max_sims_per_world; e.g. 32 = deep base sims on Boss fights
+    int32_t boss_ext_sims = 0;          // 0 = use ext_sims_per_world; e.g. 64 = 4x deep extension on hard Boss turns
+
+    // MCTS v9: 0%-FP Zero-Death Survival Guard, Final-Boss Exact Lethal, Post-Decision Relic/Meta Lethal Upgrader
+    int32_t use_zero_death = 0;         // 1 = Exact deterministic lethal-incoming survival pruning & prior floor
+    int32_t use_final_lethal = 0;       // 1 = Exact 1-turn Final Boss (Floor 46) lethal solver (incl. potions!)
+    int32_t use_lethal_upgrade = 0;     // 1 = Post-decision 0-HP-loss carry-over relic & meta-card lethal upgrader
+    int32_t max_eot_depth = 0;          // 0 = unlimited; 1 = Anti-Clairvoyance 1-turn horizon cap (stop expanding at Turn t+1!)
+    int32_t boss_max_eot_depth = -1;    // -1 = inherit max_eot_depth; 0 = unlimited on Boss; 1/2 = cap on Boss!
 };
+
+inline bool is_forced_end_turn(const CombatState& s) noexcept {
+    if (s.done || s.choice.mode != CHOICE_NONE) return false;
+    if (has_usable_combat_potion(s)) return false;
+    for (int h = 0; h < s.player.hand.count; ++h) {
+        if (can_play_card_untargeted(s, h)) return false;
+    }
+    return true;
+}
 
 // Per-env 1-Turn Deterministic Beam state (for batched single-pass GPU EoT evaluation)
 struct TurnBeamCandV3 {
@@ -710,6 +941,22 @@ struct SearchVecEnvV3 {
     std::vector<int32_t> tb_leaf_slot;            // [max_tb_leaves] -> index into tb_slots
     std::vector<int32_t> tb_leaf_cw;              // [max_tb_leaves] -> c * W_beam + w
 
+    // Turn-Frontier + Single-Batch Critic + PlanCache state
+    TurnFrontierConfig tf_cfg;
+    int32_t active_n_tf = 0;
+    std::vector<TurnPlanCacheV3> tf_caches;       // [n_envs]
+    std::vector<TurnFrontierSlotV3> tf_slots;     // [active_n_tf]
+    std::vector<int32_t> tf_leaf_slot;            // [max_tf_leaves] -> index into tf_slots
+    std::vector<int32_t> tf_leaf_cw;              // [max_tf_leaves] -> c * W + w
+    uint64_t stat_tf_calls = 0;
+    uint64_t stat_tf_cache_hits = 0;
+    uint64_t stat_tf_imm_lethal = 0;
+    uint64_t stat_tf_imm_pareto = 0;
+    uint64_t stat_tf_batched_solves = 0;
+    uint64_t stat_tf_choice_solves = 0;
+    uint64_t stat_tf_hp_tb_flips = 0;
+    uint64_t stat_tf_total_leaves = 0;
+
     // Cumulative hybrid planner telemetry
     uint64_t stat_tt_lookups = 0;
     uint64_t stat_tt_hits = 0;
@@ -721,19 +968,69 @@ struct SearchVecEnvV3 {
     uint64_t stat_hp_tiebreak_flips = 0;
     std::vector<uint8_t> search_hp_tb_flipped;
 
-    void ensure_search_buffers(int32_t n_search) {
-        const int32_t total_trees = std::max<int32_t>(1, n_search * scfg.n_worlds);
+    // MCTS v4 per-env state & telemetry
+    std::vector<int32_t> last_step_env_act;         // [n_envs] last env_act executed by s3_vec_step_subset
+    std::vector<uint8_t> search_env_done;           // [active_n_search] 1 = finished via budget or early-stop
+    std::vector<uint8_t> search_env_is_boss;        // [active_n_search] 1 = Boss combat
+    std::vector<uint8_t> search_env_is_final_boss;  // [active_n_search] 1 = Act 3 Boss 2 (Final Boss: 1 HP = 100% WIN!)
+    std::vector<int32_t> search_env_budget;         // [active_n_search] adaptive target sims per world
+    std::vector<int32_t> search_env_sims_run;       // [active_n_search] sims run in current call (incl. reused)
+    std::vector<RootParetoMaskV4> search_root_pm;   // [active_n_search] cached root Pareto masks
+    std::vector<ZeroDeathMaskV9>  search_root_zd;   // [active_n_search] cached Zero-Death survival masks
+    std::vector<float>            search_root_tac_pfloor;     // [active_n_search * OBS_MAX_CANDS]
+    std::vector<uint8_t>          search_root_has_tac_pfloor; // [active_n_search]
+    BlunderAuditorV1              auditor;
+    uint64_t stat_zd_triggers = 0;
+    uint64_t stat_zd_pruned = 0;
+    uint64_t stat_final_lethal_hits = 0;
+    uint64_t stat_lethal_upgrade_hits = 0;
+
+    // Strict No-S/L 1-Ply Deterministic Macro Critic Lookahead scratch
+    static constexpr int MAX_MACRO_1PLY_CANDS = 16;
+    struct Macro1PlySlot {
+        int32_t  env_idx = -1;
+        uint8_t  eligible = 0;
+        uint8_t  num_cands = 0;
+        uint8_t  cands[MAX_MACRO_1PLY_CANDS] = {};
+        RunState children[MAX_MACRO_1PLY_CANDS];
+        float    child_vals[MAX_MACRO_1PLY_CANDS] = {};
+    };
+    int32_t active_n_macro = 0;
+    std::vector<Macro1PlySlot> macro_slots;
+    std::vector<int32_t> macro_leaf_slot;
+    std::vector<int32_t> macro_leaf_ci;
+    uint64_t stat_macro_1ply_calls = 0;
+    uint64_t stat_macro_1ply_flips = 0;
+    uint64_t stat_dom_pruned_edges = 0;
+    uint64_t stat_dom_guard_hits   = 0;
+    uint64_t stat_tree_reuse_hits  = 0;
+    uint64_t stat_tree_reuse_visits = 0;
+    uint64_t stat_early_stop_envs  = 0;
+    uint64_t stat_ext_sims_envs    = 0;
+
+    void ensure_search_buffers(int32_t n_search, int32_t max_env_id = 0) {
+        const int32_t n_env_tot = std::max<int32_t>(
+            std::max<int32_t>(n_search, static_cast<int32_t>(envs.size())),
+            max_env_id + 1);
+        const int32_t total_trees = std::max<int32_t>(1, n_env_tot * scfg.n_worlds);
         if (static_cast<int32_t>(trees.size()) < total_trees) {
             trees.resize(static_cast<size_t>(total_trees));
         }
-        const int max_nodes = std::max<int32_t>(4, scfg.max_sims_per_world + 8);
+        const int32_t max_s = std::max<int32_t>(
+            std::max<int32_t>(scfg.max_sims_per_world, scfg.ext_sims_per_world),
+            std::max<int32_t>(scfg.boss_base_sims, scfg.boss_ext_sims));
+        const int max_nodes = std::max<int32_t>(4, max_s * 2 + 16);
         for (int32_t i = 0; i < total_trees; ++i) {
             trees[i].ensure_capacity(max_nodes);
         }
-        if (static_cast<int32_t>(leaf_tree_idx.size()) < total_trees) {
-            leaf_tree_idx.resize(static_cast<size_t>(total_trees));
-            leaf_cand_env_acts.resize(static_cast<size_t>(total_trees) * OBS_MAX_CANDS);
-            leaf_cand_masks.resize(static_cast<size_t>(total_trees) * OBS_MAX_CANDS);
+        if (static_cast<int32_t>(last_step_env_act.size()) < n_env_tot) {
+            last_step_env_act.assign(static_cast<size_t>(n_env_tot), -1);
+        }
+        const int32_t max_batch_leaves = std::max<int32_t>(1, n_search * scfg.n_worlds);
+        if (static_cast<int32_t>(leaf_tree_idx.size()) < max_batch_leaves) {
+            leaf_tree_idx.resize(static_cast<size_t>(max_batch_leaves));
+            leaf_cand_env_acts.resize(static_cast<size_t>(max_batch_leaves) * OBS_MAX_CANDS);
+            leaf_cand_masks.resize(static_cast<size_t>(max_batch_leaves) * OBS_MAX_CANDS);
         }
         if (static_cast<int32_t>(search_env_ids.size()) < n_search) {
             search_env_ids.resize(static_cast<size_t>(n_search));
@@ -741,6 +1038,15 @@ struct SearchVecEnvV3 {
             search_raw_probs.resize(static_cast<size_t>(n_search) * OBS_MAX_CANDS);
             search_micro_scores.resize(static_cast<size_t>(n_search) * OBS_MAX_CANDS);
             search_hp_tb_flipped.resize(static_cast<size_t>(n_search));
+            search_env_done.resize(static_cast<size_t>(n_search));
+            search_env_is_boss.resize(static_cast<size_t>(n_search));
+            search_env_is_final_boss.resize(static_cast<size_t>(n_search));
+            search_env_budget.resize(static_cast<size_t>(n_search));
+            search_env_sims_run.resize(static_cast<size_t>(n_search));
+            search_root_pm.resize(static_cast<size_t>(n_search));
+            search_root_zd.resize(static_cast<size_t>(n_search));
+            search_root_tac_pfloor.resize(static_cast<size_t>(n_search) * OBS_MAX_CANDS);
+            search_root_has_tac_pfloor.resize(static_cast<size_t>(n_search));
         }
     }
 
@@ -754,6 +1060,20 @@ struct SearchVecEnvV3 {
             tb_leaf_cw.resize(static_cast<size_t>(cap));
         }
     }
+
+    void ensure_tf_buffers(int32_t n_tf, int32_t max_leaves) {
+        if (tf_caches.size() < envs.size()) {
+            tf_caches.resize(envs.size());
+        }
+        if (static_cast<int32_t>(tf_slots.size()) < n_tf) {
+            tf_slots.resize(static_cast<size_t>(n_tf));
+        }
+        const int32_t cap = std::max<int32_t>(1, max_leaves);
+        if (static_cast<int32_t>(tf_leaf_slot.size()) < cap) {
+            tf_leaf_slot.resize(static_cast<size_t>(cap));
+            tf_leaf_cw.resize(static_cast<size_t>(cap));
+        }
+    }
 };
 
 inline void expand_node_edges_v3(
@@ -764,7 +1084,9 @@ inline void expand_node_edges_v3(
     const uint8_t* mask64,
     const int32_t* env_acts64,
     const SearchConfigV3& scfg,
-    float leaf_hp = 0.0f) noexcept
+    float leaf_hp = 0.0f,
+    const RootParetoMaskV4* root_pm = nullptr,
+    const float* root_prior_floor64 = nullptr) noexcept
 {
     SearchNodeV3& nd = tr.nodes[node_idx];
     nd.init_v = leaf_val;
@@ -779,18 +1101,31 @@ inline void expand_node_edges_v3(
     // If this node is a post-combat boundary leaf, cache its NN value as terminal and do NOT expand macro/Boss2 actions!
     if (nd.combat_end_leaf) {
         nd.terminal = 1;
-        nd.terminal_val = leaf_val;
-        // Exact realized post-combat HP fraction (zero NN noise!)
-        nd.terminal_hp = state_hp_frac(nd.state);
+        nd.terminal_val = leaf_val; // NEVER distort primary V_win!
+        // Exact realized post-combat HP fraction + carry-over relic setup bonus STRICTLY inside secondary hp_tb!
+        const float rel_raw = (scfg.relic_scale > 0.0f && !nd.state.done) ? tf_relic_setup_bonus_hp(nd.state) : 0.0f;
+        nd.terminal_hp = state_hp_frac(nd.state) + scfg.relic_scale * rel_raw;
         nd.edge_offset = static_cast<int32_t>(tr.edges.size());
         nd.num_edges = 0;
-        tr.backprop_path(leaf_val, scfg.gamma_turn, scfg.use_tt != 0, nd.terminal_hp);
+        tr.backprop_path(nd.terminal_val, scfg.gamma_turn, scfg.use_tt != 0, nd.terminal_hp);
+        return;
+    }
+
+    // Anti-Clairvoyance Cross-Turn Horizon Cap: cache Turn t+1 public NN (V_win, aux_hp) as terminal leaf!
+    if (nd.horizon_leaf) {
+        nd.terminal = 1;
+        nd.terminal_val = leaf_val;
+        nd.terminal_hp = leaf_hp;
+        nd.edge_offset = static_cast<int32_t>(tr.edges.size());
+        nd.num_edges = 0;
+        tr.backprop_path(nd.terminal_val, scfg.gamma_turn, scfg.use_tt != 0, nd.terminal_hp);
         return;
     }
 
     nd.edge_offset = static_cast<int32_t>(tr.edges.size());
     nd.num_edges = 0;
 
+    const bool use_rpm = (node_idx == 0 && root_pm != nullptr && root_pm->pruned_cnt > 0);
     const float inv_temp = 1.0f / std::max<float>(0.05f, scfg.prior_temp);
     float max_l = -1e30f;
     int legal_cnt = 0;
@@ -814,6 +1149,72 @@ inline void expand_node_edges_v3(
             }
         }
         const float inv_sum = (sum_exp > 1e-12f) ? (1.0f / sum_exp) : (1.0f / static_cast<float>(legal_cnt));
+        // If root Pareto mask pruned strictly dominated blunders, transfer their prior mass to their dominators!
+        float eff_p[OBS_MAX_CANDS] = {};
+        for (int c = 0; c < OBS_MAX_CANDS; ++c) {
+            if (!mask64[c]) continue;
+            const float pc = probs[c] * inv_sum;
+            if (use_rpm && !root_pm->keep[c]) {
+                const int8_t dt = root_pm->dom_target[c];
+                if (dt >= 0 && dt < OBS_MAX_CANDS && root_pm->keep[dt]) {
+                    eff_p[dt] += pc;
+                }
+            } else {
+                eff_p[c] += pc;
+            }
+        }
+        if (use_rpm) {
+            renormalize_rpm_priors_v12(mask64, env_acts64, *root_pm, eff_p);
+        }
+        // Zero-Death verified survival prior floor (ONLY on lethal-incoming turns; NEVER alters raw_p!)
+        if (node_idx == 0 && root_prior_floor64 != nullptr) {
+            bool bumped_zd = false;
+            for (int c = 0; c < OBS_MAX_CANDS; ++c) {
+                if (!mask64[c] || (use_rpm && !root_pm->keep[c])) continue;
+                const float fl = root_prior_floor64[c];
+                if (fl > 0.0f && eff_p[c] < fl) {
+                    eff_p[c] = fl;
+                    bumped_zd = true;
+                }
+            }
+            if (bumped_zd) {
+                float p_sum = 0.0f;
+                for (int c = 0; c < OBS_MAX_CANDS; ++c) if (mask64[c] && (!use_rpm || root_pm->keep[c])) p_sum += eff_p[c];
+                if (p_sum > 1e-9f) {
+                    const float renorm = 1.0f / p_sum;
+                    for (int c = 0; c < OBS_MAX_CANDS; ++c) eff_p[c] *= renorm;
+                }
+            }
+        }
+        // Danger-gated root combat-potion exploration prior floor (NEVER alters raw_p; guarantees MCTS actually evaluates life-saving potions!)
+        if (node_idx == 0 && scfg.potion_prior_floor > 0.0f && nd.state.phase == PHASE_COMBAT &&
+            nd.state.combat.choice.mode == CHOICE_NONE &&
+            (leaf_val < 0.72f || room_kind_of(nd.state) == 2))
+        {
+            const float eff_floor = tf_is_final_boss(nd.state)
+                ? std::min<float>(0.12f, scfg.potion_prior_floor * 2.0f)
+                : scfg.potion_prior_floor;
+            bool bumped = false;
+            for (int c = 0; c < OBS_MAX_CANDS; ++c) {
+                if (!mask64[c] || (use_rpm && !root_pm->keep[c])) continue;
+                const int32_t ea = env_acts64[c];
+                const bool is_pot = (ea >= 61 && ea <= 78) || (ea >= 100 && ea <= 111) ||
+                                    (ea >= ACT_EXT_COMBAT_POT_START && ea < ACT_EXT_COMBAT_POT_START + (MAX_POTIONS - 5) * 6);
+                if (is_pot && eff_p[c] < eff_floor) {
+                    eff_p[c] = eff_floor;
+                    bumped = true;
+                }
+            }
+            if (bumped) {
+                float p_sum = 0.0f;
+                for (int c = 0; c < OBS_MAX_CANDS; ++c) if (mask64[c] && (!use_rpm || root_pm->keep[c])) p_sum += eff_p[c];
+                if (p_sum > 1e-9f) {
+                    const float renorm = 1.0f / p_sum;
+                    for (int c = 0; c < OBS_MAX_CANDS; ++c) eff_p[c] *= renorm;
+                }
+            }
+        }
+
         const bool in_choice = (nd.state.phase == PHASE_COMBAT && nd.state.combat.choice.mode != CHOICE_NONE);
         const bool can_dedup_cards = (nd.state.phase == PHASE_COMBAT && !in_choice);
         const bool can_dedup_hand_choice = (in_choice && is_hand_choice_mode(nd.state.combat.choice.mode));
@@ -825,8 +1226,9 @@ inline void expand_node_edges_v3(
 
         for (int c = 0; c < OBS_MAX_CANDS; ++c) {
             if (!mask64[c]) continue;
+            if (use_rpm && !root_pm->keep[c]) continue;
             const int32_t ea = env_acts64[c];
-            const float p_c = probs[c] * inv_sum;
+            const float p_c = eff_p[c];
 
             int dedup_h = -1;
             int dedup_t = -1;
