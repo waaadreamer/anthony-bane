@@ -8,7 +8,7 @@ End-to-end **135M Unified 6-Character Entity Transformer** + **Pure CPU INT8 PIM
 
 ## Performance Summary (Ascension 10, Strict No-S/L)
 
-Single unified checkpoint: `all_6char_a10_e2e_v41_soup_a055_stsn26.bin` (`139.8M` params, STSN v26 pre-quantized INT8, `171 MB`, release tag [`v4.1-v115-soup-135m-a10`](https://github.com/waaadreamer/anthony-bane/releases/tag/v4.1-v115-soup-135m-a10)).
+Single unified checkpoint: `all_6char_a10_e2e_v40_stsn26.bin` (exported from `emb_soup_v41_s8final_a055.pt`, `139.8M` params, STSN v26 pre-quantized INT8, `171 MB`, release tag [`v4.1-v115-soup-135m-a10`](https://github.com/waaadreamer/anthony-bane/releases/tag/v4.1-v115-soup-135m-a10)).
 
 | Character | **135M 0-Ply Pure Policy** *(24,576 runs, 4,096/char)* | Legacy `MCTS 8×16` *(6,144 runs, 1,024/char)* | **+ `MCTS v12.2` + Tactical Guards** *(Profile 0, pure public CPU INT8)* |
 | :--- | ---: | ---: | ---: |

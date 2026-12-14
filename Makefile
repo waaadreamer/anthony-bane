@@ -121,6 +121,7 @@ test: tests
 test-py: libs tests
 	$(PYTHON) tests/test_e2e_stack.py
 	$(PYTHON) tests/test_native_infer.py
+	$(PYTHON) tests/test_v4_stack.py
 	$(PYTHON) tests/test_silent_e2e.py
 	$(PYTHON) tests/test_fool_e2e.py
 	$(PYTHON) tests/test_necrobinder_e2e.py

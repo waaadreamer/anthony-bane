@@ -2440,7 +2440,7 @@ STS2_API int32_t e2e_v2_combat_search_mcts(
         if (la >= 0) {
             invalidate_reuse();
             mp->last_chosen_act = la;
-            if (out_visits_112 && la < 112) out_visits_112[la] = 1.0f;
+            if (out_visits_112 && la < 112) out_visits_112[la] = 2.0f;
             if (out_q_112 && la < 112)      out_q_112[la] = 1.0f;
             if (out_sims_run)               *out_sims_run = 1;
             if (out_root_v_win)             *out_root_v_win = 1.0f;
@@ -2502,7 +2502,7 @@ STS2_API int32_t e2e_v2_combat_search_mcts(
             const int32_t wa = root_cea[safe_win_c];
             invalidate_reuse();
             mp->last_chosen_act = wa;
-            if (out_visits_112 && wa >= 0 && wa < 112) out_visits_112[wa] = 1.0f;
+            if (out_visits_112 && wa >= 0 && wa < 112) out_visits_112[wa] = 2.0f;
             if (out_q_112 && wa >= 0 && wa < 112)      out_q_112[wa] = 1.0f;
             if (out_sims_run) *out_sims_run = 1;
             return wa;
@@ -2529,7 +2529,7 @@ STS2_API int32_t e2e_v2_combat_search_mcts(
                 const int32_t ua = root_cea[zd.unique_cand];
                 invalidate_reuse();
                 mp->last_chosen_act = ua;
-                if (out_visits_112 && ua >= 0 && ua < 112) out_visits_112[ua] = 1.0f;
+                if (out_visits_112 && ua >= 0 && ua < 112) out_visits_112[ua] = 2.0f;
                 if (out_q_112 && ua >= 0 && ua < 112)      out_q_112[ua] = root_vw;
                 if (out_sims_run) *out_sims_run = 1;
                 return ua;
@@ -2567,7 +2567,7 @@ STS2_API int32_t e2e_v2_combat_search_mcts(
                 const int32_t ua = root_cea[rpm.unique_cand];
                 invalidate_reuse();
                 mp->last_chosen_act = ua;
-                if (out_visits_112 && ua >= 0 && ua < 112) out_visits_112[ua] = 1.0f;
+                if (out_visits_112 && ua >= 0 && ua < 112) out_visits_112[ua] = 2.0f;
                 if (out_q_112 && ua >= 0 && ua < 112)      out_q_112[ua] = root_vw;
                 if (out_sims_run) *out_sims_run = 1;
                 return ua;
@@ -3575,7 +3575,11 @@ STS2_API int32_t e2e_v2_combat_search_mcts(
                     best_swap = a;
                 }
             }
-            if (best_swap >= 1) chosen_act = best_swap;
+            if (best_swap >= 1) {
+                chosen_act = best_swap;
+                if (out_visits_112 && chosen_act < 112 && out_visits_112[chosen_act] < 1.0f) out_visits_112[chosen_act] = 1.0f;
+                if (out_q_112 && chosen_act < 112 && out_q_112[chosen_act] <= 0.0f) out_q_112[chosen_act] = std::clamp(root_vw, 0.0f, 1.0f);
+            }
         }
     }
 
@@ -3596,7 +3600,11 @@ STS2_API int32_t e2e_v2_combat_search_mcts(
         if (need_rescue) {
             bool any_w = false;
             const int32_t lc = sts2::search::find_safe_1card_lethal_v10(*r, root_cm, root_cea, root_lg, any_w, chosen_act, true);
-            if (lc >= 0 && lc < OBS_MAX_CANDS && root_cm[lc]) chosen_act = root_cea[lc];
+            if (lc >= 0 && lc < OBS_MAX_CANDS && root_cm[lc]) {
+                chosen_act = root_cea[lc];
+                if (out_visits_112 && chosen_act >= 0 && chosen_act < 112 && out_visits_112[chosen_act] < 1.0f) out_visits_112[chosen_act] = 1.0f;
+                if (out_q_112 && chosen_act >= 0 && chosen_act < 112) out_q_112[chosen_act] = 1.0f;
+            }
         }
     }
 

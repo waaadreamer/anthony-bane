@@ -133,12 +133,14 @@ def main() -> int:
             v_mile = ctypes.c_float()
             v_comb = ctypes.c_float()
 
-            # Warmup + timed eval
+            # Cold uncached forward pass + cached repeat timing (SharedPublicEvalCache)
+            t_cold0 = time.perf_counter()
             lib.e2e_v2_eval_run_state(
                 rs, net, ctypes.byref(best_act), ctypes.byref(best_sem), ctypes.byref(n_cands),
                 c_acts, c_sems, c_probs, c_logits,
                 ctypes.byref(v_win), ctypes.byref(v_mile), ctypes.byref(v_comb)
             )
+            cold_ms = (time.perf_counter() - t_cold0) * 1000.0
             t1 = time.perf_counter()
             N_IT = 5
             for _ in range(N_IT):
@@ -147,10 +149,11 @@ def main() -> int:
                     c_acts, c_sems, c_probs, c_logits,
                     ctypes.byref(v_win), ctypes.byref(v_mile), ctypes.byref(v_comb)
                 )
-            dt_ms = (time.perf_counter() - t1) * 1000.0 / N_IT
+            cached_ms = (time.perf_counter() - t1) * 1000.0 / N_IT
             print(
                 f"[OK] Loaded STSN v{ver} (int8={args.int8}) in {dt_load:.1f} ms | "
-                f"Forward pass: {dt_ms:.2f} ms/eval (cands={n_cands.value}, best_act={best_act.value}, V_win={v_win.value:.4f})"
+                f"Forward pass: cold={cold_ms:.2f} ms, cached={cached_ms:.2f} ms "
+                f"(cands={n_cands.value}, best_act={best_act.value}, V_win={v_win.value:.4f})"
             )
         finally:
             lib.e2e_v2_run_state_destroy(rs)

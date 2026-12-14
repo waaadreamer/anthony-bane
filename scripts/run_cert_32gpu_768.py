@@ -18,7 +18,7 @@ from pathlib import Path
 
 CHARS = ("defect", "ironclad", "silent", "regent", "necrobinder", "fool")
 KUBE = "/mnt/vepfs/base/infra/.kube/aliconfig"
-REPO = "/mnt/vepfs/base2/wangzeyuan/sts2_sim/anthony-bane-v4"
+REPO = str(Path(__file__).resolve().parents[1])
 PY = "/home/wangzeyuan/miniconda3/envs/embodied/bin/python"
 
 # 16 GPUs/arm balanced shard layout -> 128 runs/char (scale=1) or 256 runs/char (scale=2 via wave_count=2)

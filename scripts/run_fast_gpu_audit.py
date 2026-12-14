@@ -15,7 +15,7 @@ from pathlib import Path
 
 CHARS = ("defect", "ironclad", "silent", "regent", "necrobinder", "fool")
 KUBE = "/mnt/vepfs/base/infra/.kube/aliconfig"
-REPO = "/mnt/vepfs/base2/wangzeyuan/sts2_sim/anthony-bane-v4"
+REPO = str(Path(__file__).resolve().parents[1])
 PY = "/home/wangzeyuan/miniconda3/envs/embodied/bin/python"
 
 # 32 RTX 5090 slots across 4 pods (a00, a01, a02, a15)
@@ -41,7 +41,7 @@ def launch_shard(pod: str, gpu: int, ch: str, arm: str, n_envs: int, ws: int, wc
     return subprocess.Popen(cmd, env=env)
 
 
-def load_arm(out_dir: Path, arm: str, shards_per_char: int):
+def load_arm(out_dir: Path, arm: str, shards_per_char: int, wave_count: int):
     res = {}
     aud = {}
     for ch in CHARS:
@@ -50,8 +50,9 @@ def load_arm(out_dir: Path, arm: str, shards_per_char: int):
         max_el = 0.0
         merged_aud = {"total_combat_decs": 0, "total_searched_decs": 0, "categories": {}}
         for s in range(shards_per_char):
-            r = json.loads((out_dir / f"{arm}_{ch}_w{s}.json").read_text())
-            a = json.loads((out_dir / f"{arm}_{ch}_w{s}_audit.json").read_text())
+            ws = s * wave_count
+            r = json.loads((out_dir / f"{arm}_{ch}_w{ws}.json").read_text())
+            a = json.loads((out_dir / f"{arm}_{ch}_w{ws}_audit.json").read_text())
             wons.extend(r["per_ep_won"])
             hps.extend(r["per_ep_hp"])
             floors.extend(r["per_ep_floor"])
@@ -124,7 +125,8 @@ def main():
             for s in range(args.shards_per_char):
                 pod, gpu = ALL_SLOTS[slot_idx]
                 slot_idx += 1
-                procs.append((f"{arm}:{ch}:w{s}", launch_shard(pod, gpu, ch, arm, args.n_envs, s * args.wave_count, args.wave_count, out_dir)))
+                ws = s * args.wave_count
+                procs.append((f"{arm}:{ch}:w{ws}", launch_shard(pod, gpu, ch, arm, args.n_envs, ws, args.wave_count, out_dir)))
 
     runs_per_char = args.n_envs * args.wave_count * args.shards_per_char
     print(f"Launched {len(procs)} RTX 5090 shards ({runs_per_char} runs/char x 6 = {runs_per_char * 6} runs/arm)...", flush=True)
@@ -143,12 +145,12 @@ def main():
                 print(f"--- {log_p} ---\n" + log_p.read_text()[-1500:], flush=True)
         raise SystemExit(1)
 
-    test_res, test_aud = load_arm(out_dir, args.arm, args.shards_per_char)
+    test_res, test_aud = load_arm(out_dir, args.arm, args.shards_per_char, args.wave_count)
     t_decs, t_srch, t_cats = agg_audit(test_aud)
 
     print(f"\n================ GPU AUDIT DONE in {wall:.1f}s ({runs_per_char * 6} runs/arm) ================")
     if args.base_arm:
-        base_res, base_aud = load_arm(out_dir, args.base_arm, args.shards_per_char)
+        base_res, base_aud = load_arm(out_dir, args.base_arm, args.shards_per_char, args.wave_count)
         b_decs, b_srch, b_cats = agg_audit(base_aud)
         print(f"{'Char':12s} | {'Base WR':>8s} | {'Test WR':>8s} | {'Delta':>7s} | {'+W/-L':>7s} | {'NN/cbt B->T':>13s} | {'Time(s)':>7s}")
         print("-" * 78)

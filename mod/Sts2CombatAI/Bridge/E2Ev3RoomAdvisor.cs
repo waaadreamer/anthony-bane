@@ -405,7 +405,7 @@ public static unsafe partial class E2Ev3ModAdvisor
             try
             {
                 bestAct = e2e_v2_combat_search_mcts(
-                    poolPtr, workPtr, net, sims, seed, 0,
+                    poolPtr, workPtr, net, sims, seed, 1,
                     _mctsBgVisits, _mctsBgQ, out simsRun, out rootVw, out _);
             }
             catch (Exception ex)
@@ -672,7 +672,8 @@ public static unsafe partial class E2Ev3ModAdvisor
                 if (isConfidentFastPath)
                 {
                     modeTag = E2Ev3Loc.T("战斗 · 策略直出", "Combat · Policy");
-                    if (!hasCached0Ply && bestAct >= 0 && bestAct < 112)
+                    bool cachedMatchesBest = hasCached0Ply && nc > 0 && _candActs[0] == bestAct;
+                    if (!cachedMatchesBest && bestAct >= 0 && bestAct < 112)
                     {
                         string lbl = DescribeCombatAct(bestAct, me, out CardModel? cRef, out Creature? tRef, out int pSlot);
                         if (IsLiveCardActionPlayable(bestAct, cRef, tRef))
@@ -706,14 +707,15 @@ public static unsafe partial class E2Ev3ModAdvisor
                     var seenActs = new HashSet<int>();
                     for (int a = 0; a < 112; a++)
                     {
-                        if (snapVisits[a] <= 0f) continue;
+                        if (snapVisits[a] <= 0f && a != bestAct) continue;
                         string lbl = DescribeCombatAct(a, me, out CardModel? cRef, out Creature? tRef, out int pSlot);
                         if (!IsLiveCardActionPlayable(a, cRef, tRef)) continue;
                         seenActs.Add(a);
+                        float vis = snapVisits[a] > 0f ? snapVisits[a] : 1f;
                         ranked.Add(new RankedOption(
-                            $"{lbl} [Q={snapQ[a]:P1}, N={(int)snapVisits[a]}]",
-                            snapVisits[a] + (a == bestAct ? 1e6f : 0f),
-                            totV > 0 ? snapVisits[a] / totV : 0f,
+                            $"{lbl} [Q={snapQ[a]:P1}, N={(int)vis}]",
+                            vis + (a == bestAct ? 1e6f : 0f),
+                            totV > 0 ? vis / totV : (a == bestAct ? 1.0f : 0f),
                             Card: cRef, Target: tRef, EnvActId: a, IsSkipOrDone: a == 0, PotionSlot: pSlot));
                     }
                     // Append any unvisited live-legal policy candidates (including End Turn) as safety fallback so AutoPlay never stalls
@@ -738,7 +740,7 @@ public static unsafe partial class E2Ev3ModAdvisor
             }
             else
             {
-                modeTag = E2Ev3Loc.T($"战斗 · MCTS(8x{mctsSims})计算中", $"Combat · MCTS(8x{mctsSims})...");
+                modeTag = E2Ev3Loc.T($"战斗 · MCTS(12x{mctsSims})计算中", $"Combat · MCTS(12x{mctsSims})...");
             }
         }
 

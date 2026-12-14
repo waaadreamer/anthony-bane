@@ -1,6 +1,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include "sts2/core/state.hpp"
@@ -82,7 +83,7 @@ static void test_final_boss_exact_lethal(NativeCombatNetHandle* net) {
     assert(act == 1); // Hand slot 0 -> Enemy 0 (Strike kills 5-HP final boss!)
     assert(sims == 1); // 0 NN calls!
     assert(vw == 1.0f);
-    assert(visits[act] == 1.0f && q[act] == 1.0f);
+    assert(visits[act] >= 2.0f && q[act] == 1.0f); // >=2.0f signals C# Guard/Lethal override (never dropped by 0-ply cache!)
     mcts_destroy(pool);
     std::printf("[PASS] T1: Final-Boss Exact 1-Turn Lethal (0 NN calls, act=%d)\n", act);
 }
@@ -94,12 +95,23 @@ static void test_zero_death_survival_guard(NativeCombatNetHandle* net) {
     r.phase = PHASE_COMBAT;
     r.act = 2;
     r.floor = 25;
+    r.combat = CombatState{};
+    r.combat.use_extracted_enc = 1;
     r.combat.done = 0;
+    r.combat.round_num = 2;
+    r.combat.act_num = 1;
+    r.combat.floor_num = 5;
+    r.combat.ascension = 10;
+    r.combat.next_sort_key = 10;
     r.combat.choice.mode = CHOICE_NONE;
+    r.combat.player.character = CHAR_IRONCLAD;
+    r.combat.player.turn_num = 2;
+    r.combat.player.is_player_turn = 1;
     r.combat.player.hp = 5;
     r.combat.player.max_hp = 80;
     r.combat.player.block = 0;
     r.combat.player.energy = 1;
+    r.combat.player.max_energy = 3;
     r.combat.player.hand.count = 1;
     r.combat.player.hand.cards[0] = CardInstance{};
     r.combat.player.hand.cards[0].id = CardId::DEFEND_IRONCLAD;
@@ -107,12 +119,25 @@ static void test_zero_death_survival_guard(NativeCombatNetHandle* net) {
     r.combat.num_enemies = 1;
     r.combat.enemies[0] = EnemyState{};
     r.combat.enemies[0].alive = 1;
-    r.combat.enemies[0].id = MonsterId::SLIMED_BERSERKER;
+    r.combat.enemies[0].id = MonsterId::GREMLIN_MERC;
     r.combat.enemies[0].hp = 100;
     r.combat.enemies[0].max_hp = 100;
-    r.combat.enemies[0].intent_type = INTENT_ATTACK;
-    r.combat.enemies[0].intent_dmg = 8; // Kills 5 HP player if END_TURN, survived with 5 Block (3 dmg -> 2 HP!)
-    r.combat.enemies[0].intent_hits = 1;
+    {
+        const auto* em = get_exact_monster_def(MonsterId::GREMLIN_MERC, 10);
+        int atk_ms = 0, base_d = 0;
+        if (em) {
+            for (int mi = 0; mi < em->num_moves; ++mi) {
+                if (em->moves[mi].dmg > 0 && em->moves[mi].hits == 1) { atk_ms = mi; base_d = em->moves[mi].dmg; break; }
+            }
+        }
+        r.combat.enemies[0].move_state = static_cast<uint8_t>(atk_ms);
+        r.combat.enemies[0].intent_type = INTENT_ATTACK;
+        r.combat.enemies[0].intent_dmg = 8; // Kills 5 HP player if END_TURN, survived with 5 Block (3 dmg -> 2 HP!)
+        r.combat.enemies[0].intent_hits = 1;
+        if (base_d > 0 && base_d != 8) {
+            r.combat.enemies[0].powers.set(PowerId::STRENGTH_POWER, static_cast<int16_t>(8 - base_d));
+        }
+    }
 
     float visits[112] = {}, q[112] = {};
     int32_t sims = 0;
@@ -120,6 +145,7 @@ static void test_zero_death_survival_guard(NativeCombatNetHandle* net) {
     int32_t act = e2e_v2_combat_search_mcts(pool, &r, net, 16, 54321ULL, 1, visits, q, &sims, &vw, &vc);
     assert(act != 0); // MUST NOT press END_TURN and die!
     assert(sims >= 1);
+    assert(visits[act] >= 2.0f); // Guard unique-survivor override must signal >1.5f to C# HUD!
     mcts_destroy(pool);
     std::printf("[PASS] T2: Zero-Death Survival Guard (prevented lethal END_TURN, act=%d)\n", act);
 }
@@ -221,7 +247,26 @@ static void test_shared_cache_exact_parity(const char* bin_path, NativeCombatNet
 }
 
 int main() {
-    const char* bin_path = "/mnt/vepfs/base2/wangzeyuan/sts2_sim/logs/e2e_v41_stage8_v115_eval/release/all_6char_a10_e2e_v41_soup_a055_stsn26.bin";
+    const char* env_bin = std::getenv("STS2_TEST_BIN");
+    const char* candidates[] = {
+        env_bin,
+        "checkpoints/all_6char_a10_e2e_v40_stsn26.bin",
+        "/mnt/vepfs/base2/wangzeyuan/sts2_sim/logs/e2e_v41_stage8_v115_eval/release/all_6char_a10_e2e_v41_soup_a055_stsn26.bin",
+    };
+    const char* bin_path = nullptr;
+    for (const char* p : candidates) {
+        if (p && p[0]) {
+            if (FILE* f = std::fopen(p, "rb")) {
+                std::fclose(f);
+                bin_path = p;
+                break;
+            }
+        }
+    }
+    if (!bin_path) {
+        std::printf("[SKIP] test_live_mod_mcts: no STSN v26 .bin found (set STS2_TEST_BIN or place checkpoints/all_6char_a10_e2e_v40_stsn26.bin)\n");
+        return 0;
+    }
     auto* net = e2e_v3_net_load(bin_path, /*use_int8=*/1);
     assert(net != nullptr);
     test_final_boss_exact_lethal(net);
