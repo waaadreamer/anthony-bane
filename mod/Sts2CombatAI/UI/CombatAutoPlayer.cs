@@ -421,9 +421,10 @@ public sealed class CombatAutoPlayer
             if (hand != null && hand.IsInCardSelection)
                 return ExecuteHandSelectionStep(s, me, hand, mctsSims);
 
-            if (cs.RoundNumber != _lastRound)
+            int curTurn = me.PlayerCombatState?.TurnNumber ?? cs.RoundNumber;
+            if (curTurn != _lastRound)
             {
-                _lastRound = cs.RoundNumber;
+                _lastRound = curTurn;
                 _actionsThisTurn = 0;
                 // Wait briefly on brand-new turn/combat so start-of-turn relics & opening hand draw finish cleanly
                 _cooldown = 0.35;
@@ -490,7 +491,7 @@ public sealed class CombatAutoPlayer
                     _consecutiveFailures = 0;
                     _actionsThisTurn++;
                     StatusText = E2Ev3Loc.T($"执行: {opt.Label}", $"Play: {opt.Label}");
-                    GD.Print($"[Sts2CombatAI] AutoPlay T{cs.RoundNumber}: {opt.Label} (V={res.VWin:P1})");
+                    GD.Print($"[Sts2CombatAI] AutoPlay T{curTurn}: {opt.Label} (V={res.VWin:P1})");
 
                     if (Mode == AutoPlayMode.SingleStep)
                         Mode = AutoPlayMode.Idle;
@@ -523,7 +524,8 @@ public sealed class CombatAutoPlayer
         {
             var sync = RunManager.Instance?.ActionQueueSynchronizer;
             if (sync == null) return false;
-            sync.RequestEnqueue(new EndPlayerTurnAction(me, cs.RoundNumber));
+            int turnNum = me.PlayerCombatState?.TurnNumber ?? cs.RoundNumber;
+            sync.RequestEnqueue(new EndPlayerTurnAction(me, turnNum));
             endedTurn = true;
             return true;
         }

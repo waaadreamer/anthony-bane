@@ -792,17 +792,34 @@ public static unsafe partial class E2Ev3ModAdvisor
         e2e_v2_sync_live_choice(_rsPtr, ref chs);
         e2e_v2_eval_run_state(_rsPtr, _net, out _, out _, out int nc, _candActs, _candSem, _candProbs, _candLogits, out float vWin, out _, out _);
 
+        int nEval = Math.Min(nc, 64);
+        byte[] keepGuard = new byte[Math.Max(1, nEval)];
+        int guardPruned = 0;
+        if (nEval > 1)
+        {
+            try { guardPruned = e2e_v2_apply_choice_guard(_rsPtr, nEval, _candActs, keepGuard); }
+            catch { for (int i = 0; i < nEval; i++) keepGuard[i] = 1; }
+        }
+        else if (nEval == 1)
+        {
+            keepGuard[0] = 1;
+        }
+
         var ranked = new List<RankedOption>();
-        for (int k = 0; k < Math.Min(nc, 64); k++)
+        for (int k = 0; k < nEval; k++)
         {
             int act = _candActs[k];
+            bool pruned = guardPruned > 0 && keepGuard[k] == 0;
+            float score = pruned ? (-1000f + _candLogits[k]) : _candLogits[k];
+            float prob = pruned ? 0.001f : _candProbs[k];
             if (act == 310)
             {
-                ranked.Add(new RankedOption(E2Ev3Loc.T("完成确认 / 停止选择", "Confirm / Done"), _candLogits[k], _candProbs[k], EnvActId: act, IsSkipOrDone: true));
+                ranked.Add(new RankedOption(E2Ev3Loc.T("完成确认 / 停止选择", "Confirm / Done"), score, prob, EnvActId: act, IsSkipOrDone: true));
             }
             else if (act >= 300 && act < 310 && candByHandIdx.TryGetValue(act - 300, out var hc))
             {
-                ranked.Add(new RankedOption(CardLabel(hc), _candLogits[k], _candProbs[k], Card: hc, EnvActId: act));
+                string lbl = pruned ? $"{CardLabel(hc)} [{E2Ev3Loc.T("护卫剪枝", "Pruned")}]" : CardLabel(hc);
+                ranked.Add(new RankedOption(lbl, score, prob, Card: hc, EnvActId: act));
             }
         }
         ranked.Sort((a, b) => b.Score.CompareTo(a.Score));

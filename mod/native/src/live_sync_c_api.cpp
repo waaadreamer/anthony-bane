@@ -2399,6 +2399,31 @@ STS2_API void mcts_configure_v11(
     for (auto& tr : mp->trees) tr.reuse_valid = 0;
 }
 
+STS2_API int32_t e2e_v2_apply_choice_guard(
+    const RunState* r,
+    int32_t num_cands,
+    const int32_t* cand_acts,
+    uint8_t* out_keep)
+{
+    if (!out_keep || num_cands <= 0) return 0;
+    const int n = std::min<int>(num_cands, OBS_MAX_CANDS);
+    for (int i = 0; i < num_cands; ++i) out_keep[i] = 1;
+    if (!r || !cand_acts || r->phase != PHASE_COMBAT || r->combat.done || r->combat.choice.mode == CHOICE_NONE) return 0;
+    uint8_t mask64[OBS_MAX_CANDS] = {};
+    int32_t ea64[OBS_MAX_CANDS] = {};
+    for (int i = 0; i < n; ++i) {
+        mask64[i] = 1;
+        ea64[i] = cand_acts[i];
+    }
+    sts2::search::RootParetoMaskV4 rpm{};
+    sts2::search::compute_choice_tactical_guards_v12(*r, mask64, ea64, rpm);
+    if (rpm.pruned_cnt > 0 && rpm.kept_cnt > 0) {
+        for (int i = 0; i < n; ++i) out_keep[i] = rpm.keep[i];
+        return rpm.pruned_cnt;
+    }
+    return 0;
+}
+
 STS2_API int32_t e2e_v2_combat_search_mcts(
     void* pool_ptr,
     const RunState* r,

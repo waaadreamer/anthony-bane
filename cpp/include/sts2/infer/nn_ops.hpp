@@ -327,7 +327,7 @@ public:
     }
 
 private:
-    static constexpr int kSpinIters = 4000;
+    static constexpr int kSpinIters = 400;
 
     void worker_loop() {
         uint64_t last_gen = 0;
@@ -385,7 +385,8 @@ inline FastGemmPool& get_gemm_pool() {
     // while leaving a few logical threads free for Godot rendering & OS responsiveness.
     static FastGemmPool pool([]() {
         const int hw = std::max<int>(1, static_cast<int>(std::thread::hardware_concurrency()));
-        int def = (hw > 12) ? std::min<int>(20, hw - 4) : std::min<int>(8, hw);
+        // Keep headroom for Godot rendering & OS on both 8-thread laptops (hw-2) and high-core desktops (cap 16).
+        int def = (hw > 12) ? std::min<int>(16, hw - 4) : std::max<int>(2, std::min<int>(6, hw - 2));
         if (const char* env = std::getenv("STS2_GEMM_THREADS")) {
             int parsed = std::atoi(env);
             if (parsed >= 1 && parsed <= 64) def = parsed;

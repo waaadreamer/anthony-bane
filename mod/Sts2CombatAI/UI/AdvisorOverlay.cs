@@ -65,7 +65,7 @@ public sealed class AdvisorOverlay
     ulong _lastEvalMs;
     bool _visible = true;
     bool _expanded = false;
-    int _mctsSims = 16;
+    int _mctsSims = 3; // 0=Off, 1=Low (P2), 2=Medium (P1), 3=High (P0 v12.2 SOTA 12w 16->24 / Boss 24->48)
     long _lastFingerprint = long.MinValue;
     bool _forceRefresh = true;
 
@@ -188,7 +188,7 @@ public sealed class AdvisorOverlay
         _hlBtn = CreatePillButton("高亮", OnToggleHighlight);
         headerHbox.AddChild(_hlBtn);
 
-        _mctsBtn = CreatePillButton("思考:开", OnToggleMcts);
+        _mctsBtn = CreatePillButton(E2Ev3Loc.T("思考:High", "Think:High"), OnToggleMcts);
         headerHbox.AddChild(_mctsBtn);
 
         _expandBtn = CreatePillButton("+全部", OnToggleExpand);
@@ -390,7 +390,13 @@ public sealed class AdvisorOverlay
 
     void OnToggleMcts()
     {
-        _mctsSims = _mctsSims > 0 ? 0 : 16;
+        _mctsSims = _mctsSims switch
+        {
+            0 => 1,
+            1 => 2,
+            2 => 3,
+            _ => 0,
+        };
         _forceRefresh = true;
         _lastPollMs = 0;
         RefreshButtonLabels();
@@ -460,7 +466,13 @@ public sealed class AdvisorOverlay
         if (_hlBtn != null)
             _hlBtn.Text = _highlighter.Enabled ? E2Ev3Loc.T("高亮:开", "HL:On") : E2Ev3Loc.T("高亮:关", "HL:Off");
         if (_mctsBtn != null)
-            _mctsBtn.Text = _mctsSims > 0 ? E2Ev3Loc.T("思考:开", "Think:On") : E2Ev3Loc.T("思考:关", "Think:Off");
+            _mctsBtn.Text = _mctsSims switch
+            {
+                1 => E2Ev3Loc.T("思考:Low", "Think:Low"),
+                2 => E2Ev3Loc.T("思考:Medium", "Think:Med"),
+                >= 3 => E2Ev3Loc.T("思考:High", "Think:High"),
+                _ => E2Ev3Loc.T("思考:关", "Think:Off"),
+            };
         if (_expandBtn != null)
             _expandBtn.Text = _expanded ? E2Ev3Loc.T("-精简", "-Top3") : E2Ev3Loc.T("+全部", "+All");
 
@@ -685,6 +697,7 @@ public sealed class AdvisorOverlay
             if (cs != null)
             {
                 hc.Add(cs.RoundNumber);
+                hc.Add(me.PlayerCombatState?.TurnNumber ?? cs.RoundNumber);
                 hc.Add(me.PlayerCombatState?.Energy ?? -1);
                 hc.Add(me.PlayerCombatState?.Stars ?? 0);
                 try

@@ -36,6 +36,7 @@ namespace Sts2CombatAI;
 public static unsafe partial class E2Ev3ModAdvisor
 {
     static IntPtr _mctsPool = IntPtr.Zero;
+    static int _mctsPoolProfile = 0;
     static IntPtr _mctsStagePtr = IntPtr.Zero;
     static IntPtr _mctsWorkPtr = IntPtr.Zero;
     static readonly object _mctsLock = new();
@@ -56,6 +57,7 @@ public static unsafe partial class E2Ev3ModAdvisor
     static bool _mctsHasPending;
     static long _mctsPendingFp;
     static int _mctsPendingSims;
+    static int _mctsPendingProfile;
     static ulong _mctsPendingSeed;
     static IntPtr _mctsPendingNet;
     static volatile bool _mctsFreshFlag;
@@ -206,11 +208,36 @@ public static unsafe partial class E2Ev3ModAdvisor
         }
     }
 
-    public static void EnsureMctsPool(int numWorlds = 12)
+    // Think tiers (mctsLevel):
+    //   0 = Off    (0-ply + Guard 11)
+    //   1 = Low    (Profile 2 Ultra-Fast:    12w, Hallway 16 eot1 / Boss 16 eot1 — ~18ms Boss, laptop-friendly)
+    //   2 = Medium (Profile 1 Fast Hybrid:   12w, Hallway 16 eot1 / Boss 16->32 eot0 — balanced)
+    //   3 = High   (Profile 0 v12.2 SOTA:    12w, Hallway 16->24 eot1 / Boss 24->48 eot0 — 92.84% certified!)
+    static int SelectMctsProfile(int mctsLevel) => mctsLevel switch
     {
-        // Exact L4_vwin_noleth hyperparameters: c_puct=1.0 (with MuZero Q-norm), gamma_turn=0.9995 (EndTurn only)
+        1 => 2,
+        2 => 1,
+        _ => 0,
+    };
+
+    static int SelectNativeSims(int mctsLevel) => mctsLevel > 0 ? 16 : 0;
+
+    static string FormatThinkLevel(int mctsLevel) => mctsLevel switch
+    {
+        <= 0 => "Off",
+        1 => "Low",
+        2 => "Medium",
+        _ => "High",
+    };
+
+    public static void EnsureMctsPool(int numWorlds = 12, int profile = 0)
+    {
+        // v12.2 Certified PIMC-MCTS: 12 worlds, c_puct=1.0 (MuZero Q-norm), gamma_turn=0.9995 (EndTurn only)
         if (_mctsPool == IntPtr.Zero)
-            _mctsPool = mcts_create(numWorlds, 1.0f, 0.9995f, 0);
+        {
+            _mctsPool = mcts_create(numWorlds, 1.0f, 0.9995f, profile);
+            _mctsPoolProfile = profile;
+        }
         if (_mctsStagePtr == IntPtr.Zero)
             _mctsStagePtr = e2e_v2_run_state_create();
         if (_mctsWorkPtr == IntPtr.Zero)
@@ -245,6 +272,7 @@ public static unsafe partial class E2Ev3ModAdvisor
         hc.Add(me.Character?.Id.Entry ?? "");
         hc.Add(s.TotalFloor);
         hc.Add(cs.RoundNumber);
+        hc.Add(me.PlayerCombatState?.TurnNumber ?? cs.RoundNumber);
         hc.Add(me.Creature.CurrentHp);
         hc.Add(me.Creature.Block);
         try
@@ -348,10 +376,12 @@ public static unsafe partial class E2Ev3ModAdvisor
             bool alreadyPending = _mctsHasPending && _mctsPendingFp == combatFp && _mctsPendingSims == mctsSims;
             if (!alreadyActive && !alreadyPending)
             {
-                EnsureMctsPool(12);
+                int prof = SelectMctsProfile(mctsSims);
+                EnsureMctsPool(12, prof);
                 SyncCombatIntoRun(s, me, cs, _mctsStagePtr);
                 _mctsPendingFp = combatFp;
                 _mctsPendingSims = mctsSims;
+                _mctsPendingProfile = prof;
                 _mctsPendingSeed = (ulong)s.TotalFloor * 1315423911UL + (ulong)cs.RoundNumber * 2654435761UL + (_mctsSeedCtr++);
                 _mctsPendingNet = _net;
                 _mctsHasPending = true;
@@ -371,6 +401,7 @@ public static unsafe partial class E2Ev3ModAdvisor
         {
             long fp;
             int sims;
+            int prof;
             ulong seed;
             IntPtr net;
             IntPtr workPtr;
@@ -390,11 +421,18 @@ public static unsafe partial class E2Ev3ModAdvisor
                 poolPtr = _mctsPool;
                 fp = _mctsPendingFp;
                 sims = _mctsPendingSims;
+                prof = _mctsPendingProfile;
                 seed = _mctsPendingSeed;
                 net = _mctsPendingNet;
                 _mctsActiveFp = fp;
                 _mctsActiveSims = sims;
                 _mctsHasPending = false;
+            }
+
+            if (prof != _mctsPoolProfile)
+            {
+                mcts_set_profile(poolPtr, prof);
+                _mctsPoolProfile = prof;
             }
 
             Array.Clear(_mctsBgVisits);
@@ -405,7 +443,7 @@ public static unsafe partial class E2Ev3ModAdvisor
             try
             {
                 bestAct = e2e_v2_combat_search_mcts(
-                    poolPtr, workPtr, net, sims, seed, 1,
+                    poolPtr, workPtr, net, SelectNativeSims(sims), seed, 1,
                     _mctsBgVisits, _mctsBgQ, out simsRun, out rootVw, out _);
             }
             catch (Exception ex)
@@ -627,10 +665,12 @@ public static unsafe partial class E2Ev3ModAdvisor
                         bool alreadyPending = _mctsHasPending && _mctsPendingFp == combatFp && _mctsPendingSims == mctsSims;
                         if (!alreadyActive && !alreadyPending)
                         {
-                            EnsureMctsPool(12);
+                            int prof = SelectMctsProfile(mctsSims);
+                            EnsureMctsPool(12, prof);
                             SyncCombatIntoRun(s, me, cs, _mctsStagePtr);
                             _mctsPendingFp = combatFp;
                             _mctsPendingSims = mctsSims;
+                            _mctsPendingProfile = prof;
                             _mctsPendingSeed = (ulong)s.TotalFloor * 1315423911UL + (ulong)cs.RoundNumber * 2654435761UL + (_mctsSeedCtr++);
                             _mctsPendingNet = _net;
                             _mctsHasPending = true;
@@ -648,8 +688,11 @@ public static unsafe partial class E2Ev3ModAdvisor
             {
                 if (rootVw >= 0f) vWin = rootVw;
                 mctsSimsDone = simsRun;
-                isLethalShortcut = simsRun == 1 && bestAct >= 0 && bestAct < 112 && snapVisits[bestAct] > 1.5f;
-                bool isConfidentFastPath = !isLethalShortcut && simsRun <= 1;
+                // v12.2: simsRun == 1 covers Final-Boss Exact Lethal / Guard 1 Safe Lethal (visits=2, q=1.0),
+                // Zero-Death / Guards 2..12 unique override (visits=2, q=rootVw), and Root Confidence Gate / 1-legal-action (visits=1).
+                bool isImmediateShortcut = simsRun <= 1;
+                bool isGuardOrLethal = isImmediateShortcut && bestAct >= 0 && bestAct < 112 && snapVisits[bestAct] > 1.5f;
+                isLethalShortcut = isGuardOrLethal && snapQ[bestAct] >= 0.9999f;
                 bool IsLiveCardActionPlayable(int actId, CardModel? cRef, Creature? tRef)
                 {
                     if (actId < 1 || actId > 60) return true;
@@ -669,38 +712,68 @@ public static unsafe partial class E2Ev3ModAdvisor
                     return true;
                 }
 
-                if (isConfidentFastPath)
+                if (isImmediateShortcut)
                 {
-                    modeTag = E2Ev3Loc.T("战斗 · 策略直出", "Combat · Policy");
-                    bool cachedMatchesBest = hasCached0Ply && nc > 0 && _candActs[0] == bestAct;
-                    if (!cachedMatchesBest && bestAct >= 0 && bestAct < 112)
+                    int top0PlyAct = -1;
+                    if (hasCached0Ply && nc > 0)
+                    {
+                        float bestL = float.NegativeInfinity;
+                        for (int k = 0; k < Math.Min(nc, 64); k++)
+                            if (_candLogits[k] > bestL) { bestL = _candLogits[k]; top0PlyAct = _candActs[k]; }
+                    }
+                    bool isGuardOverride = !isLethalShortcut && (isGuardOrLethal || (hasCached0Ply && nc > 1 && bestAct != top0PlyAct));
+                    if (isLethalShortcut) mctsQ = 1.0f;
+                    modeTag = isLethalShortcut
+                        ? E2Ev3Loc.T("战斗 · 必杀解", "Combat · Lethal")
+                        : isGuardOverride
+                            ? E2Ev3Loc.T("战斗 · 战术护卫", "Combat · Guard")
+                            : E2Ev3Loc.T("战斗 · 策略直出", "Combat · Policy");
+
+                    var seenActs = new HashSet<int>();
+                    if (bestAct >= 0 && bestAct < 112)
                     {
                         string lbl = DescribeCombatAct(bestAct, me, out CardModel? cRef, out Creature? tRef, out int pSlot);
                         if (IsLiveCardActionPlayable(bestAct, cRef, tRef))
-                            ranked.Add(new RankedOption(lbl, 1f, 1.0f, Card: cRef, Target: tRef, EnvActId: bestAct, IsSkipOrDone: bestAct == 0, PotionSlot: pSlot));
-                        if (bestAct != 0)
                         {
-                            string endLbl = DescribeCombatAct(0, me, out _, out _, out _);
-                            ranked.Add(new RankedOption(endLbl, -1000f, 0.001f, EnvActId: 0, IsSkipOrDone: true));
+                            string tag = isLethalShortcut
+                                ? E2Ev3Loc.T(" [必杀解]", " [Lethal]")
+                                : isGuardOverride
+                                    ? E2Ev3Loc.T(" [战术护卫]", " [Guard]")
+                                    : "";
+                            seenActs.Add(bestAct);
+                            ranked.Add(new RankedOption($"{lbl}{tag}", 1e6f, 1.0f, Card: cRef, Target: tRef, EnvActId: bestAct, IsSkipOrDone: bestAct == 0, PotionSlot: pSlot));
                         }
+                    }
+                    if (hasCached0Ply)
+                    {
+                        for (int k = 0; k < Math.Min(nc, 64); k++)
+                        {
+                            int act = _candActs[k];
+                            if (seenActs.Contains(act)) continue;
+                            string lbl = DescribeCombatAct(act, me, out CardModel? cRef, out Creature? tRef, out int pSlot);
+                            if (!IsLiveCardActionPlayable(act, cRef, tRef)) continue;
+                            seenActs.Add(act);
+                            ranked.Add(new RankedOption(lbl, -1000f + _candLogits[k], _candProbs[k], Card: cRef, Target: tRef, EnvActId: act, IsSkipOrDone: act == 0, PotionSlot: pSlot));
+                        }
+                    }
+                    if (!seenActs.Contains(0))
+                    {
+                        string endLbl = DescribeCombatAct(0, me, out _, out _, out _);
+                        ranked.Add(new RankedOption(endLbl, -2000f, 0.001f, EnvActId: 0, IsSkipOrDone: true));
                     }
                 }
                 else
                 {
-                    if (!isLethalShortcut && simsRun > 1)
+                    if (bestAct >= 0 && bestAct < 112 && snapVisits[bestAct] > 0f)
+                        mctsQ = snapQ[bestAct];
+                    else
                     {
-                        if (bestAct >= 0 && bestAct < 112 && snapVisits[bestAct] > 0f)
-                            mctsQ = snapQ[bestAct];
-                        else
-                        {
-                            float bv = 0f;
-                            for (int a = 0; a < 112; a++)
-                                if (snapVisits[a] > bv) { bv = snapVisits[a]; mctsQ = snapQ[a]; }
-                        }
+                        float bv = 0f;
+                        for (int a = 0; a < 112; a++)
+                            if (snapVisits[a] > bv) { bv = snapVisits[a]; mctsQ = snapQ[a]; }
                     }
-                    modeTag = isLethalShortcut
-                        ? E2Ev3Loc.T("战斗 · 必杀解", "Combat · Lethal")
-                        : E2Ev3Loc.T($"战斗 MCTS({simsRun})", $"Combat MCTS({simsRun})");
+                    string lvl = FormatThinkLevel(mctsSims);
+                    modeTag = E2Ev3Loc.T($"战斗 · 思考({lvl})", $"Combat · Think({lvl})");
 
                     float totV = 0f;
                     for (int a = 0; a < 112; a++) totV += snapVisits[a];
@@ -717,6 +790,18 @@ public static unsafe partial class E2Ev3ModAdvisor
                             vis + (a == bestAct ? 1e6f : 0f),
                             totV > 0 ? vis / totV : (a == bestAct ? 1.0f : 0f),
                             Card: cRef, Target: tRef, EnvActId: a, IsSkipOrDone: a == 0, PotionSlot: pSlot));
+                    }
+                    // Ensure Post-MCTS Guard 4b (Adjacent PV Swap) or Guard 1b (Lethal Rescue) action is ALWAYS top-1 even if 0 direct visits!
+                    if (bestAct >= 0 && bestAct < 112 && !seenActs.Contains(bestAct))
+                    {
+                        string lbl = DescribeCombatAct(bestAct, me, out CardModel? cRef, out Creature? tRef, out int pSlot);
+                        if (IsLiveCardActionPlayable(bestAct, cRef, tRef))
+                        {
+                            seenActs.Add(bestAct);
+                            ranked.Add(new RankedOption(
+                                $"{lbl} [{E2Ev3Loc.T("战术优化", "Tactical")}]",
+                                1e6f, 1.0f, Card: cRef, Target: tRef, EnvActId: bestAct, IsSkipOrDone: bestAct == 0, PotionSlot: pSlot));
+                        }
                     }
                     // Append any unvisited live-legal policy candidates (including End Turn) as safety fallback so AutoPlay never stalls
                     if (hasCached0Ply)
@@ -740,7 +825,8 @@ public static unsafe partial class E2Ev3ModAdvisor
             }
             else
             {
-                modeTag = E2Ev3Loc.T($"战斗 · MCTS(12x{mctsSims})计算中", $"Combat · MCTS(12x{mctsSims})...");
+                string lvl = FormatThinkLevel(mctsSims);
+                modeTag = E2Ev3Loc.T($"战斗 · 思考中({lvl})", $"Combat · Thinking({lvl})...");
             }
         }
 

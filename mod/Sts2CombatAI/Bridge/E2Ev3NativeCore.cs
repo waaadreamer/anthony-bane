@@ -432,9 +432,21 @@ public static unsafe partial class E2Ev3ModAdvisor
         [Out] int[] outCandEnvActs64, [Out] int[] outCandSemTypes64, [Out] float[] outCandProbs64, [Out] float[] outCandLogits64,
         out float outVWin, out float outVMile, out float outVCombat);
     [DllImport(LibPath, CallingConvention = CallingConvention.Cdecl)]
-    static extern IntPtr mcts_create(int numWorlds, float cPuct, float gamma, int unused);
+    static extern IntPtr mcts_create(int numWorlds, float cPuct, float gamma, int profile);
+    [DllImport(LibPath, CallingConvention = CallingConvention.Cdecl)]
+    static extern void mcts_set_profile(IntPtr pool, int profile);
+    [DllImport(LibPath, CallingConvention = CallingConvention.Cdecl)]
+    static extern void mcts_configure_v11(
+        IntPtr pool,
+        int selectMode, int maxEotDepth, int bossMaxEotDepth,
+        int useTreeReuse, int useAutoChain, int useZeroDeath, int useFinalLethal,
+        float relicScale);
     [DllImport(LibPath, CallingConvention = CallingConvention.Cdecl)]
     static extern void mcts_destroy(IntPtr pool);
+    [DllImport(LibPath, CallingConvention = CallingConvention.Cdecl)]
+    static extern int e2e_v2_apply_choice_guard(
+        IntPtr runState, int numCands,
+        [In] int[] candEnvActs, [Out] byte[] outKeep);
     [DllImport(LibPath, CallingConvention = CallingConvention.Cdecl)]
     static extern int e2e_v2_combat_search_mcts(
         IntPtr mctsPool, IntPtr runState, IntPtr netHandle,
