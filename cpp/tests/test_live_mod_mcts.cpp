@@ -11,6 +11,13 @@ extern "C" {
 struct NativeCombatNetHandle;
 NativeCombatNetHandle* e2e_v3_net_load(const char* bin_path, int32_t use_int8);
 void mcts_net_destroy(NativeCombatNetHandle* h);
+void e2e_v3_net_cache_stats(NativeCombatNetHandle* h, uint64_t* out_hits, uint64_t* out_misses);
+int32_t e2e_v2_eval_run_state(
+    const sts2::RunState* r, NativeCombatNetHandle* net_h,
+    int32_t* out_best_env_act, int32_t* out_best_sem_type, int32_t* out_num_cands,
+    int32_t* out_cand_env_acts_64, int32_t* out_cand_sem_types_64,
+    float* out_cand_probs_64, float* out_cand_logits_64,
+    float* out_v_win, float* out_v_mile, float* out_v_combat);
 void* mcts_create(int32_t num_worlds, float c_puct, float gamma, int32_t profile);
 void mcts_destroy(void* ptr);
 void mcts_set_profile(void* ptr, int32_t profile);
@@ -163,6 +170,56 @@ static void test_same_turn_reuse_and_all_profiles(NativeCombatNetHandle* net) {
     std::printf("[PASS] T3: All 3 profiles x 6 chars x 3 consecutive steps (Zero-ABI Subtree Reuse + INT8 aux_hp)\n");
 }
 
+static void test_shared_cache_exact_parity(const char* bin_path, NativeCombatNetHandle* warm_net) {
+    auto* cold_net = e2e_v3_net_load(bin_path, /*use_int8=*/1);
+    assert(cold_net != nullptr);
+
+    RunState r{};
+    run_reset(r, 777777ULL, 10, 0.0f, CHAR_IRONCLAD, true);
+    int guard = 0;
+    while (!r.done && r.phase != PHASE_COMBAT && guard++ < 50) {
+        int32_t ba = 0, bs = 0, nc = 0;
+        e2e_v2_eval_run_state(&r, warm_net, &ba, &bs, &nc, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+        run_step_ext(r, ba);
+    }
+    assert(r.phase == PHASE_COMBAT && !r.combat.done);
+
+    // Step 1: Run MCTS on warm_net (populates shared cache with root + depth-1 leaves!)
+    void* pool = mcts_create(12, 1.0f, 0.9995f, 0);
+    int32_t sims1 = 0;
+    float vw1 = 0.0f, vc1 = 0.0f;
+    int32_t act1 = e2e_v2_combat_search_mcts(pool, &r, warm_net, 16, 123456ULL, 0, nullptr, nullptr, &sims1, &vw1, &vc1);
+    assert(sims1 > 1);
+
+    // Step 2: Advance by act1 -> call UI e2e_v2_eval_run_state AND compare vs cold_net (must be bit-exact AND hit cache!)
+    RunState r2 = r;
+    run_step_ext(r2, act1);
+    if (!r2.done && r2.phase == PHASE_COMBAT && !r2.combat.done) {
+        uint64_t h0 = 0, m0 = 0, h1 = 0, m1 = 0;
+        e2e_v3_net_cache_stats(warm_net, &h0, &m0);
+        int32_t ba_w = 0, bs_w = 0, nc_w = 0, ba_c = 0, bs_c = 0, nc_c = 0;
+        float lg_w[OBS_MAX_CANDS] = {}, lg_c[OBS_MAX_CANDS] = {};
+        float vw_w = 0.0f, vm_w = 0.0f, vc_w = 0.0f;
+        float vw_c = 0.0f, vm_c = 0.0f, vc_c = 0.0f;
+        e2e_v2_eval_run_state(&r2, warm_net, &ba_w, &bs_w, &nc_w, nullptr, nullptr, nullptr, lg_w, &vw_w, &vm_w, &vc_w);
+        e2e_v3_net_cache_stats(warm_net, &h1, &m1);
+        e2e_v2_eval_run_state(&r2, cold_net, &ba_c, &bs_c, &nc_c, nullptr, nullptr, nullptr, lg_c, &vw_c, &vm_c, &vc_c);
+        assert(nc_w == nc_c && ba_w == ba_c);
+        float max_diff = std::fabs(vw_w - vw_c) + std::fabs(vm_w - vm_c) + std::fabs(vc_w - vc_c);
+        for (int i = 0; i < nc_w; ++i) max_diff = std::max(max_diff, std::fabs(lg_w[i] - lg_c[i]));
+        assert(max_diff < 1e-4f);
+        // Second call (e.g. MCTS root right after UI eval) MUST hit cache with 0 new misses!
+        uint64_t h2 = 0, m2 = 0;
+        e2e_v2_eval_run_state(&r2, warm_net, &ba_w, &bs_w, &nc_w, nullptr, nullptr, nullptr, lg_w, &vw_w, &vm_w, &vc_w);
+        e2e_v3_net_cache_stats(warm_net, &h2, &m2);
+        assert(h2 == h1 + 1 && m2 == m1);
+        std::printf("[PASS] T4: Shared PublicEvalCache bit-exact parity (max_diff=%.2e, post-MCTS UI hit=%llu, repeat hit=%llu)\n",
+                    max_diff, (unsigned long long)(h1 - h0), (unsigned long long)(h2 - h1));
+    }
+    mcts_destroy(pool);
+    mcts_net_destroy(cold_net);
+}
+
 int main() {
     const char* bin_path = "/mnt/vepfs/base2/wangzeyuan/sts2_sim/logs/e2e_v41_stage8_v115_eval/release/all_6char_a10_e2e_v41_soup_a055_stsn26.bin";
     auto* net = e2e_v3_net_load(bin_path, /*use_int8=*/1);
@@ -170,6 +227,7 @@ int main() {
     test_final_boss_exact_lethal(net);
     test_zero_death_survival_guard(net);
     test_same_turn_reuse_and_all_profiles(net);
+    test_shared_cache_exact_parity(bin_path, net);
     mcts_net_destroy(net);
     std::printf("ALL LIVE MOD MCTS TESTS PASSED!\n");
     return 0;

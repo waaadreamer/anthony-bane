@@ -11,6 +11,7 @@ extern "C" {
 struct NativeCombatNetHandle;
 NativeCombatNetHandle* e2e_v3_net_load(const char* bin_path, int32_t use_int8);
 void mcts_net_destroy(NativeCombatNetHandle* h);
+void e2e_v3_net_cache_stats(NativeCombatNetHandle* h, uint64_t* out_hits, uint64_t* out_misses);
 void* mcts_create(int32_t num_worlds, float c_puct, float gamma, int32_t profile);
 void mcts_set_profile(void* ptr, int32_t profile);
 void mcts_destroy(void* ptr);
@@ -115,15 +116,20 @@ int main(int argc, char** argv) {
     double srch_sum = 0.0;
     for (double x : srch_ms) srch_sum += x;
 
+    uint64_t c_hits = 0, c_misses = 0;
+    e2e_v3_net_cache_stats(net, &c_hits, &c_misses);
     std::printf(
         "[CPU INT8 LIVE BENCH | W=%d S=%d prof=%d es=%d] combats=12 turns=%d decs=%d searched=%d (%.1f%%) | "
-        "avg_ms/dec=%.1f p50=%.1f p95=%.1f | avg_ms/searched=%.1f p95=%.1f | avg_ms/turn=%.1f | avg_sims/dec=%.1f\n",
+        "avg_ms/dec=%.1f p50=%.1f p95=%.1f | avg_ms/searched=%.1f p95=%.1f | avg_ms/turn=%.1f | avg_sims/dec=%.1f | "
+        "cache=%llu/%llu (%.1f%% hit)\n",
         n_worlds, n_sims, profile, early_st, total_turns, total_cbt_decs, total_searched,
         100.0 * total_searched / std::max(1, total_cbt_decs),
         sum_ms / std::max(1, total_cbt_decs), pct(dec_ms, 0.50), pct(dec_ms, 0.95),
         srch_ms.empty() ? 0.0 : (srch_sum / srch_ms.size()), pct(srch_ms, 0.95),
         sum_ms / std::max(1, total_turns),
-        static_cast<double>(total_sims) / std::max(1, total_cbt_decs));
+        static_cast<double>(total_sims) / std::max(1, total_cbt_decs),
+        (unsigned long long)c_hits, (unsigned long long)(c_hits + c_misses),
+        (c_hits + c_misses) ? (100.0 * static_cast<double>(c_hits) / static_cast<double>(c_hits + c_misses)) : 0.0);
 
     mcts_destroy(pool);
     mcts_net_destroy(net);

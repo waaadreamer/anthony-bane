@@ -46,10 +46,171 @@ static inline uint16_t find_relic_catalog_idx_by_id(RelicId rid) noexcept {
     return 0xFFFF;
 }
 
+static constexpr size_t LIVE_EVAL_CACHE_SIZE = 4096;
+static constexpr size_t LIVE_EVAL_CACHE_MASK = LIVE_EVAL_CACHE_SIZE - 1;
+
+struct PublicEvalCacheEntry {
+    uint64_t h1 = 0;
+    uint64_t h2 = 0;
+    uint32_t gen = 0;
+    uint8_t  has_policy = 0;
+    uint8_t  has_extra_vals = 0;
+    float    v_win = 0.5f;
+    float    v_mile = 0.0f;
+    float    v_combat = 0.5f;
+    float    aux_hp = 0.5f;
+    float    logits[OBS_MAX_CANDS] = {};
+};
+
+static inline void hash_obs_bytes_128(const void* data, size_t n_bytes, uint64_t& h1, uint64_t& h2) noexcept {
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    size_t i = 0;
+    for (; i + 8 <= n_bytes; i += 8) {
+        uint64_t v = 0;
+        std::memcpy(&v, p + i, 8);
+        h1 ^= v + 0x9E3779B97F4A7C15ULL + (h1 << 6) + (h1 >> 2);
+        h1 *= 0xBF58476D1CE4E5B9ULL;
+        h2 ^= (v * 0x94D049BB133111EBULL) ^ (h2 >> 13);
+        h2 *= 0x517CC1B727220A95ULL;
+    }
+    if (i < n_bytes) {
+        uint64_t v = 0;
+        std::memcpy(&v, p + i, n_bytes - i);
+        h1 ^= v + 0x9E3779B97F4A7C15ULL + (h1 << 6) + (h1 >> 2);
+        h1 *= 0xBF58476D1CE4E5B9ULL;
+        h2 ^= (v * 0x94D049BB133111EBULL) ^ (h2 >> 13);
+        h2 *= 0x517CC1B727220A95ULL;
+    }
+}
+
+static inline void hash_obs_arrays_128(
+    uintptr_t net_id,
+    const float* globals, const float* relics,
+    const int32_t* act_types, const int32_t* act_eids, const float* act_feats,
+    const int32_t* deck_eids, const uint8_t* deck_counts, const uint8_t* deck_meta,
+    const int32_t* relic_eids,
+    const int16_t* p_pwr_ids, const int16_t* p_pwr_amts,
+    const uint8_t* e_pwr_tok, const int16_t* e_pwr_ids, const int16_t* e_pwr_amts,
+    const uint8_t* cm, const int16_t* cand_src, const int16_t* cand_dst,
+    const int16_t* csem, const float* cand_feats, const uint8_t* is_macro,
+    uint64_t& h1, uint64_t& h2) noexcept
+{
+    h1 = 0x243F6A8885A308D3ULL ^ static_cast<uint64_t>(net_id);
+    h2 = 0x13198A2E03707344ULL ^ (static_cast<uint64_t>(net_id) * 0x9E3779B97F4A7C15ULL);
+    hash_obs_bytes_128(globals,     sizeof(float)   * OBS_GLOBAL_F, h1, h2);
+    hash_obs_bytes_128(relics,      sizeof(float)   * OBS_RELIC_BITS, h1, h2);
+    hash_obs_bytes_128(act_types,   sizeof(int32_t) * OBS_MAX_ACTIVE, h1, h2);
+    hash_obs_bytes_128(act_eids,    sizeof(int32_t) * OBS_MAX_ACTIVE, h1, h2);
+    hash_obs_bytes_128(act_feats,   sizeof(float)   * OBS_MAX_ACTIVE * OBS_TOKEN_F, h1, h2);
+    hash_obs_bytes_128(deck_eids,   sizeof(int32_t) * OBS_MAX_DECK_BAG, h1, h2);
+    hash_obs_bytes_128(deck_counts, sizeof(uint8_t) * OBS_MAX_DECK_BAG * 3, h1, h2);
+    hash_obs_bytes_128(deck_meta,   sizeof(uint8_t) * OBS_MAX_DECK_BAG * 2, h1, h2);
+    hash_obs_bytes_128(relic_eids,  sizeof(int32_t) * OBS_MAX_RELIC_BAG, h1, h2);
+    hash_obs_bytes_128(p_pwr_ids,   sizeof(int16_t) * OBS_MAX_POWERS, h1, h2);
+    hash_obs_bytes_128(p_pwr_amts,  sizeof(int16_t) * OBS_MAX_POWERS, h1, h2);
+    hash_obs_bytes_128(e_pwr_tok,   sizeof(uint8_t) * OBS_MAX_ENEMIES, h1, h2);
+    hash_obs_bytes_128(e_pwr_ids,   sizeof(int16_t) * OBS_MAX_ENEMIES * OBS_MAX_POWERS, h1, h2);
+    hash_obs_bytes_128(e_pwr_amts,  sizeof(int16_t) * OBS_MAX_ENEMIES * OBS_MAX_POWERS, h1, h2);
+    hash_obs_bytes_128(cm,          sizeof(uint8_t) * OBS_MAX_CANDS, h1, h2);
+    hash_obs_bytes_128(cand_src,    sizeof(int16_t) * OBS_MAX_CANDS, h1, h2);
+    hash_obs_bytes_128(cand_dst,    sizeof(int16_t) * OBS_MAX_CANDS, h1, h2);
+    hash_obs_bytes_128(csem,        sizeof(int16_t) * OBS_MAX_CANDS, h1, h2);
+    hash_obs_bytes_128(cand_feats,  sizeof(float)   * OBS_MAX_CANDS * OBS_CAND_F, h1, h2);
+    hash_obs_bytes_128(is_macro,    sizeof(uint8_t), h1, h2);
+}
+
+struct SharedPublicEvalCache {
+    std::vector<PublicEvalCacheEntry> entries;
+    std::mutex mu;
+    uint32_t gen = 1;
+    uint32_t count = 0;
+    int32_t  scope_act = -1;
+    int32_t  scope_floor = -1;
+    uint64_t hits = 0;
+    uint64_t misses = 0;
+
+    SharedPublicEvalCache() : entries(LIVE_EVAL_CACHE_SIZE) {}
+
+    inline void ensure_scope_unlocked(int32_t act, int32_t floor) noexcept {
+        if (act != scope_act || floor != scope_floor || count > 3072) {
+            gen++;
+            if (gen == 0) {
+                for (auto& e : entries) e.gen = 0;
+                gen = 1;
+            }
+            count = 0;
+            scope_act = act;
+            scope_floor = floor;
+        }
+    }
+
+    inline const PublicEvalCacheEntry* find_unlocked(
+        uint64_t h1, uint64_t h2, uint8_t need_policy, uint8_t need_extra_vals) noexcept
+    {
+        size_t idx = static_cast<size_t>(h1) & LIVE_EVAL_CACHE_MASK;
+        for (int p = 0; p < 16; ++p) {
+            const PublicEvalCacheEntry& e = entries[idx];
+            if (e.gen != gen) return nullptr;
+            if (e.h1 == h1 && e.h2 == h2) {
+                if ((!need_policy || e.has_policy) && (!need_extra_vals || e.has_extra_vals)) {
+                    hits++;
+                    return &e;
+                }
+                return nullptr;
+            }
+            idx = (idx + 1) & LIVE_EVAL_CACHE_MASK;
+        }
+        return nullptr;
+    }
+
+    inline void insert_unlocked(
+        uint64_t h1, uint64_t h2, uint8_t has_policy, uint8_t has_extra_vals,
+        float vw, float vm, float vc, float ahp, const float* lg64) noexcept
+    {
+        size_t idx = static_cast<size_t>(h1) & LIVE_EVAL_CACHE_MASK;
+        for (int p = 0; p < 16; ++p) {
+            PublicEvalCacheEntry& e = entries[idx];
+            if (e.gen != gen || (e.h1 == h1 && e.h2 == h2)) {
+                const bool is_new = (e.gen != gen);
+                if (is_new) count++;
+                e.h1 = h1;
+                e.h2 = h2;
+                e.gen = gen;
+                e.v_win = vw;
+                e.aux_hp = ahp;
+                if (has_extra_vals) {
+                    e.has_extra_vals = 1;
+                    e.v_mile = vm;
+                    e.v_combat = vc;
+                } else if (is_new) {
+                    e.has_extra_vals = 0;
+                    e.v_mile = 0.0f;
+                    e.v_combat = 0.5f;
+                }
+                if (has_policy && lg64) {
+                    e.has_policy = 1;
+                    std::memcpy(e.logits, lg64, sizeof(float) * OBS_MAX_CANDS);
+                } else if (is_new) {
+                    e.has_policy = 0;
+                }
+                return;
+            }
+            idx = (idx + 1) & LIVE_EVAL_CACHE_MASK;
+        }
+        PublicEvalCacheEntry& e = entries[static_cast<size_t>(h1) & LIVE_EVAL_CACHE_MASK];
+        e.h1 = h1; e.h2 = h2; e.gen = gen;
+        e.has_policy = (has_policy && lg64) ? 1 : 0;
+        e.has_extra_vals = has_extra_vals ? 1 : 0;
+        e.v_win = vw; e.v_mile = vm; e.v_combat = vc; e.aux_hp = ahp;
+        if (has_policy && lg64) std::memcpy(e.logits, lg64, sizeof(float) * OBS_MAX_CANDS);
+    }
+};
+
 struct NativeCombatNetHandle {
     E2Ev3Net net;
     E2Ev3NetScratch scratch;
     std::mutex infer_mu;
+    SharedPublicEvalCache eval_cache;
 };
 
 struct LiveSyncState {
@@ -812,6 +973,35 @@ static void eval_single_run_state(
     if (out_globals) std::memcpy(out_globals, globals, sizeof(globals));
     if (out_relics)  std::memcpy(out_relics, relics, sizeof(relics));
 
+    // 100%-Bit-Exact Shared Public Obs Eval Cache (shared across UI eval, MCTS root, and MCTS leaves!)
+    uint64_t h1 = 0, h2 = 0;
+    const uintptr_t net_id = reinterpret_cast<uintptr_t>(h);
+    hash_obs_arrays_128(
+        net_id, globals, relics,
+        act_types, act_eids, act_feats,
+        deck_eids, deck_counts, deck_meta,
+        relic_eids,
+        p_pwr_ids, p_pwr_amts,
+        e_pwr_tok, e_pwr_ids, e_pwr_amts,
+        cm, cand_src, cand_dst, csem, cand_feats, is_macro,
+        h1, h2);
+    const uint8_t need_extra = (vm != nullptr || vc != nullptr) ? 1 : 0;
+    {
+        std::lock_guard<std::mutex> clk(h->eval_cache.mu);
+        h->eval_cache.ensure_scope_unlocked(r.act, r.floor);
+        if (const PublicEvalCacheEntry* ce = h->eval_cache.find_unlocked(h1, h2, /*need_policy=*/1, need_extra)) {
+            if (lg)         std::memcpy(lg, ce->logits, sizeof(float) * OBS_MAX_CANDS);
+            if (vw)         *vw = ce->v_win;
+            if (vm)         *vm = ce->v_mile;
+            if (vc)         *vc = ce->v_combat;
+            if (out_aux_hp) *out_aux_hp = ce->aux_hp;
+            return;
+        }
+        h->eval_cache.misses++;
+    }
+
+    float vw_tmp = 0.5f, vm_tmp = 0.0f, vc_tmp = 0.5f, ahp_tmp = 0.5f;
+    const bool has_ahp = h->net.cfg.has_aux_hp_head();
     if (custom_scratch) {
         h->net.forward_batch(
             1,
@@ -823,8 +1013,8 @@ static void eval_single_run_state(
             e_pwr_tok, e_pwr_ids, e_pwr_amts,
             cm, cand_src, cand_dst, csem, cand_feats,
             is_macro,
-            lg, vw, vm, vc,
-            *custom_scratch, /*use_mt=*/false, nullptr, out_aux_hp);
+            lg, &vw_tmp, &vm_tmp, &vc_tmp,
+            *custom_scratch, /*use_mt=*/false, nullptr, has_ahp ? &ahp_tmp : nullptr);
     } else {
         std::lock_guard<std::mutex> lock(h->infer_mu);
         const bool use_mt_live = (h->net.cfg.d_model >= 512);
@@ -838,8 +1028,19 @@ static void eval_single_run_state(
             e_pwr_tok, e_pwr_ids, e_pwr_amts,
             cm, cand_src, cand_dst, csem, cand_feats,
             is_macro,
-            lg, vw, vm, vc,
-            h->scratch, /*use_mt=*/use_mt_live, nullptr, out_aux_hp);
+            lg, &vw_tmp, &vm_tmp, &vc_tmp,
+            h->scratch, /*use_mt=*/use_mt_live, nullptr, has_ahp ? &ahp_tmp : nullptr);
+    }
+    if (vw)         *vw = vw_tmp;
+    if (vm)         *vm = vm_tmp;
+    if (vc)         *vc = vc_tmp;
+    if (out_aux_hp) *out_aux_hp = has_ahp ? ahp_tmp : sts2::search::state_hp_frac(r);
+    {
+        std::lock_guard<std::mutex> clk(h->eval_cache.mu);
+        h->eval_cache.ensure_scope_unlocked(r.act, r.floor);
+        h->eval_cache.insert_unlocked(
+            h1, h2, /*has_policy=*/1, /*has_extra_vals=*/1,
+            vw_tmp, vm_tmp, vc_tmp, has_ahp ? ahp_tmp : sts2::search::state_hp_frac(r), lg);
     }
 }
 
@@ -857,6 +1058,17 @@ STS2_API NativeCombatNetHandle* e2e_v3_net_load(const char* bin_path, int32_t us
 
 STS2_API NativeCombatNetHandle* mcts_net_load(const char* bin_path) {
     return e2e_v3_net_load(bin_path, 0);
+}
+
+STS2_API void e2e_v3_net_cache_stats(NativeCombatNetHandle* h, uint64_t* out_hits, uint64_t* out_misses) {
+    if (!h) {
+        if (out_hits) *out_hits = 0;
+        if (out_misses) *out_misses = 0;
+        return;
+    }
+    std::lock_guard<std::mutex> lk(h->eval_cache.mu);
+    if (out_hits) *out_hits = h->eval_cache.hits;
+    if (out_misses) *out_misses = h->eval_cache.misses;
 }
 
 STS2_API void mcts_net_destroy(NativeCombatNetHandle* h) { delete h; }
@@ -1909,39 +2121,6 @@ STS2_API int32_t e2e_v2_compare_obs_pair(
 //   - Adaptive Contested/Boss Extension + Exact Mathematical Visit/Q-Lock Early-Stop
 //   - Anti-Noise Hysteresis Flip Guard (`select_mode=7`) + Pure-NN Secondary `aux_hp` Tie-Break (`v26` `.bin`!)
 static constexpr int32_t MAX_LIVE_WORLDS = 32;
-static constexpr size_t  LIVE_EVAL_CACHE_SIZE = 4096;
-static constexpr size_t  LIVE_EVAL_CACHE_MASK = LIVE_EVAL_CACHE_SIZE - 1;
-
-struct PublicEvalCacheEntry {
-    uint64_t h1 = 0;
-    uint64_t h2 = 0;
-    uint32_t gen = 0;
-    uint8_t  has_policy = 0;
-    float    v_win = 0.5f;
-    float    aux_hp = 0.5f;
-    float    logits[OBS_MAX_CANDS] = {};
-};
-
-static inline void hash_obs_bytes_128(const void* data, size_t n_bytes, uint64_t& h1, uint64_t& h2) noexcept {
-    const uint8_t* p = static_cast<const uint8_t*>(data);
-    size_t i = 0;
-    for (; i + 8 <= n_bytes; i += 8) {
-        uint64_t v = 0;
-        std::memcpy(&v, p + i, 8);
-        h1 ^= v + 0x9E3779B97F4A7C15ULL + (h1 << 6) + (h1 >> 2);
-        h1 *= 0xBF58476D1CE4E5B9ULL;
-        h2 ^= (v * 0x94D049BB133111EBULL) ^ (h2 >> 13);
-        h2 *= 0x517CC1B727220A95ULL;
-    }
-    if (i < n_bytes) {
-        uint64_t v = 0;
-        std::memcpy(&v, p + i, n_bytes - i);
-        h1 ^= v + 0x9E3779B97F4A7C15ULL + (h1 << 6) + (h1 >> 2);
-        h1 *= 0xBF58476D1CE4E5B9ULL;
-        h2 ^= (v * 0x94D049BB133111EBULL) ^ (h2 >> 13);
-        h2 *= 0x517CC1B727220A95ULL;
-    }
-}
 
 struct LiveMctsPool {
     sts2::search::SearchConfigV3 scfg;
@@ -1949,14 +2128,6 @@ struct LiveMctsPool {
     E2Ev3NetScratch batch_scratch;
     int32_t last_chosen_act = -1;
     int32_t profile = 0; // 0 = Hybrid Champion, 1 = Fast Hybrid, 2 = Ultra-Fast, 3 = Max-WR Heavyweight
-
-    // 100%-Bit-Exact Cross-World / Cross-Sim Public NN Eval Cache (zero runtime heap allocs!)
-    std::vector<PublicEvalCacheEntry> eval_cache;
-    uint32_t cache_gen = 1;
-    uint32_t cache_entries = 0;
-    int32_t  cache_act = -1;
-    int32_t  cache_floor = -1;
-    uintptr_t cache_net_id = 0;
 
     // Preallocated per-world parallel staging obs buffers [W]
     std::vector<float>   s_globals;
@@ -2006,88 +2177,35 @@ struct LiveMctsPool {
     std::vector<uint8_t> b_skip_pol;
     std::vector<float>   b_lg;
     std::vector<float>   b_vw;
+    std::vector<float>   b_vm;
+    std::vector<float>   b_vc;
     std::vector<float>   b_ahp;
-
-    inline void ensure_cache_combat(int32_t act, int32_t floor, uintptr_t net_id) noexcept {
-        if (act != cache_act || floor != cache_floor || net_id != cache_net_id || cache_entries > 3072) {
-            cache_gen++;
-            if (cache_gen == 0) {
-                for (auto& e : eval_cache) e.gen = 0;
-                cache_gen = 1;
-            }
-            cache_entries = 0;
-            cache_act = act;
-            cache_floor = floor;
-            cache_net_id = net_id;
-        }
-    }
-
-    inline const PublicEvalCacheEntry* cache_find(uint64_t h1, uint64_t h2, uint8_t need_policy) const noexcept {
-        size_t idx = static_cast<size_t>(h1) & LIVE_EVAL_CACHE_MASK;
-        for (int p = 0; p < 16; ++p) {
-            const PublicEvalCacheEntry& e = eval_cache[idx];
-            if (e.gen != cache_gen) return nullptr;
-            if (e.h1 == h1 && e.h2 == h2) {
-                if (!need_policy || e.has_policy) return &e;
-                return nullptr;
-            }
-            idx = (idx + 1) & LIVE_EVAL_CACHE_MASK;
-        }
-        return nullptr;
-    }
-
-    inline void cache_insert(uint64_t h1, uint64_t h2, uint8_t has_policy, float vw, float ahp, const float* lg64) noexcept {
-        size_t idx = static_cast<size_t>(h1) & LIVE_EVAL_CACHE_MASK;
-        for (int p = 0; p < 16; ++p) {
-            PublicEvalCacheEntry& e = eval_cache[idx];
-            if (e.gen != cache_gen || (e.h1 == h1 && e.h2 == h2)) {
-                const bool is_new = (e.gen != cache_gen);
-                if (is_new) cache_entries++;
-                e.h1 = h1;
-                e.h2 = h2;
-                e.gen = cache_gen;
-                e.v_win = vw;
-                e.aux_hp = ahp;
-                if (has_policy) {
-                    e.has_policy = 1;
-                    std::memcpy(e.logits, lg64, sizeof(float) * OBS_MAX_CANDS);
-                } else if (is_new) {
-                    e.has_policy = 0;
-                }
-                return;
-            }
-            idx = (idx + 1) & LIVE_EVAL_CACHE_MASK;
-        }
-        // Evict home slot on probe overflow
-        PublicEvalCacheEntry& e = eval_cache[static_cast<size_t>(h1) & LIVE_EVAL_CACHE_MASK];
-        e.h1 = h1; e.h2 = h2; e.gen = cache_gen; e.has_policy = has_policy; e.v_win = vw; e.aux_hp = ahp;
-        if (has_policy) std::memcpy(e.logits, lg64, sizeof(float) * OBS_MAX_CANDS);
-    }
 
     inline void hash_staging_slot(int32_t w, uintptr_t net_id, uint64_t& h1, uint64_t& h2) const noexcept {
         const size_t sw = static_cast<size_t>(w);
-        h1 = 0x243F6A8885A308D3ULL ^ static_cast<uint64_t>(net_id);
-        h2 = 0x13198A2E03707344ULL ^ (static_cast<uint64_t>(net_id) * 0x9E3779B97F4A7C15ULL);
-        hash_obs_bytes_128(s_globals.data()     + sw * OBS_GLOBAL_F, sizeof(float) * OBS_GLOBAL_F, h1, h2);
-        hash_obs_bytes_128(s_relics.data()      + sw * OBS_RELIC_BITS, sizeof(float) * OBS_RELIC_BITS, h1, h2);
-        hash_obs_bytes_128(s_act_types.data()   + sw * OBS_MAX_ACTIVE, sizeof(int32_t) * OBS_MAX_ACTIVE, h1, h2);
-        hash_obs_bytes_128(s_act_eids.data()    + sw * OBS_MAX_ACTIVE, sizeof(int32_t) * OBS_MAX_ACTIVE, h1, h2);
-        hash_obs_bytes_128(s_act_feats.data()   + sw * OBS_MAX_ACTIVE * OBS_TOKEN_F, sizeof(float) * OBS_MAX_ACTIVE * OBS_TOKEN_F, h1, h2);
-        hash_obs_bytes_128(s_deck_eids.data()   + sw * OBS_MAX_DECK_BAG, sizeof(int32_t) * OBS_MAX_DECK_BAG, h1, h2);
-        hash_obs_bytes_128(s_deck_counts.data() + sw * OBS_MAX_DECK_BAG * 3, sizeof(uint8_t) * OBS_MAX_DECK_BAG * 3, h1, h2);
-        hash_obs_bytes_128(s_deck_meta.data()   + sw * OBS_MAX_DECK_BAG * 2, sizeof(uint8_t) * OBS_MAX_DECK_BAG * 2, h1, h2);
-        hash_obs_bytes_128(s_relic_eids.data()  + sw * OBS_MAX_RELIC_BAG, sizeof(int32_t) * OBS_MAX_RELIC_BAG, h1, h2);
-        hash_obs_bytes_128(s_p_pwr_ids.data()   + sw * OBS_MAX_POWERS, sizeof(int16_t) * OBS_MAX_POWERS, h1, h2);
-        hash_obs_bytes_128(s_p_pwr_amts.data()  + sw * OBS_MAX_POWERS, sizeof(int16_t) * OBS_MAX_POWERS, h1, h2);
-        hash_obs_bytes_128(s_e_pwr_tok.data()   + sw * OBS_MAX_ENEMIES, sizeof(uint8_t) * OBS_MAX_ENEMIES, h1, h2);
-        hash_obs_bytes_128(s_e_pwr_ids.data()   + sw * OBS_MAX_ENEMIES * OBS_MAX_POWERS, sizeof(int16_t) * OBS_MAX_ENEMIES * OBS_MAX_POWERS, h1, h2);
-        hash_obs_bytes_128(s_e_pwr_amts.data()  + sw * OBS_MAX_ENEMIES * OBS_MAX_POWERS, sizeof(int16_t) * OBS_MAX_ENEMIES * OBS_MAX_POWERS, h1, h2);
-        hash_obs_bytes_128(s_cm.data()          + sw * OBS_MAX_CANDS, sizeof(uint8_t) * OBS_MAX_CANDS, h1, h2);
-        hash_obs_bytes_128(s_cand_src.data()    + sw * OBS_MAX_CANDS, sizeof(int16_t) * OBS_MAX_CANDS, h1, h2);
-        hash_obs_bytes_128(s_cand_dst.data()    + sw * OBS_MAX_CANDS, sizeof(int16_t) * OBS_MAX_CANDS, h1, h2);
-        hash_obs_bytes_128(s_csem.data()        + sw * OBS_MAX_CANDS, sizeof(int16_t) * OBS_MAX_CANDS, h1, h2);
-        hash_obs_bytes_128(s_cand_feats.data()  + sw * OBS_MAX_CANDS * OBS_CAND_F, sizeof(float) * OBS_MAX_CANDS * OBS_CAND_F, h1, h2);
-        hash_obs_bytes_128(s_is_macro.data()    + sw, sizeof(uint8_t), h1, h2);
+        hash_obs_arrays_128(
+            net_id,
+            s_globals.data()     + sw * OBS_GLOBAL_F,
+            s_relics.data()      + sw * OBS_RELIC_BITS,
+            s_act_types.data()   + sw * OBS_MAX_ACTIVE,
+            s_act_eids.data()    + sw * OBS_MAX_ACTIVE,
+            s_act_feats.data()   + sw * OBS_MAX_ACTIVE * OBS_TOKEN_F,
+            s_deck_eids.data()   + sw * OBS_MAX_DECK_BAG,
+            s_deck_counts.data() + sw * OBS_MAX_DECK_BAG * 3,
+            s_deck_meta.data()   + sw * OBS_MAX_DECK_BAG * 2,
+            s_relic_eids.data()  + sw * OBS_MAX_RELIC_BAG,
+            s_p_pwr_ids.data()   + sw * OBS_MAX_POWERS,
+            s_p_pwr_amts.data()  + sw * OBS_MAX_POWERS,
+            s_e_pwr_tok.data()   + sw * OBS_MAX_ENEMIES,
+            s_e_pwr_ids.data()   + sw * OBS_MAX_ENEMIES * OBS_MAX_POWERS,
+            s_e_pwr_amts.data()  + sw * OBS_MAX_ENEMIES * OBS_MAX_POWERS,
+            s_cm.data()          + sw * OBS_MAX_CANDS,
+            s_cand_src.data()    + sw * OBS_MAX_CANDS,
+            s_cand_dst.data()    + sw * OBS_MAX_CANDS,
+            s_csem.data()        + sw * OBS_MAX_CANDS,
+            s_cand_feats.data()  + sw * OBS_MAX_CANDS * OBS_CAND_F,
+            s_is_macro.data()    + sw,
+            h1, h2);
     }
 
     inline void copy_staging_to_batch(int32_t w, int32_t u) noexcept {
@@ -2193,7 +2311,6 @@ struct LiveMctsPool {
         apply_profile(prof);
 
         const size_t ws = static_cast<size_t>(W);
-        eval_cache.resize(LIVE_EVAL_CACHE_SIZE);
         s_globals.resize(ws * OBS_GLOBAL_F);
         s_relics.resize(ws * OBS_RELIC_BITS);
         s_act_types.resize(ws * OBS_MAX_ACTIVE);
@@ -2240,6 +2357,8 @@ struct LiveMctsPool {
         b_skip_pol.resize(ws);
         b_lg.resize(ws * OBS_MAX_CANDS);
         b_vw.resize(ws);
+        b_vm.resize(ws);
+        b_vc.resize(ws);
         b_ahp.resize(ws);
     }
 };
@@ -2624,12 +2743,21 @@ STS2_API int32_t e2e_v2_combat_search_mcts(
             tr.reuse_round == r->combat.round_num && tr.reuse_turn == r->combat.player.turn_num)
         {
             const sts2::search::SearchNodeV3& prev_root = tr.nodes[0];
+            auto child_matches_cur = [&](int32_t cid) noexcept -> bool {
+                if (cid <= 0 || cid >= static_cast<int32_t>(tr.nodes.size())) return false;
+                const sts2::search::SearchNodeV3& ch = tr.nodes[cid];
+                return ch.expanded && !ch.terminal && !ch.combat_end_leaf &&
+                       ch.state.phase == PHASE_COMBAT && !ch.state.combat.done &&
+                       ch.state.combat.choice.mode == CHOICE_NONE &&
+                       ch.state.combat.player.cards_played_turn == r->combat.player.cards_played_turn &&
+                       (cur_pub_hash == 0ULL || sts2::search::tf_public_combat_hash(ch.state.combat) == cur_pub_hash);
+            };
             int32_t matched_child = -1;
             const int32_t last_act = mp->last_chosen_act;
             if (last_act >= 1) {
                 for (int k = 0; k < prev_root.num_edges; ++k) {
                     const sts2::search::SearchEdgeV3& oe = tr.edges[prev_root.edge_offset + k];
-                    if (oe.env_act == last_act && oe.child > 0) { matched_child = oe.child; break; }
+                    if (oe.env_act == last_act && child_matches_cur(oe.child)) { matched_child = oe.child; break; }
                 }
                 if (matched_child < 0 && last_act <= 60) {
                     const int lh = (last_act - 1) / 6;
@@ -2638,7 +2766,7 @@ STS2_API int32_t e2e_v2_combat_search_mcts(
                         const CardInstance& lcard = prev_root.state.combat.player.hand.cards[lh];
                         for (int k = 0; k < prev_root.num_edges; ++k) {
                             const sts2::search::SearchEdgeV3& oe = tr.edges[prev_root.edge_offset + k];
-                            if (oe.child > 0 && oe.env_act >= 1 && oe.env_act <= 60 && ((oe.env_act - 1) % 6) == lt) {
+                            if (oe.env_act >= 1 && oe.env_act <= 60 && ((oe.env_act - 1) % 6) == lt && child_matches_cur(oe.child)) {
                                 const int oh = (oe.env_act - 1) / 6;
                                 if (oh >= 0 && oh < prev_root.state.combat.player.hand.count &&
                                     sts2::search::card_canonical_eq(lcard, prev_root.state.combat.player.hand.cards[oh]))
@@ -2651,21 +2779,13 @@ STS2_API int32_t e2e_v2_combat_search_mcts(
                     }
                 }
             }
-            // Fallback: scan deterministic children by exact public combat hash (handles manual user overrides too!)
+            // Fallback: scan ALL expanded deterministic children by exact public combat hash (handles manual user overrides too!)
             if (matched_child < 0 && cur_pub_hash != 0ULL) {
                 for (int k = 0; k < prev_root.num_edges; ++k) {
                     const sts2::search::SearchEdgeV3& oe = tr.edges[prev_root.edge_offset + k];
-                    if (oe.child > 0 && oe.child < static_cast<int32_t>(tr.nodes.size())) {
-                        const sts2::search::SearchNodeV3& ch = tr.nodes[oe.child];
-                        if (ch.expanded && !ch.terminal && !ch.combat_end_leaf &&
-                            ch.state.phase == PHASE_COMBAT && !ch.state.combat.done &&
-                            ch.state.combat.choice.mode == CHOICE_NONE &&
-                            ch.state.combat.player.cards_played_turn == r->combat.player.cards_played_turn &&
-                            sts2::search::tf_public_combat_hash(ch.state.combat) == cur_pub_hash)
-                        {
-                            matched_child = oe.child;
-                            break;
-                        }
+                    if (child_matches_cur(oe.child)) {
+                        matched_child = oe.child;
+                        break;
                     }
                 }
             }
@@ -2740,7 +2860,10 @@ STS2_API int32_t e2e_v2_combat_search_mcts(
     //    - 100% Bit-Exact 128-bit Cross-World / Cross-Sim Public NN Eval Cache
     //    - Within-Batch Public Leaf Dedup + value-only skip_policy on horizon/combat-end leaves!
     const uintptr_t net_id = reinterpret_cast<uintptr_t>(net_h);
-    mp->ensure_cache_combat(r->act, r->floor, net_id);
+    {
+        std::lock_guard<std::mutex> clk(net_h->eval_cache.mu);
+        net_h->eval_cache.ensure_scope_unlocked(r->act, r->floor);
+    }
 
     auto world_target = [](const sts2::search::WorldTreeV3& tr, int32_t bgt) noexcept -> int32_t {
         if (tr.reuse_hit_last) {
@@ -3056,51 +3179,56 @@ STS2_API int32_t e2e_v2_combat_search_mcts(
             for (int w = 0; w < n_worlds; ++w) descend_world(w);
         }
 
-        // Phase 2: Cross-World Public Eval Cache Lookup + Within-Batch Public Leaf Dedup
+        // Phase 2: Shared Cross-World / Cross-Step Public Eval Cache Lookup + Within-Batch Public Leaf Dedup
         int32_t  world_to_uniq[MAX_LIVE_WORLDS];
         uint64_t uniq_h1[MAX_LIVE_WORLDS];
         uint64_t uniq_h2[MAX_LIVE_WORLDS];
         int32_t  n_unique = 0;
 
-        for (int w = 0; w < n_worlds; ++w) {
-            world_to_uniq[w] = -1;
-            const int32_t cur = w_leaf_node[w];
-            if (cur < 0) continue;
+        {
+            std::lock_guard<std::mutex> clk(net_h->eval_cache.mu);
+            net_h->eval_cache.ensure_scope_unlocked(r->act, r->floor);
+            for (int w = 0; w < n_worlds; ++w) {
+                world_to_uniq[w] = -1;
+                const int32_t cur = w_leaf_node[w];
+                if (cur < 0) continue;
 
-            // 1) Cross-World / Cross-Sim Public Cache Hit? (0 NN calls!)
-            if (const PublicEvalCacheEntry* ce = mp->cache_find(w_h1[w], w_h2[w], w_need_pol[w])) {
-                sts2::search::WorldTreeV3& tr = mp->trees[w];
-                const size_t off_w = static_cast<size_t>(w) * OBS_MAX_CANDS;
-                const float l_hp = (has_ahp && !tr.nodes[cur].combat_end_leaf)
-                    ? ce->aux_hp
-                    : sts2::search::state_hp_frac(tr.nodes[cur].state);
-                sts2::search::expand_node_edges_v3(
-                    tr, cur, ce->logits, ce->v_win,
-                    mp->s_cm.data() + off_w, mp->s_cea.data() + off_w,
-                    scfg, l_hp);
-                w_sims[w]++;
-                continue;
-            }
+                // 1) Shared Cross-World / Cross-Step Public Cache Hit? (0 NN calls!)
+                if (const PublicEvalCacheEntry* ce = net_h->eval_cache.find_unlocked(w_h1[w], w_h2[w], w_need_pol[w], /*need_extra=*/0)) {
+                    sts2::search::WorldTreeV3& tr = mp->trees[w];
+                    const size_t off_w = static_cast<size_t>(w) * OBS_MAX_CANDS;
+                    const float l_hp = (has_ahp && !tr.nodes[cur].combat_end_leaf)
+                        ? ce->aux_hp
+                        : sts2::search::state_hp_frac(tr.nodes[cur].state);
+                    sts2::search::expand_node_edges_v3(
+                        tr, cur, ce->logits, ce->v_win,
+                        mp->s_cm.data() + off_w, mp->s_cea.data() + off_w,
+                        scfg, l_hp);
+                    w_sims[w]++;
+                    continue;
+                }
 
-            // 2) Duplicate of an earlier cache miss in this exact same batch?
-            int32_t found_u = -1;
-            for (int32_t u = 0; u < n_unique; ++u) {
-                if (uniq_h1[u] == w_h1[w] && uniq_h2[u] == w_h2[w]) {
-                    found_u = u;
-                    break;
+                // 2) Duplicate of an earlier cache miss in this exact same batch?
+                int32_t found_u = -1;
+                for (int32_t u = 0; u < n_unique; ++u) {
+                    if (uniq_h1[u] == w_h1[w] && uniq_h2[u] == w_h2[w]) {
+                        found_u = u;
+                        break;
+                    }
+                }
+                if (found_u >= 0) {
+                    world_to_uniq[w] = found_u;
+                    if (w_need_pol[w]) mp->b_skip_pol[static_cast<size_t>(found_u)] = 0;
+                } else {
+                    const int32_t u = n_unique++;
+                    world_to_uniq[w] = u;
+                    uniq_h1[u] = w_h1[w];
+                    uniq_h2[u] = w_h2[w];
+                    mp->b_skip_pol[static_cast<size_t>(u)] = w_need_pol[w] ? 0 : 1;
+                    mp->copy_staging_to_batch(w, u);
                 }
             }
-            if (found_u >= 0) {
-                world_to_uniq[w] = found_u;
-                if (w_need_pol[w]) mp->b_skip_pol[static_cast<size_t>(found_u)] = 0;
-            } else {
-                const int32_t u = n_unique++;
-                world_to_uniq[w] = u;
-                uniq_h1[u] = w_h1[w];
-                uniq_h2[u] = w_h2[w];
-                mp->b_skip_pol[static_cast<size_t>(u)] = w_need_pol[w] ? 0 : 1;
-                mp->copy_staging_to_batch(w, u);
-            }
+            net_h->eval_cache.misses += static_cast<uint64_t>(n_unique);
         }
 
         // Phase 3: Single Compacted INT8 forward_batch on ONLY unique cache-missed public leaves!
@@ -3116,19 +3244,26 @@ STS2_API int32_t e2e_v2_combat_search_mcts(
                 mp->b_cm.data(), mp->b_cand_src.data(), mp->b_cand_dst.data(),
                 mp->b_csem.data(), mp->b_cand_feats.data(),
                 mp->b_is_macro.data(),
-                mp->b_lg.data(), mp->b_vw.data(), nullptr, nullptr,
+                mp->b_lg.data(), mp->b_vw.data(), mp->b_vm.data(), mp->b_vc.data(),
                 mp->batch_scratch, /*use_mt=*/true, nullptr,
                 has_ahp ? mp->b_ahp.data() : nullptr,
                 mp->b_skip_pol.data());
 
-            for (int32_t u = 0; u < n_unique; ++u) {
-                const size_t su = static_cast<size_t>(u);
-                mp->cache_insert(
-                    uniq_h1[u], uniq_h2[u],
-                    mp->b_skip_pol[su] == 0 ? 1 : 0,
-                    mp->b_vw[su],
-                    has_ahp ? mp->b_ahp[su] : 0.5f,
-                    mp->b_lg.data() + su * OBS_MAX_CANDS);
+            {
+                std::lock_guard<std::mutex> clk(net_h->eval_cache.mu);
+                net_h->eval_cache.ensure_scope_unlocked(r->act, r->floor);
+                for (int32_t u = 0; u < n_unique; ++u) {
+                    const size_t su = static_cast<size_t>(u);
+                    net_h->eval_cache.insert_unlocked(
+                        uniq_h1[u], uniq_h2[u],
+                        mp->b_skip_pol[su] == 0 ? 1 : 0,
+                        /*has_extra_vals=*/1,
+                        mp->b_vw[su],
+                        mp->b_vm[su],
+                        mp->b_vc[su],
+                        has_ahp ? mp->b_ahp[su] : 0.5f,
+                        mp->b_lg.data() + su * OBS_MAX_CANDS);
+                }
             }
 
             for (int w = 0; w < n_worlds; ++w) {
