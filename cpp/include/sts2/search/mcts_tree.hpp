@@ -1,7 +1,7 @@
 #pragma once
 #include <vector>
 #include "sts2/search/lethal_solver.hpp"
-#include "sts2/search/turn_frontier.hpp"
+#include "sts2/search/combat_tactics_common.hpp"
 #include "sts2/search/mcts_v4_opt.hpp"
 #include "sts2/search/blunder_audit.hpp"
 #include "sts2/core/thread_pool.hpp"
@@ -852,10 +852,9 @@ struct SearchConfigV3 {
     int32_t boss_base_sims = 0;         // 0 = use max_sims_per_world; e.g. 32 = deep base sims on Boss fights
     int32_t boss_ext_sims = 0;          // 0 = use ext_sims_per_world; e.g. 64 = 4x deep extension on hard Boss turns
 
-    // MCTS v9: 0%-FP Zero-Death Survival Guard, Final-Boss Exact Lethal, Post-Decision Relic/Meta Lethal Upgrader
+    // MCTS v9+: 0%-FP Zero-Death Survival Guard & Final-Boss Exact Lethal
     int32_t use_zero_death = 0;         // 1 = Exact deterministic lethal-incoming survival pruning & prior floor
     int32_t use_final_lethal = 0;       // 1 = Exact 1-turn Final Boss (Floor 46) lethal solver (incl. potions!)
-    int32_t use_lethal_upgrade = 0;     // 1 = Post-decision 0-HP-loss carry-over relic & meta-card lethal upgrader
     int32_t max_eot_depth = 0;          // 0 = unlimited; 1 = Anti-Clairvoyance 1-turn horizon cap (stop expanding at Turn t+1!)
     int32_t boss_max_eot_depth = -1;    // -1 = inherit max_eot_depth; 0 = unlimited on Boss; 1/2 = cap on Boss!
 };
@@ -941,22 +940,6 @@ struct SearchVecEnvV3 {
     std::vector<int32_t> tb_leaf_slot;            // [max_tb_leaves] -> index into tb_slots
     std::vector<int32_t> tb_leaf_cw;              // [max_tb_leaves] -> c * W_beam + w
 
-    // Turn-Frontier + Single-Batch Critic + PlanCache state
-    TurnFrontierConfig tf_cfg;
-    int32_t active_n_tf = 0;
-    std::vector<TurnPlanCacheV3> tf_caches;       // [n_envs]
-    std::vector<TurnFrontierSlotV3> tf_slots;     // [active_n_tf]
-    std::vector<int32_t> tf_leaf_slot;            // [max_tf_leaves] -> index into tf_slots
-    std::vector<int32_t> tf_leaf_cw;              // [max_tf_leaves] -> c * W + w
-    uint64_t stat_tf_calls = 0;
-    uint64_t stat_tf_cache_hits = 0;
-    uint64_t stat_tf_imm_lethal = 0;
-    uint64_t stat_tf_imm_pareto = 0;
-    uint64_t stat_tf_batched_solves = 0;
-    uint64_t stat_tf_choice_solves = 0;
-    uint64_t stat_tf_hp_tb_flips = 0;
-    uint64_t stat_tf_total_leaves = 0;
-
     // Cumulative hybrid planner telemetry
     uint64_t stat_tt_lookups = 0;
     uint64_t stat_tt_hits = 0;
@@ -983,24 +966,6 @@ struct SearchVecEnvV3 {
     uint64_t stat_zd_triggers = 0;
     uint64_t stat_zd_pruned = 0;
     uint64_t stat_final_lethal_hits = 0;
-    uint64_t stat_lethal_upgrade_hits = 0;
-
-    // Strict No-S/L 1-Ply Deterministic Macro Critic Lookahead scratch
-    static constexpr int MAX_MACRO_1PLY_CANDS = 16;
-    struct Macro1PlySlot {
-        int32_t  env_idx = -1;
-        uint8_t  eligible = 0;
-        uint8_t  num_cands = 0;
-        uint8_t  cands[MAX_MACRO_1PLY_CANDS] = {};
-        RunState children[MAX_MACRO_1PLY_CANDS];
-        float    child_vals[MAX_MACRO_1PLY_CANDS] = {};
-    };
-    int32_t active_n_macro = 0;
-    std::vector<Macro1PlySlot> macro_slots;
-    std::vector<int32_t> macro_leaf_slot;
-    std::vector<int32_t> macro_leaf_ci;
-    uint64_t stat_macro_1ply_calls = 0;
-    uint64_t stat_macro_1ply_flips = 0;
     uint64_t stat_dom_pruned_edges = 0;
     uint64_t stat_dom_guard_hits   = 0;
     uint64_t stat_tree_reuse_hits  = 0;
@@ -1058,20 +1023,6 @@ struct SearchVecEnvV3 {
         if (static_cast<int32_t>(tb_leaf_slot.size()) < cap) {
             tb_leaf_slot.resize(static_cast<size_t>(cap));
             tb_leaf_cw.resize(static_cast<size_t>(cap));
-        }
-    }
-
-    void ensure_tf_buffers(int32_t n_tf, int32_t max_leaves) {
-        if (tf_caches.size() < envs.size()) {
-            tf_caches.resize(envs.size());
-        }
-        if (static_cast<int32_t>(tf_slots.size()) < n_tf) {
-            tf_slots.resize(static_cast<size_t>(n_tf));
-        }
-        const int32_t cap = std::max<int32_t>(1, max_leaves);
-        if (static_cast<int32_t>(tf_leaf_slot.size()) < cap) {
-            tf_leaf_slot.resize(static_cast<size_t>(cap));
-            tf_leaf_cw.resize(static_cast<size_t>(cap));
         }
     }
 };

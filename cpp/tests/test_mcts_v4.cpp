@@ -119,8 +119,8 @@ static void test_orichalcum_1defend_pruned() {
     compute_root_pareto_mask_v4(r, mk, ea, pm);
     const int c_et = tf_find_cand(mk, ea, 0);
     const int c_def = tf_find_cand(mk, ea, 1);
-    CHECK(c_et >= 0 && c_def >= 0 && pm.keep[c_def] == 0 && pm.dom_target[c_def] == c_et && pm.unique_cand == c_et,
-          "T1: Orichalcum 1x Defend (5 blk < 6 Ori) pruned -> END_TURN");
+    CHECK(c_et >= 0 && c_def >= 0 && pm.keep[c_def] == 0 && pm.dom_target[c_def] == -1 && pm.unique_cand == c_et,
+          "T1: Orichalcum 1x Defend (5 blk < 6 Ori) pruned with clean renorm (-1) -> unique END_TURN");
 }
 
 static void test_orichalcum_2defend_preserved() {
@@ -165,8 +165,8 @@ static void test_regent_particle_wall_pruned() {
     compute_root_pareto_mask_v4(r, mk, ea, pm);
     const int c_et = tf_find_cand(mk, ea, 0);
     const int c_pw = tf_find_cand(mk, ea, 1);
-    CHECK(c_et >= 0 && c_pw >= 0 && pm.keep[c_pw] == 0 && pm.dom_target[c_pw] == c_et && pm.unique_cand == c_et,
-          "T3a: Regent Particle Wall when over-blocked (pure-det) pruned -> END_TURN");
+    CHECK(c_et >= 0 && c_pw >= 0 && pm.keep[c_pw] == 0 && pm.dom_target[c_pw] == -1 && pm.unique_cand == c_et,
+          "T3a: Regent Particle Wall when over-blocked (pure-det) pruned with clean renorm (-1) -> unique END_TURN");
 
     // Also on mixed hand (with a true draw card!)
     add_hand_card(r, CardId::POMMEL_STRIKE);
@@ -176,8 +176,8 @@ static void test_regent_particle_wall_pruned() {
     compute_root_pareto_mask_v4(r, mk, ea, pm);
     const int c_pw_m = tf_find_cand(mk, ea, 1);
     const int c_et_m = tf_find_cand(mk, ea, 0);
-    CHECK(c_pw_m >= 0 && c_et_m >= 0 && pm.is_pure_det == 0 && pm.keep[c_pw_m] == 0 && pm.dom_target[c_pw_m] == c_et_m,
-          "T3b: Regent Particle Wall when over-blocked (mixed-turn) pruned -> END_TURN");
+    CHECK(c_pw_m >= 0 && c_et_m >= 0 && pm.is_pure_det == 0 && pm.keep[c_pw_m] == 0 && pm.dom_target[c_pw_m] == -1,
+          "T3b: Regent Particle Wall when over-blocked (mixed-turn) pruned with clean renorm (-1)");
 }
 
 static void test_bash_before_strike_pruned() {
@@ -430,30 +430,6 @@ static void test_v9_zero_death_and_lethal_upgrader() {
 
         int32_t la = solve_final_boss_lethal_v9(r, 256);
         CHECK(la == 61 || la == 1, "T11: Final-Boss exact lethal finds Fire Potion + Strike guaranteed run win");
-    }
-
-    // T12: Post-Decision Carry-Over Relic Lethal Upgrade: Pen Nib=8, enemy at 4 HP, hand has 2 Strikes (6 dmg each) + Bash/Defend -> wait:
-    //      Even cleaner: Pen Nib=9 (already primed!), enemy at 5 HP, hand has Strike (6 dmg, WASTES Pen Nib to 0!) AND Zap / neutral skill or
-    //      Pen Nib=8, enemy at 8 HP, hand has 0-cost Anger (6 dmg -> Pen Nib=9!) + Strike (6 dmg -> kills with Pen Nib=0) vs Strike kills alone if enemy HP=5!
-    //      Best clean test: Pen Nib=8, enemy at 10 HP, hand has 0-cost Slice? Or 2 Strikes (6+6=12) vs Heavy Blade (14 dmg):
-    //      Chosen = Heavy Blade (kills in 1 attack -> Pen Nib=9!); wait reverse:
-    //      Pen Nib=7, enemy at 10 HP, hand has Heavy Blade (14 dmg -> kills -> Pen Nib=8, score=80) vs 2 Strikes (6+6=12 -> kills -> Pen Nib=9, score=250!)!
-    {
-        RunState r = make_base_combat(CHAR_IRONCLAD, 10);
-        r.act = 1;
-        r.current_room_type = MPT_MONSTER;
-        r.combat.player.relic_mask |= RF_PEN_NIB;
-        r.combat.player.pen_nib_ctr = 7;
-        r.combat.enemies[0].hp = 8;
-        r.combat.enemies[0].max_hp = 50;
-        r.combat.player.energy = 2;
-        add_hand_card(r, CardId::BASH);            // h=0: 8 dmg -> kills in 1 attack -> pen_nib=8
-        add_hand_card(r, CardId::STRIKE_IRONCLAD); // h=1: 6 dmg
-        add_hand_card(r, CardId::STRIKE_IRONCLAD); // h=2: 6 dmg -> 2 Strikes kill -> pen_nib=9!
-
-        int32_t upg = upgrade_lethal_action_v9(r, 1 + 0 * 6, 256); // Chosen = Bash
-        CHECK(upg == (1 + 1 * 6) || upg == (1 + 2 * 6),
-              "T12: Post-decision lethal upgrader switches Bash (PenNib=8) -> 2x Strike (PenNib=9!) at 0 HP loss");
     }
 }
 

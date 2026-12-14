@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <cstring>
 #include <vector>
-#include "sts2/search/turn_frontier.hpp"
+#include "sts2/search/combat_tactics_common.hpp"
 
 namespace sts2::search {
 
@@ -135,7 +135,7 @@ inline bool action_ends_combat_win_v4(const RunState& r, int32_t env_act) noexce
 
 // Exact check that ALL class-specific mechanics (Fool melody/arrows, Necro Osty, Regent forge/orbit/monologue,
 // Defect orbs/flags, player powers exact values, next_turn_block, hand card flags/costs) are completely unchanged!
-inline bool tf_full_player_state_unchanged_v11(const CombatState& pre, const CombatState& post) noexcept {
+inline bool tf_full_player_state_unchanged_v11(const CombatState& pre, const CombatState& post, CardId played_id = CardId::NONE) noexcept {
     const auto& p0 = pre.player;
     const auto& p1 = post.player;
     if (p1.powers.count != p0.powers.count) return false;
@@ -169,7 +169,9 @@ inline bool tf_full_player_state_unchanged_v11(const CombatState& pre, const Com
             post.enemies[ei].impaled_hit_ctr != pre.enemies[ei].impaled_hit_ctr) return false;
     }
     // Check remaining hand cards did not get upgraded / cost-reduced / buffed
-    if (p1.hand.count > p0.hand.count - 1) return false;
+    // (PARTICLE_WALL returns itself to hand on play, so hand.count stays equal!)
+    const int max_post_hand = (played_id == CardId::PARTICLE_WALL) ? p0.hand.count : (p0.hand.count - 1);
+    if (p1.hand.count > max_post_hand) return false;
     for (int i = 0; i < p1.hand.count; ++i) {
         const auto& c1 = p1.hand.cards[i];
         bool matched = false;
@@ -321,7 +323,7 @@ inline void compute_root_pareto_mask_v4(
         if (nxt.player.energy > root_det.player.energy || nxt.player.stars > root_det.player.stars) continue;
         if (nxt.player.exhaust.count != root_det.player.exhaust.count) continue;
         if (nxt.player.cards_generated_combat != root_det.player.cards_generated_combat) continue;
-        if (!tf_full_player_state_unchanged_v11(root_det, nxt)) continue;
+        if (!tf_full_player_state_unchanged_v11(root_det, nxt, hc.id)) continue;
         if (sum_alive_enemy_hp(nxt) != root_ehp) continue;
         if (!tf_relic_counters_equal(root_det.player, nxt.player)) continue;
         bool enemy_changed = false;
@@ -838,143 +840,6 @@ inline int32_t solve_final_boss_lethal_v9(const RunState& r, int32_t max_exp = 3
     };
     dfs(dfs, root, 0, -1);
     return win_first_act;
-}
-
-// ============================================================================
-// MCTS v9: Post-Decision Zero-HP-Loss Carry-Over Relic & Meta-Card Lethal Upgrader
-//   ONLY runs when the policy/MCTS's ALREADY-CHOSEN action deterministically wins
-//   combat RIGHT NOW (so NEVER prematurely ends a fight the policy wanted to stall!).
-//   Searches for a 0-potion deterministic lethal sequence with:
-//     final_hp >= base_hp  AND  meta_gain >= base_meta
-//     AND strictly better (final_hp, meta_gain, carry_over_relic_score)!
-//   Solves PenNib=9 / Nunchaku=9 / TuningFork=9 / IronClub=3 / GalacticDust=9 /
-//   JossPaper=4 priming & preservation + Thorns/Feed/HandOfGreed optimization (0% FP)!
-// ============================================================================
-inline int32_t upgrade_lethal_action_v9(
-    const RunState& r,
-    int32_t chosen_env_act,
-    int32_t max_exp = 256) noexcept
-{
-    if (r.done || r.phase != PHASE_COMBAT || r.combat.done || r.combat.choice.mode != CHOICE_NONE) return -1;
-    if (tf_is_final_boss(r)) return -1;
-    if (is_combat_potion_action_v4(chosen_env_act) || chosen_env_act <= 0) return -1;
-
-    CombatState root = r.combat;
-    sanitize_combat_for_strict_det(root);
-    const int alive_root = count_targetable_alive_enemies(root);
-    if (alive_root <= 0) return -1;
-
-    CombatState base_end = root;
-    if (!step_action(base_end, chosen_env_act)) return -1;
-    if (!base_end.done || !base_end.won || base_end.player.hp <= 0) return -1;
-    if (step_used_nondet_rng(root, base_end, alive_root)) return -1;
-
-    const uint8_t root_pots = root.player.potions_used_combat;
-    const uint16_t root_lt = root.player.relic_flags & RRF_LIZARD_TAIL_USD;
-    if (base_end.player.potions_used_combat != root_pots) return -1;
-    if ((base_end.player.relic_flags & RRF_LIZARD_TAIL_USD) != root_lt) return -1;
-
-    const int32_t root_mhp = root.player.max_hp;
-    const int32_t root_hunt = root.player.powers.get(PowerId::THE_HUNT_POWER);
-    const int32_t root_fg = root.player.powers.get(PowerId::FORBIDDEN_GRIMOIRE_POWER);
-    const int32_t root_roy = root.player.powers.get(PowerId::ROYALTIES_POWER);
-    const int32_t root_hog = static_cast<int32_t>(root.hand_of_greed_gold);
-    const int32_t root_so = sum_showoff_misc(root);
-    const int32_t root_gp = sum_goopy_amt(root);
-    const bool grimoire_useful = run_has_removable_card(r);
-
-    auto score_end = [&](const CombatState& st, int32_t& out_hp, int32_t& out_meta, int32_t& out_rel) noexcept {
-        out_hp = static_cast<int32_t>(st.player.hp);
-        const int32_t mhp_g = std::max<int32_t>(0, static_cast<int32_t>(st.player.max_hp) - root_mhp);
-        const int32_t hunt_g = std::max<int32_t>(0, static_cast<int32_t>(st.player.powers.get(PowerId::THE_HUNT_POWER)) - root_hunt);
-        const int32_t fg_g = grimoire_useful ? std::max<int32_t>(0, static_cast<int32_t>(st.player.powers.get(PowerId::FORBIDDEN_GRIMOIRE_POWER)) - root_fg) : 0;
-        const int32_t roy_g = std::max<int32_t>(0, static_cast<int32_t>(st.player.powers.get(PowerId::ROYALTIES_POWER)) - root_roy);
-        const int32_t hog_g = std::max<int32_t>(0, static_cast<int32_t>(st.hand_of_greed_gold) - root_hog);
-        const int32_t so_g = std::max<int32_t>(0, sum_showoff_misc(st) - root_so);
-        const int32_t gp_g = std::max<int32_t>(0, sum_goopy_amt(st) - root_gp);
-        out_meta = 3 * mhp_g + 15 * hunt_g + 12 * fg_g + 5 * so_g + ((hog_g + roy_g) / 2) + 4 * gp_g;
-        out_rel = tf_relic_setup_score_cbt(st.player);
-    };
-
-    int32_t base_hp = 0, base_meta = 0, base_rel = 0;
-    score_end(base_end, base_hp, base_meta, base_rel);
-
-    int32_t best_hp = base_hp, best_meta = base_meta, best_rel = base_rel;
-    int32_t best_fa = -1;
-
-    static constexpr int VIS_CAP = 512;
-    static constexpr int VIS_MASK = VIS_CAP - 1;
-    uint64_t vis_keys[VIS_CAP];
-    std::memset(vis_keys, 0, sizeof(vis_keys));
-    auto mark_vis = [&](uint64_t k) noexcept -> bool {
-        if (k == 0) k = 1;
-        uint32_t idx = static_cast<uint32_t>(k) & VIS_MASK;
-        for (int p = 0; p < 16; ++p) {
-            uint32_t sl = (idx + static_cast<uint32_t>(p)) & VIS_MASK;
-            if (vis_keys[sl] == 0) { vis_keys[sl] = k; return true; }
-            if (vis_keys[sl] == k) return false;
-        }
-        return true;
-    };
-
-    int32_t exp_cnt = 0;
-    auto dfs = [&](auto& self, const CombatState& cur, int depth, int32_t fa) -> void {
-        if (exp_cnt >= max_exp || depth >= 5) return;
-        exp_cnt++;
-        const int alive_b = count_targetable_alive_enemies(cur);
-        if (alive_b <= 0) return;
-        for (int h = 0; h < cur.player.hand.count && exp_cnt < max_exp; ++h) {
-            if (!can_play_card_untargeted(cur, h)) continue;
-            bool dup = false;
-            for (int j = 0; j < h; ++j) if (card_canonical_eq(cur.player.hand.cards[j], cur.player.hand.cards[h])) { dup = true; break; }
-            if (dup) continue;
-            const CardInstance& hc = cur.player.hand.cards[h];
-            const TargetType tt = get_combat_card_target(cur, hc, get_card_meta(hc.id));
-            int targets[MAX_ENEMIES];
-            int nt = 0;
-            if (tt == TT_ANY_ENEMY) {
-                for (int t = 0; t < cur.num_enemies && t < MAX_ENEMIES; ++t)
-                    if (cur.enemies[t].alive && !(cur.enemies[t].flags & EF_REVIVING)) targets[nt++] = t;
-            } else {
-                targets[nt++] = 0;
-            }
-            for (int ti = 0; ti < nt && exp_cnt < max_exp; ++ti) {
-                const int32_t ea = 1 + h * 6 + targets[ti];
-                CombatState nxt = cur;
-                if (!step_action(nxt, ea)) continue;
-                if (nxt.round_num != cur.round_num || nxt.player.turn_num != cur.player.turn_num || (nxt.end_turn_flags & 4u)) continue;
-                if (nxt.player.hp <= 0) continue;
-                if (nxt.player.potions_used_combat != root_pots) continue;
-                if ((nxt.player.relic_flags & RRF_LIZARD_TAIL_USD) != root_lt) continue;
-                if (step_used_nondet_rng(cur, nxt, alive_b)) continue;
-                const bool allow_st = (hc.id == CardId::FLAK_CANNON);
-                const bool draw_ok = (cur.player.draw.count <= 1 || nxt.player.cards_drawn_combat == cur.player.cards_drawn_combat) &&
-                                     draw_pile_untouched(cur.player.draw, nxt.player.draw, allow_st);
-                if (nxt.done) {
-                    if (!nxt.won || !draw_ok) continue;
-                    int32_t chp = 0, cmeta = 0, crel = 0;
-                    score_end(nxt, chp, cmeta, crel);
-                    // Strict dominance over baseline chosen lethal: NEVER lose HP or meta!
-                    if (chp >= base_hp && cmeta >= base_meta) {
-                        bool better = (chp > best_hp) ||
-                                      (chp == best_hp && cmeta > best_meta) ||
-                                      (chp == best_hp && cmeta == best_meta && crel > best_rel);
-                        if (better) {
-                            best_hp = chp; best_meta = cmeta; best_rel = crel;
-                            best_fa = (depth == 0) ? ea : fa;
-                        }
-                    }
-                    continue;
-                }
-                if (!draw_ok || nxt.choice.mode != CHOICE_NONE) continue;
-                uint64_t hk = hash_lethal_state(nxt) ^ (static_cast<uint64_t>(tf_relic_setup_score_cbt(nxt.player)) * 0x517cc1b727220a95ULL);
-                if (!mark_vis(hk)) continue;
-                self(self, nxt, depth + 1, (depth == 0) ? ea : fa);
-            }
-        }
-    };
-    dfs(dfs, root, 0, -1);
-    return (best_fa >= 0 && best_fa != chosen_env_act) ? best_fa : -1;
 }
 
 // ============================================================================

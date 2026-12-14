@@ -124,12 +124,6 @@ def load_search_v3_lib(lib_path: str | None = None) -> ctypes.CDLL:
         lib.s3_search_set_boss_budget.argtypes = [vp, i32, i32]
         lib.s3_search_set_boss_budget.restype = None
 
-    if hasattr(lib, "s3_macro_1ply_select"):
-        lib.s3_macro_1ply_select.argtypes = [vp, i32_p, i32, i32] + obs_args
-        lib.s3_macro_1ply_select.restype = i32
-        lib.s3_macro_1ply_choose.argtypes = [vp, i32, f32_p, f32_p, f32, u8_p, i32_p]
-        lib.s3_macro_1ply_choose.restype = None
-
     if hasattr(lib, "s3_search_get_v4_stats"):
         lib.s3_search_get_v4_stats.argtypes = [vp, u64_p]
         lib.s3_search_get_v4_stats.restype = None
@@ -189,9 +183,6 @@ def load_search_v3_lib(lib_path: str | None = None) -> ctypes.CDLL:
     if hasattr(lib, "s3_search_get_v9_stats"):
         lib.s3_search_get_v9_stats.argtypes = [vp, ctypes.POINTER(ctypes.c_uint64)]
         lib.s3_search_get_v9_stats.restype = None
-    if hasattr(lib, "s3_search_post_lethal_upgrade"):
-        lib.s3_search_post_lethal_upgrade.argtypes = [vp, i32_p, i32_p, i32]
-        lib.s3_search_post_lethal_upgrade.restype = i32
     if hasattr(lib, "s3_audit_enable"):
         lib.s3_audit_enable.argtypes = [vp, i32]
         lib.s3_audit_enable.restype = None
@@ -201,23 +192,6 @@ def load_search_v3_lib(lib_path: str | None = None) -> ctypes.CDLL:
     if hasattr(lib, "s3_audit_dump_json"):
         lib.s3_audit_dump_json.argtypes = [vp, ctypes.c_char_p]
         lib.s3_audit_dump_json.restype = i32
-
-    if hasattr(lib, "s3_tf_configure"):
-        lib.s3_tf_configure.argtypes = [
-            vp, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32,
-            f32, f32, f32, f32, f32, f32, f32, f32, i32, i32,
-        ]
-        lib.s3_tf_configure.restype = None
-        lib.s3_tf_get_stats.argtypes = [vp, ctypes.POINTER(ctypes.c_uint64)]
-        lib.s3_tf_get_stats.restype = None
-        lib.s3_tf_check_cache_subset.argtypes = [vp, i32_p, i32, u8_p, i32_p]
-        lib.s3_tf_check_cache_subset.restype = i32
-        lib.s3_tf_select_leaves.argtypes = (
-            [vp, i32_p, i32, f32_p, i32_p, u64, i32, i32] + obs_args + priv_args + [u8_p, f32_p, u8_p]
-        )
-        lib.s3_tf_select_leaves.restype = i32
-        lib.s3_tf_get_actions.argtypes = [vp, i32, f32_p, f32_p, i32_p, f32_p, u8_p]
-        lib.s3_tf_get_actions.restype = None
     return lib
 
 

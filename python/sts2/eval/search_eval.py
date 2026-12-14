@@ -81,12 +81,10 @@ class SearchSpecV3:
     potion_prior_floor: float = 0.0
     boss_base_sims: int = 0
     boss_ext_sims: int = 0
-    macro_1ply_kl: float = 0.0      # >0 enables Strict No-S/L 1-Ply Deterministic Macro Critic Lookahead!
-    use_zero_death: int = 0         # MCTS v9: 0%-FP Exact Zero-Death Lethal-Incoming Survival Guard
-    use_final_lethal: int = 0       # MCTS v9: Exact 1-turn Final-Boss Lethal Solver (incl. potions!)
-    use_lethal_upgrade: int = 0     # MCTS v9: Post-Decision 0-HP-Loss Carry-Over Relic & Meta Lethal Upgrader
-    max_eot_depth: int = 0          # MCTS v10: Anti-Clairvoyance Cross-Turn Horizon Cap (0=unlimited, 1=Turn t+1 leaf)
-    boss_max_eot_depth: int = -1    # MCTS v10: Separate Boss horizon cap (-1=inherit, 0=unlimited, 1/2=cap)
+    use_zero_death: int = 0         # 0%-FP Exact Zero-Death Lethal-Incoming Survival Guard
+    use_final_lethal: int = 0       # Exact 1-turn Final-Boss Lethal Solver (incl. potions!)
+    max_eot_depth: int = 0          # Anti-Clairvoyance Cross-Turn Horizon Cap (0=unlimited, 1=Turn t+1 leaf)
+    boss_max_eot_depth: int = -1    # Separate Boss horizon cap (-1=inherit, 0=unlimited, 1/2=cap)
 
     @property
     def total_sims(self) -> int:
@@ -567,11 +565,10 @@ class SearchEvaluatorV3:
             lib.s3_vec_set_map_dag_v32(vec, 1)
         main_buf = ObsBuffersV3(n_envs, self.dims, self.device, with_priv=False)
         tb_leaf_need = (n_envs * max(2, int(spec.turn_beam_width)) * min(4, max(1, int(spec.n_worlds)))) if (do_search and spec.use_turn_beam) else 1
-        mac_leaf_need = (n_envs * 16) if spec.macro_1ply_kl > 0.0 else 1
-        max_leaf_cap = max(1, n_envs * max(1, spec.n_worlds), tb_leaf_need, mac_leaf_need)
+        max_leaf_cap = max(1, n_envs * max(1, spec.n_worlds), tb_leaf_need)
         leaf_buf = (
             ObsBuffersV3(max_leaf_cap, self.dims, self.device, with_priv=(spec.leaf_priv != 0))
-            if (do_search or spec.macro_1ply_kl > 0.0)
+            if do_search
             else None
         )
 
@@ -624,7 +621,7 @@ class SearchEvaluatorV3:
         if hasattr(lib, "s3_search_set_boss_budget"):
             lib.s3_search_set_boss_budget(vec, int(spec.boss_base_sims), int(spec.boss_ext_sims))
         if hasattr(lib, "s3_search_configure_v9"):
-            lib.s3_search_configure_v9(vec, int(spec.use_zero_death), int(spec.use_final_lethal), int(spec.use_lethal_upgrade))
+            lib.s3_search_configure_v9(vec, int(spec.use_zero_death), int(spec.use_final_lethal), 0)
         if hasattr(lib, "s3_search_set_max_eot_depth"):
             lib.s3_search_set_max_eot_depth(vec, int(spec.max_eot_depth))
         if hasattr(lib, "s3_search_set_boss_max_eot_depth"):
@@ -670,9 +667,6 @@ class SearchEvaluatorV3:
         guard_ov_mask_t = torch.zeros(n_envs, dtype=torch.uint8)
         guard_ov_cands_t = torch.zeros(n_envs, dtype=torch.int32)
         guard_force_s_t = torch.zeros(n_envs, dtype=torch.uint8)
-        mac_ids_t = torch.zeros(n_envs, dtype=torch.int32)
-        mac_app_t = torch.zeros(n_envs, dtype=torch.uint8)
-        mac_cands_t = torch.zeros(n_envs, dtype=torch.int32)
 
         tb_ids_t = torch.zeros(n_envs, dtype=torch.int32)
         tb_greedy_t = torch.zeros(n_envs, dtype=torch.int32)
@@ -682,7 +676,7 @@ class SearchEvaluatorV3:
         tb_flip_t = torch.zeros(n_envs, dtype=torch.uint8)
 
         max_cands = self.dims["max_cands"]
-        if do_search or spec.macro_1ply_kl > 0.0:
+        if do_search:
             root_logits_buf = torch.zeros((n_envs, max_cands), dtype=torch.float32)
             root_vals_buf = torch.zeros((n_envs,), dtype=torch.float32)
             leaf_logits_buf = torch.zeros((max_leaf_cap, max_cands), dtype=torch.float32)
@@ -739,9 +733,6 @@ class SearchEvaluatorV3:
         p_g_ov_m = ctypes.cast(guard_ov_mask_t.data_ptr(), u8_p)
         p_g_ov_c = ctypes.cast(guard_ov_cands_t.data_ptr(), i32_p)
         p_g_fs = ctypes.cast(guard_force_s_t.data_ptr(), u8_p)
-        p_mac_ids = ctypes.cast(mac_ids_t.data_ptr(), i32_p)
-        p_mac_app = ctypes.cast(mac_app_t.data_ptr(), u8_p)
-        p_mac_cands = ctypes.cast(mac_cands_t.data_ptr(), i32_p)
         p_tb_ids = ctypes.cast(tb_ids_t.data_ptr(), i32_p)
         p_tb_greedy = ctypes.cast(tb_greedy_t.data_ptr(), i32_p)
         p_tb_elig = ctypes.cast(tb_elig_t.data_ptr(), u8_p)
@@ -854,39 +845,6 @@ class SearchEvaluatorV3:
                                 w_b1[g_i] = 1
 
                     acts_cpu = greedy_acts_gpu.cpu()
-
-                    # Step A0: Optional Strict No-S/L 1-Ply Deterministic Macro Critic Lookahead (CardReward / Rest / Shop / DeckSel / BossRelic)
-                    if spec.macro_1ply_kl > 0.0 and hasattr(lib, "s3_macro_1ply_select") and leaf_buf is not None:
-                        m_local = np.flatnonzero((is_mac_np != 0) & live_local & (nleg_np > 1))
-                        n_m = int(m_local.size)
-                        if n_m > 0:
-                            assert root_logits_buf is not None and leaf_vals_buf is not None
-                            m_env_ids = active_idx[m_local].astype(np.int32)
-                            mac_ids_t[:n_m].copy_(torch.from_numpy(m_env_ids))
-                            m_bc = int(lib.s3_macro_1ply_select(
-                                vec, p_mac_ids, n_m, int(max_leaf_cap), *leaf_buf.pub_ptrs
-                            ))
-                            if m_bc > 0:
-                                _, m_vals_gpu = self.forward_obs(
-                                    leaf_buf, m_bc, "v_win", 0.0, 0.0, use_priv=False
-                                )
-                                leaf_vals_buf[:m_bc].copy_(m_vals_gpu, non_blocking=False)
-                                m_local_t = torch.from_numpy(m_local).to(self.device)
-                                root_logits_buf[:n_m].copy_(logits_gpu.index_select(0, m_local_t), non_blocking=False)
-                                lib.s3_macro_1ply_choose(
-                                    vec, m_bc,
-                                    ctypes.cast(leaf_vals_buf.data_ptr(), f32_p),
-                                    ctypes.cast(root_logits_buf.data_ptr(), f32_p),
-                                    float(spec.macro_1ply_kl),
-                                    p_mac_app,
-                                    p_mac_cands,
-                                )
-                                total_nn_evals += m_bc
-                                app_np = mac_app_t[:n_m].numpy() != 0
-                                if app_np.any():
-                                    sub = np.flatnonzero(app_np)
-                                    locs = m_local[sub]
-                                    acts_cpu[torch.from_numpy(locs)] = mac_cands_t[:n_m][torch.from_numpy(sub)]
 
                     # Step A: Heal-Preserving Deterministic 1-Turn Exact Lethal Solver pre-pass (Strict No-S/L!)
                     lethal_solved_mask = np.zeros(n_act, dtype=bool)
@@ -1100,11 +1058,8 @@ class SearchEvaluatorV3:
                             search_elapsed_sec += time.perf_counter() - t_s0
 
                     acts_t[:n_act].copy_(acts_cpu)
-                    if spec.use_lethal_upgrade != 0 and hasattr(lib, "s3_search_post_lethal_upgrade"):
-                        lib.s3_search_post_lethal_upgrade(vec, p_env_ids, p_acts, n_act)
-                        acts_cpu.copy_(acts_t[:n_act])
 
-                    # Record micro-play diagnostics for FINAL selected actions (after search + lethal upgrade!)
+                    # Record micro-play diagnostics for FINAL selected actions!
                     acts_np = acts_cpu.numpy()
                     if compact_active:
                         tracker.record_step_batch(main_buf.cpu, acts_np, n_act)

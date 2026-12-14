@@ -2306,7 +2306,6 @@ struct LiveMctsPool {
         scfg.use_auto_chain     = 1;
         scfg.use_zero_death     = 1;
         scfg.use_final_lethal   = 1;
-        scfg.use_lethal_upgrade = 0;
         scfg.relic_scale        = 1.0f;
         apply_profile(prof);
 
@@ -3600,8 +3599,6 @@ STS2_API int32_t e2e_v2_combat_search_mcts(
             if (lc >= 0 && lc < OBS_MAX_CANDS && root_cm[lc]) chosen_act = root_cea[lc];
         }
     }
-
-    // (upgrade_lethal_action_v9 disabled: 24-GPU ablation proved +0/-7 = -1.82% WR regression!)
 
     mp->last_chosen_act = chosen_act;
     if (out_sims_run) *out_sims_run = std::max<int32_t>(1, total_sims);

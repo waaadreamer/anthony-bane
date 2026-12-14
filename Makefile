@@ -27,7 +27,7 @@ PYTHON ?= python3
 
 all: libs
 
-libs: build/libsts2_env.so build/libsts2_search.so build/libsts2_infer.so
+libs: build/libsts2_env.so build/libsts2_search.so build/libsts2_infer.so build/libsts2_mcts_live.so
 
 build/libsts2_env.so: cpp/src/env_c_api.cpp $(HEADERS)
 	@mkdir -p build
@@ -41,7 +41,11 @@ build/libsts2_infer.so: cpp/src/infer_c_api.cpp $(HEADERS)
 	@mkdir -p build
 	$(CXX) $(SO_FLAGS) $< -o $@.tmp && mv -f $@.tmp $@
 
-tests: build/test_sim_audit build/test_env_and_pools build/test_env_unit build/test_search_unit build/test_silent build/test_fool build/test_necrobinder build/test_regent build/test_defect build/test_wiki_audit_fixes build/test_events_v115
+build/libsts2_mcts_live.so: mod/native/src/live_sync_c_api.cpp $(HEADERS)
+	@mkdir -p build
+	$(CXX) $(SO_FLAGS) $< -o $@.tmp && mv -f $@.tmp $@
+
+tests: build/test_sim_audit build/test_env_and_pools build/test_env_unit build/test_search_unit build/test_mcts_v4 build/test_live_mod_mcts build/test_silent build/test_fool build/test_necrobinder build/test_regent build/test_defect build/test_wiki_audit_fixes build/test_events_v115
 
 build/test_sim_audit: cpp/tests/test_sim_audit.cpp $(HEADERS)
 	@mkdir -p build
@@ -59,13 +63,17 @@ build/test_search_unit: cpp/tests/test_search_unit.cpp cpp/src/search_c_api.cpp 
 	@mkdir -p build
 	$(CXX) $(BASE_FLAGS) $< -o $@.tmp && mv -f $@.tmp $@
 
-build/test_turn_frontier: cpp/tests/test_turn_frontier.cpp $(HEADERS)
-	@mkdir -p build
-	$(CXX) $(BASE_FLAGS) $< -o $@.tmp && mv -f $@.tmp $@
-
 build/test_mcts_v4: cpp/tests/test_mcts_v4.cpp $(HEADERS)
 	@mkdir -p build
 	$(CXX) $(BASE_FLAGS) $< -o $@.tmp && mv -f $@.tmp $@
+
+build/test_live_mod_mcts: cpp/tests/test_live_mod_mcts.cpp build/libsts2_mcts_live.so $(HEADERS)
+	@mkdir -p build
+	$(CXX) $(BASE_FLAGS) $< -Lbuild -lsts2_mcts_live -Wl,-rpath,$(CURDIR)/build -o $@.tmp && mv -f $@.tmp $@
+
+build/bench_cpu_int8_mcts: cpp/tests/bench_cpu_int8_mcts.cpp build/libsts2_mcts_live.so $(HEADERS)
+	@mkdir -p build
+	$(CXX) $(BASE_FLAGS) $< -Lbuild -lsts2_mcts_live -Wl,-rpath,$(CURDIR)/build -o $@.tmp && mv -f $@.tmp $@
 
 build/test_silent: cpp/tests/test_silent.cpp $(HEADERS)
 	@mkdir -p build
@@ -100,6 +108,8 @@ test: tests
 	./build/test_env_and_pools
 	./build/test_env_unit
 	./build/test_search_unit
+	./build/test_mcts_v4
+	./build/test_live_mod_mcts
 	./build/test_silent
 	./build/test_fool
 	./build/test_necrobinder
