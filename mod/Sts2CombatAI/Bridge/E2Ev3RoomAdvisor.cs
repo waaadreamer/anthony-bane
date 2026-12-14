@@ -206,7 +206,7 @@ public static unsafe partial class E2Ev3ModAdvisor
         }
     }
 
-    public static void EnsureMctsPool(int numWorlds = 8)
+    public static void EnsureMctsPool(int numWorlds = 12)
     {
         // Exact L4_vwin_noleth hyperparameters: c_puct=1.0 (with MuZero Q-norm), gamma_turn=0.9995 (EndTurn only)
         if (_mctsPool == IntPtr.Zero)
@@ -348,7 +348,7 @@ public static unsafe partial class E2Ev3ModAdvisor
             bool alreadyPending = _mctsHasPending && _mctsPendingFp == combatFp && _mctsPendingSims == mctsSims;
             if (!alreadyActive && !alreadyPending)
             {
-                EnsureMctsPool(8);
+                EnsureMctsPool(12);
                 SyncCombatIntoRun(s, me, cs, _mctsStagePtr);
                 _mctsPendingFp = combatFp;
                 _mctsPendingSims = mctsSims;
@@ -627,7 +627,7 @@ public static unsafe partial class E2Ev3ModAdvisor
                         bool alreadyPending = _mctsHasPending && _mctsPendingFp == combatFp && _mctsPendingSims == mctsSims;
                         if (!alreadyActive && !alreadyPending)
                         {
-                            EnsureMctsPool(8);
+                            EnsureMctsPool(12);
                             SyncCombatIntoRun(s, me, cs, _mctsStagePtr);
                             _mctsPendingFp = combatFp;
                             _mctsPendingSims = mctsSims;

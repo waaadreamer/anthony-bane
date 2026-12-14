@@ -20,7 +20,7 @@ namespace Sts2CombatAI;
 /// - Default concise Top-3 view filtering out <2% noise, with one-click expand to Top-6.
 /// - Draggable header bar (position saved across sessions) + clickable Highlight / MCTS / Expand pills.
 /// - Real-time 60 FPS in-scene highlighting of cards, enemy targets + arrow, map nodes, events, rest, shop.
-/// - Hotkeys: F8 = toggle HUD, F7 = toggle scene highlights, F9 = toggle MCTS (0 vs 64), F10 = refresh.
+/// - Hotkeys: F8 = toggle HUD, F7 = toggle scene highlights, F9 = toggle Think (MCTS On/Off), F10 = refresh.
 /// </summary>
 public sealed class AdvisorOverlay
 {
@@ -65,7 +65,7 @@ public sealed class AdvisorOverlay
     ulong _lastEvalMs;
     bool _visible = true;
     bool _expanded = false;
-    int _mctsSims = 0;
+    int _mctsSims = 16;
     long _lastFingerprint = long.MinValue;
     bool _forceRefresh = true;
 
@@ -188,7 +188,7 @@ public sealed class AdvisorOverlay
         _hlBtn = CreatePillButton("高亮", OnToggleHighlight);
         headerHbox.AddChild(_hlBtn);
 
-        _mctsBtn = CreatePillButton("纯策略", OnToggleMcts);
+        _mctsBtn = CreatePillButton("思考:开", OnToggleMcts);
         headerHbox.AddChild(_mctsBtn);
 
         _expandBtn = CreatePillButton("+全部", OnToggleExpand);
@@ -390,13 +390,7 @@ public sealed class AdvisorOverlay
 
     void OnToggleMcts()
     {
-        _mctsSims = _mctsSims switch
-        {
-            0 => 16,
-            16 => 32,
-            32 => 64,
-            _ => 0,
-        };
+        _mctsSims = _mctsSims > 0 ? 0 : 16;
         _forceRefresh = true;
         _lastPollMs = 0;
         RefreshButtonLabels();
@@ -466,7 +460,7 @@ public sealed class AdvisorOverlay
         if (_hlBtn != null)
             _hlBtn.Text = _highlighter.Enabled ? E2Ev3Loc.T("高亮:开", "HL:On") : E2Ev3Loc.T("高亮:关", "HL:Off");
         if (_mctsBtn != null)
-            _mctsBtn.Text = _mctsSims > 0 ? $"MCTS:8x{_mctsSims}" : E2Ev3Loc.T("纯策略", "Policy");
+            _mctsBtn.Text = _mctsSims > 0 ? E2Ev3Loc.T("思考:开", "Think:On") : E2Ev3Loc.T("思考:关", "Think:Off");
         if (_expandBtn != null)
             _expandBtn.Text = _expanded ? E2Ev3Loc.T("-精简", "-Top3") : E2Ev3Loc.T("+全部", "+All");
 

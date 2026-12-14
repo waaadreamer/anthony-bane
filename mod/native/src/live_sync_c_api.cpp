@@ -2146,13 +2146,13 @@ struct LiveMctsPool {
             scfg.boss_ext_sims       = 64;
             scfg.select_mode         = 5;
         } else {
-            // Profile 0 (Default): Certified Hybrid Champion (`v11_sm7_hybrid_12w_pub`, 3,072-ep: 91.37%, held-out 91.60%!)
+            // Profile 0 (Default): Certified v12.2 Hybrid Champion (768-pair: 92.84%, 12w x 16->24 / Boss 24->48, ~4 ms/dec!)
             scfg.max_eot_depth       = 1;
             scfg.boss_max_eot_depth  = 0;
             scfg.early_stop_min_sims = 8;
             scfg.ext_sims_per_world  = 24;
-            scfg.boss_base_sims      = 32;
-            scfg.boss_ext_sims       = 64;
+            scfg.boss_base_sims      = 24;
+            scfg.boss_ext_sims       = 48;
             scfg.select_mode         = 7;
         }
         for (auto& tr : trees) tr.reuse_valid = 0;
