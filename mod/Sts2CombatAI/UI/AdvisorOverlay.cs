@@ -1311,6 +1311,11 @@ public sealed class AdvisorOverlay
     {
         int totalOpts = Math.Min(MaxRows, res.Options.Count);
         int limit = (_expanded || isRewardsScreen) ? totalOpts : Math.Min(CompactMaxRows, totalOpts);
+        bool waitingForMate = totalOpts > 0 && res.Options[0].EnvActId == -1 && res.Options[0].Card == null &&
+            res.Options[0].MapPoint == null && res.Options[0].EventOption == null && res.Options[0].RestOption == null &&
+            res.Options[0].ShopEntry == null && res.Options[0].Reward == null && res.Options[0].Relic == null &&
+            !res.Options[0].IsSkipOrDone && !res.Options[0].IsReroll && !res.Options[0].IsChestOpen &&
+            res.Options[0].PotionSlot < 0 && res.Options[0].BundleIndex < 0 && res.Options[0].GridX < 0;
 
         for (int i = 0; i < MaxRows; i++)
         {
@@ -1320,25 +1325,46 @@ public sealed class AdvisorOverlay
                 var o = res.Options[i];
                 // In compact mode, hide low-probability (<2%) noise for non-primary rows
                 // (never hide on Rewards screen, and never hide Row 2 when Row 1 is a 2P teammate-first banner!)
-                bool isFirstLocalUnderMateBanner = i == 1 && res.Options[0].EnvActId == -1 && res.Options[0].Card == null;
+                bool isFirstLocalUnderMateBanner = i == 1 && waitingForMate;
                 if (!_expanded && !isRewardsScreen && !isFirstLocalUnderMateBanner && i > 0 && o.Prob > 0f && o.Prob < CompactMinProb)
                 {
                     row.Box.Visible = false;
                     continue;
                 }
                 row.Box.Visible = true;
-                string prefix = i == 0 ? "★ " : $"{i + 1}. ";
+                string prefix = i == 0 ? (waitingForMate ? "" : "★ ") : $"{i + 1}. ";
                 row.TextLbl.Text = prefix + o.Label;
                 row.ProbLbl.Text = o.Prob > 0f ? $"{o.Prob:P0}" : "";
                 row.BarFill.AnchorRight = Math.Clamp(o.Prob, 0f, 1f);
 
-                if (i > 0)
+                if (i == 0)
                 {
-                    bool isLow = o.Prob > 0f && o.Prob < 0.08f;
+                    if (waitingForMate)
+                    {
+                        // Distinct cool cyan waiting banner so player immediately knows to WAIT for teammate!
+                        row.Style.BgColor = new Color(0.06f, 0.16f, 0.26f, 0.78f);
+                        row.Style.BorderColor = new Color(0.35f, 0.80f, 1.0f, 0.90f);
+                        row.TextLbl.AddThemeColorOverride("font_color", new Color(0.76f, 0.94f, 1.0f));
+                        row.ProbLbl.AddThemeColorOverride("font_color", new Color(0.55f, 0.86f, 1.0f));
+                        row.BarFill.Color = new Color(0.35f, 0.80f, 1.0f, 0.78f);
+                    }
+                    else
+                    {
+                        // Bright golden action banner when it is YOUR turn to act!
+                        row.Style.BgColor = new Color(0.24f, 0.19f, 0.06f, 0.65f);
+                        row.Style.BorderColor = new Color(1.0f, 0.84f, 0.30f, 0.85f);
+                        row.TextLbl.AddThemeColorOverride("font_color", new Color(1.0f, 0.94f, 0.62f));
+                        row.ProbLbl.AddThemeColorOverride("font_color", new Color(1.0f, 0.86f, 0.35f));
+                        row.BarFill.Color = new Color(1.0f, 0.82f, 0.28f, 0.92f);
+                    }
+                }
+                else
+                {
+                    bool isDim = waitingForMate || (o.Prob > 0f && o.Prob < 0.08f);
                     row.TextLbl.AddThemeColorOverride("font_color",
-                        isLow ? new Color(0.62f, 0.67f, 0.74f) : new Color(0.88f, 0.93f, 0.98f));
+                        isDim ? new Color(0.58f, 0.64f, 0.72f) : new Color(0.88f, 0.93f, 0.98f));
                     row.ProbLbl.AddThemeColorOverride("font_color",
-                        isLow ? new Color(0.54f, 0.60f, 0.68f) : new Color(0.60f, 0.85f, 0.98f));
+                        isDim ? new Color(0.50f, 0.56f, 0.64f) : new Color(0.60f, 0.85f, 0.98f));
                 }
             }
             else

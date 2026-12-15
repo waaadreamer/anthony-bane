@@ -314,33 +314,23 @@ public sealed class SceneHighlighter
         var combatRoom = NCombatRoom.Instance ?? NEventRoom.Instance?.EmbeddedCombatRoom;
         if (combatRoom != null && topOverlay == null && !_cachedPlayerTurn) return;
 
-        // Skip non-actionable 2P teammate banners at Options[0] so the local player STILL gets their own card/target highlighted!
+        // 2P Turn-Order Discipline: when Options[0] is a non-actionable "wait for teammate first" banner,
+        // NEVER highlight the waiting player's own cards, potions, targets, or End Turn button!
+        // Only the player whose turn it is to act gets in-scene golden highlights & target arrows.
         static bool IsMateBannerOnly(RankedOption o) =>
             o.EnvActId == -1 && o.Card == null && o.MapPoint == null && o.EventOption == null &&
             o.RestOption == null && o.ShopEntry == null && o.Reward == null && o.Relic == null &&
             !o.IsSkipOrDone && !o.IsReroll && !o.IsChestOpen && o.PotionSlot < 0 && o.BundleIndex < 0 && o.GridX < 0;
 
-        int primaryIdx = 0;
-        while (primaryIdx < _cachedRes.Options.Count && IsMateBannerOnly(_cachedRes.Options[primaryIdx]))
-            primaryIdx++;
-        if (primaryIdx >= _cachedRes.Options.Count) return;
+        if (IsMateBannerOnly(_cachedRes.Options[0]))
+            return;
 
-        bool waitingAfterMate = primaryIdx > 0;
-        var opt1 = _cachedRes.Options[primaryIdx];
+        var opt1 = _cachedRes.Options[0];
         if (ResolveOptionNode(opt1, topOverlay, hand, combatRoom, out var pCtrl, out float pPad, out string? customBadge))
         {
             _primary.TrackedControl = pCtrl;
             _primary.Pad = pPad;
-            if (waitingAfterMate)
-            {
-                _primary.BadgeText = (opt1.EnvActId == 0 && opt1.IsSkipOrDone)
-                    ? E2Ev3Loc.T("⏳ 等队友后结束", "⏳ End After Mate")
-                    : E2Ev3Loc.T($"⏳ 你的待出 ({opt1.Prob:P0})", $"⏳ Your Next ({opt1.Prob:P0})");
-            }
-            else
-            {
-                _primary.BadgeText = customBadge ?? FormatPrimaryBadge(opt1);
-            }
+            _primary.BadgeText = customBadge ?? FormatPrimaryBadge(opt1);
         }
 
         if (opt1.Target != null && combatRoom != null && topOverlay == null)
@@ -354,10 +344,9 @@ public sealed class SceneHighlighter
         }
 
         // Show subtle #2 runner-up highlight only when it's a genuinely close alternative (>= 18%) on a distinct node
-        int secondIdx = primaryIdx + 1;
-        if (secondIdx < _cachedRes.Options.Count && !IsMateBannerOnly(_cachedRes.Options[secondIdx]) && _cachedRes.Options[secondIdx].Prob >= 0.18f)
+        if (_cachedRes.Options.Count > 1 && !IsMateBannerOnly(_cachedRes.Options[1]) && _cachedRes.Options[1].Prob >= 0.18f)
         {
-            var opt2 = _cachedRes.Options[secondIdx];
+            var opt2 = _cachedRes.Options[1];
             if (ResolveOptionNode(opt2, topOverlay, hand, combatRoom, out var sCtrl, out float sPad, out _))
             {
                 if (sCtrl != null && !ReferenceEquals(sCtrl, _primary.TrackedControl))

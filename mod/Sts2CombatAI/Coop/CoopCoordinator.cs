@@ -354,21 +354,26 @@ public static class CoopCoordinator
         string mateName = CharShortName(rs, mateSlot);
 
         bool anyStale = false;
-        RankedOption ToMyRanked(CoopOptionSnap o)
+        RankedOption ToMyRanked(CoopOptionSnap o, bool isPrimaryActNow, bool isWaitingPreview)
         {
             string cleanLabel = FormatLocalizedCombatAction(
                 rs, liveEnemies, o.TargetSlot, o.ActionKind, o.HandIndex, o.CardId, o.TargetIndex, o.LocalActionId, o.DisplayLabel,
                 out var cRef, out var tRef, out int pSlot, out bool isEndTurn, out bool stale);
             if (stale) anyStale = true;
+            string prefix = isWaitingPreview
+                ? E2Ev3Loc.T("待命 · 随后可出: ", "Standby · Next: ")
+                : isPrimaryActNow
+                    ? E2Ev3Loc.T($"▶ 轮到你({myName}): ", $"▶ YOUR TURN({myName}): ")
+                    : E2Ev3Loc.T($"[你·{myName}] ", $"[YOU·{myName}] ");
             return new RankedOption(
-                E2Ev3Loc.T($"[你·{myName}] ", $"[YOU·{myName}] ") + cleanLabel,
+                prefix + cleanLabel,
                 o.ActionProb,
                 o.ActionProb,
-                Card: cRef,
-                Target: tRef,
-                EnvActId: o.LocalActionId,
-                IsSkipOrDone: isEndTurn,
-                PotionSlot: pSlot);
+                Card: isWaitingPreview ? null : cRef,
+                Target: isWaitingPreview ? null : tRef,
+                EnvActId: isWaitingPreview ? -1 : o.LocalActionId,
+                IsSkipOrDone: !isWaitingPreview && isEndTurn,
+                PotionSlot: isWaitingPreview ? -1 : pSlot);
         }
 
         RankedOption ToMateBanner(CoopOptionSnap o, bool actFirst)
@@ -378,8 +383,8 @@ public static class CoopCoordinator
                 out _, out _, out _, out _, out bool stale);
             if (stale) anyStale = true;
             string prefix = actFirst
-                ? E2Ev3Loc.T($"⏳ 队友({mateName})先出: ", $"⏳ {mateName} FIRST: ")
-                : E2Ev3Loc.T($"队友({mateName})建议: ", $"{mateName} next: ");
+                ? E2Ev3Loc.T($"⏳ 等队友({mateName})先出: ", $"⏳ WAIT FOR {mateName}: ")
+                : E2Ev3Loc.T($"队友({mateName})随后: ", $"{mateName} next: ");
             return new RankedOption(
                 prefix + cleanLabel,
                 o.ActionProb,
@@ -430,11 +435,11 @@ public static class CoopCoordinator
                 };
             opts.Add(ToMateBanner(mateTop, actFirst: true));
 
-            // Rows 2..4: Strictly YOUR own top options so you can plan your follow-up cleanly
+            // Rows 2..3: Dimmed standby preview of your likely follow-up (NO in-scene highlight while waiting!)
             if (myPool != null)
             {
-                for (int i = 0; i < Math.Min(3, myPool.Length); i++)
-                    opts.Add(ToMyRanked(myPool[i]));
+                for (int i = 0; i < Math.Min(2, myPool.Length); i++)
+                    opts.Add(ToMyRanked(myPool[i], isPrimaryActNow: false, isWaitingPreview: true));
             }
         }
         else
@@ -443,7 +448,7 @@ public static class CoopCoordinator
             if (myPool != null && myPool.Length > 0)
             {
                 for (int i = 0; i < Math.Min(3, myPool.Length); i++)
-                    opts.Add(ToMyRanked(myPool[i]));
+                    opts.Add(ToMyRanked(myPool[i], isPrimaryActNow: i == 0, isWaitingPreview: false));
             }
             else
             {
@@ -457,7 +462,7 @@ public static class CoopCoordinator
                     LocalActionId = dec.LocalActionId,
                     ActionProb = dec.ActionProb,
                     DisplayLabel = dec.DisplayLabel,
-                }));
+                }, isPrimaryActNow: true, isWaitingPreview: false));
             }
 
             // Row 4: Show teammate's top recommended action so BOTH players see each other's plan clearly!

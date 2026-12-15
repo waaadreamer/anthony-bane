@@ -501,7 +501,7 @@ public static unsafe partial class E2Ev3ModAdvisor
         EventModel? localEvChk = null;
         if (s.CurrentRoom is EventRoom evChk0)
         {
-            try { localEvChk = RunManager.Instance?.EventSynchronizer?.GetLocalEvent(); } catch { }
+            try { localEvChk = RunManager.Instance?.EventSynchronizer?.GetEventForPlayer(me) ?? RunManager.Instance?.EventSynchronizer?.GetLocalEvent(); } catch { }
             localEvChk ??= evChk0.LocalMutableEvent;
         }
         bool waitingOnLocalAncient = s.CurrentRoom is EventRoom evChk && !evChk.IsPreFinished &&
@@ -557,13 +557,13 @@ public static unsafe partial class E2Ev3ModAdvisor
         if (s.CurrentRoom is EventRoom evRmFake)
         {
             EventModel? localEv = null;
-            try { localEv = RunManager.Instance?.EventSynchronizer?.GetLocalEvent(); } catch { }
+            try { localEv = RunManager.Instance?.EventSynchronizer?.GetEventForPlayer(me) ?? RunManager.Instance?.EventSynchronizer?.GetLocalEvent(); } catch { }
             localEv ??= evRmFake.LocalMutableEvent;
             if (localEv is FakeMerchant || evRmFake.CanonicalEvent is FakeMerchant)
             {
                 var fmObj = localEv as FakeMerchant;
                 bool startedFight = fmObj?.StartedFight == true;
-                var fInv = fmObj?.Inventory ?? RunManager.Instance?.MerchantSynchronizer?.GetLocalInventory();
+                var fInv = fmObj?.Inventory ?? RunManager.Instance?.MerchantSynchronizer?.GetInventoryFor(me) ?? RunManager.Instance?.MerchantSynchronizer?.GetLocalInventory();
                 if (!startedFight && fInv != null)
                     return EvaluateFakeShop(s, me, fInv);
                 if (!startedFight)
@@ -1069,7 +1069,8 @@ public static unsafe partial class E2Ev3ModAdvisor
         LiveRunSyncState r = default;
         FillRunBase(s, me, ref r, 4);
         var actLabels = new Dictionary<int, (string label, CardModel? card, MerchantEntry? entry)>();
-        var inv = RunManager.Instance.MerchantSynchronizer?.GetLocalInventory();
+        var inv = RunManager.Instance.MerchantSynchronizer?.GetInventoryFor(me)
+            ?? RunManager.Instance.MerchantSynchronizer?.GetLocalInventory();
         int clsSlot = 0, clessSlot = 5, relSlot = 0, potSlot = 0;
 
         if (inv != null)
@@ -1216,6 +1217,7 @@ public static unsafe partial class E2Ev3ModAdvisor
         var actLabels = new Dictionary<int, (string label, RestSiteOption? opt)>();
         // RestSiteRoom.EnterInternal populates RestSiteRoom.Options BEFORE NRestSiteRoom.Instance finishes async preload!
         var opts = optionsOverride
+            ?? RunManager.Instance?.RestSiteSynchronizer?.GetOptionsForPlayer(me)
             ?? (s.CurrentRoom as RestSiteRoom)?.Options
             ?? NRestSiteRoom.Instance?.Options;
         bool proceedEnabled = hasLeaveOverride || (NRestSiteRoom.Instance?.ProceedButton?.IsEnabled == true);
@@ -1291,7 +1293,7 @@ public static unsafe partial class E2Ev3ModAdvisor
         // Only fall back to Host's local event when evaluating Host itself (never leak Host's Neow/Event options to Guest!)
         if (localEv == null && (s.Players.Count <= 1 || MegaCrit.Sts2.Core.Context.LocalContext.IsMe(me)))
         {
-            try { localEv = RunManager.Instance?.EventSynchronizer?.GetLocalEvent(); } catch { }
+            try { localEv = RunManager.Instance?.EventSynchronizer?.GetEventForPlayer(me) ?? RunManager.Instance?.EventSynchronizer?.GetLocalEvent(); } catch { }
             localEv ??= evRoom.LocalMutableEvent;
         }
         bool isAncient = (localEv ?? evRoom.CanonicalEvent) is AncientEventModel;
