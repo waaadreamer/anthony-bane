@@ -13,10 +13,12 @@ public sealed class CoopConfig
 {
     public bool Enabled { get; set; } = true;
     public string Role { get; set; } = "auto";
+    public string Transport { get; set; } = "sts2";        // "sts2" (native STS2 Steam P2P/ENet, zero IP/firewall), "tcp", or "both"
     public string HostAddress { get; set; } = "127.0.0.1";
     public int Port { get; set; } = 28765;
     public string InferenceHost { get; set; } = "127.0.0.1";
     public int InferencePort { get; set; } = 28766;
+    public string InferenceBackend { get; set; } = "auto"; // "auto" (prefer native C++ INT8), "native", or "tcp"
     public int PollIntervalMs { get; set; } = 120;
 
     public static CoopConfig Load(string modDir)
@@ -61,10 +63,26 @@ public static class CoopJson
     };
 }
 
+public sealed class CoopGuestOfferSnap
+{
+    public int Index { get; set; }
+    public string Kind { get; set; } = "";       // "card", "relic", "potion", "gold", "card_reward", "remove_card", "rest", "shop_card", "shop_relic", "shop_potion", "shop_remove", "open_chest", "proceed"
+    public string EntryKey { get; set; } = "";   // e.g. "POMMEL_STRIKE", "VAJRA", "HEAL", "SMITH"
+    public int Id { get; set; }                  // E2Ev3Ids mapped card/relic/potion id
+    public bool Upgraded { get; set; }
+    public int EnchantId { get; set; }
+    public int EnchantAmt { get; set; }
+    public int Rarity { get; set; }
+    public bool Colorless { get; set; }
+    public bool OnSale { get; set; }
+    public int Price { get; set; }
+    public string Label { get; set; } = "";
+}
+
 /// <summary>
-/// ~100B heartbeat / UI-state message sent from Guest MOD -> Host MOD Server.
-/// Because STS2 multiplayer runs deterministic lockstep, Host already holds ~99% of Guest's
-/// combat/deck/relic/potion/HP/gold state in memory; Guest only reports local UI focus &amp; modal prompts.
+/// Lightweight UI/screen state message sent from Guest MOD -> Host MOD Server (over STS2 P2P).
+/// Zero neural network on Guest: Host combines lockstep Guest Player memory + this screen snapshot
+/// to compute BOTH 2P combat AND full non-combat macro/modal advice (Neow/Events/Map/Rewards/Shop/Rest/Cards)!
 /// </summary>
 public sealed class CoopGuestInfoMsg
 {
@@ -72,10 +90,17 @@ public sealed class CoopGuestInfoMsg
     public ulong PlayerNetId { get; set; }
     public long StateSeq { get; set; }
     public string Phase { get; set; } = "unknown";
+    public string ScreenKind { get; set; } = "none"; // "combat","map","event","rest","shop","treasure","rewards","card_reward","relic_choice","deck_select","hand_select"
     public string? ModalMethod { get; set; }
     public string? ModalPromptKey { get; set; }
     public bool ModalCancelable { get; set; }
     public int[]? ModalCardIds { get; set; }
+    public bool CanSkip { get; set; }
+    public bool CanReroll { get; set; }
+    public bool HasProceed { get; set; }
+    public int DeckSelectPurpose { get; set; } = -1;
+    public int RemainingPicks { get; set; } = 1;
+    public CoopGuestOfferSnap[]? Offers { get; set; }
     public bool ReadyForCommand { get; set; } = true;
 }
 
@@ -88,6 +113,12 @@ public sealed class CoopOptionSnap
     public int HandIndex { get; set; } = -1;
     public int TargetIndex { get; set; } = -1;
     public int OptionIndex { get; set; } = -1;
+    public int MapCol { get; set; } = -1;
+    public int MapRow { get; set; } = -1;
+    public bool IsSkipOrDone { get; set; }
+    public bool IsReroll { get; set; }
+    public bool IsChestOpen { get; set; }
+    public int PotionSlot { get; set; } = -1;
     public float ActionProb { get; set; }
     public string DisplayLabel { get; set; } = "";
 }

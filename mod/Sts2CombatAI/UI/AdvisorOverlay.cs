@@ -961,7 +961,12 @@ public sealed class AdvisorOverlay
                 : null;
             bool isPlay2p = rs2p != null && me2p != null && IsCombatPlayPhase(rs2p, me2p);
 
-            AdviceResult? coopRes = (rs2p != null && me2p != null && inCombat2p && topOv2p == null)
+            var latestDec2p = Coop.CoopCoordinator.GetLatestDecision();
+            bool isGuestMacro2p = !Coop.CoopCoordinator.IsHostRole &&
+                latestDec2p?.Phase != null &&
+                latestDec2p.Phase.StartsWith("guest_macro:", StringComparison.Ordinal);
+
+            AdviceResult? coopRes = (rs2p != null && me2p != null && (isGuestMacro2p || (inCombat2p && topOv2p == null)))
                 ? Coop.CoopCoordinator.BuildLocalAdviceResult(rs2p, me2p, cs2p)
                 : null;
 
@@ -970,9 +975,8 @@ public sealed class AdvisorOverlay
                 if (_winChart.RootControl != null && GodotObject.IsInstanceValid(_winChart.RootControl))
                     _winChart.RootControl.Visible = true;
                 if (rs2p != null && me2p != null) _winChart.Record(rs2p, me2p, coopRes);
-                RenderOptionRows(coopRes, isRewardsScreen: false);
-                var dec = Coop.CoopCoordinator.GetLatestDecision();
-                if (dec != null && dec.TargetSlot == Coop.CoopCoordinator.LocalSlot)
+                RenderOptionRows(coopRes, isRewardsScreen: topOv2p is MegaCrit.Sts2.Core.Nodes.Screens.NRewardsScreen);
+                if (isGuestMacro2p || (latestDec2p != null && latestDec2p.TargetSlot == Coop.CoopCoordinator.LocalSlot))
                     _highlighter.UpdateTargets(coopRes, topOv2p, hand2p, isPlay2p);
                 else
                     _highlighter.Clear();

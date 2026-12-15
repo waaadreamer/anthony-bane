@@ -9,7 +9,9 @@
 #include "sts2/core/state.hpp"
 #include "sts2/sim/run_engine.hpp"
 #include "sts2/obs/obs_encoder.hpp"
+#include "sts2/obs/coop_live_snap.hpp"
 #include "sts2/infer/net_infer.hpp"
+#include "sts2/infer/coop_net_infer.hpp"
 #include "sts2/search/mcts_tree.hpp"
 #include "sts2/search/mcts_v4_opt.hpp"
 
@@ -3642,5 +3644,243 @@ STS2_API int32_t e2e_v2_combat_search_mcts(
 STS2_API int32_t e2e_v2_lockstep_combat_step(RunState*, int32_t, int32_t*, int32_t*, int32_t*, int32_t*, int32_t*, int32_t*, int32_t*, int32_t*, int32_t*, int32_t*, int32_t*) { return 0; }
 STS2_API void e2e_v2_sim_rollout_combat(const RunState*, NativeCombatNetHandle*, int32_t, uint64_t, float*, float*, float*, float*, float*) {}
 STS2_API int32_t e2e_v2_sim_replay_combat_exact(const RunState*, NativeCombatNetHandle*, uint64_t, int32_t*, int32_t*) { return 0; }
+
+// ============================================================================
+// Native C++20 INT8 STSN-2P (Version 27) Inference API (Zero Python / Zero GPU!)
+// ============================================================================
+struct CoopEvalCacheEntry {
+    uint64_t h1 = 0;
+    uint64_t h2 = 0;
+    uint8_t  valid = 0;
+    int32_t  num_cands = 0;
+    int32_t  joint_ids[COOP_MAX_CANDS] = {};
+    float    logits[COOP_MAX_CANDS] = {};
+    float    v_win = 0.5f;
+    float    v_mile = 0.0f;
+    float    v_combat = 0.0f;
+    float    aux_hp0 = 0.5f;
+    float    aux_hp1 = 0.5f;
+};
+
+struct CoopNativeNetHandle {
+    E2Ev4CoopNet net;
+    E2Ev4CoopNetScratch scratch;
+    std::mutex eval_mtx;
+    static constexpr size_t CACHE_SIZE = 256;
+    static constexpr size_t CACHE_MASK = CACHE_SIZE - 1;
+    CoopEvalCacheEntry cache[CACHE_SIZE];
+
+    // Pre-allocated single-eval observation buffers (zero heap churn during live polling!)
+    float   globals_2p[2 * OBS_GLOBAL_F];
+    float   relic_bits_2p[2 * OBS_RELIC_BITS];
+    float   player_2p_ctx[2 * COOP_PLAYER_CTX_F];
+    float   shared_2p_ctx[COOP_SHARED_CTX_F];
+    int32_t act_types[COOP_MAX_ACTIVE];
+    int32_t act_eids[COOP_MAX_ACTIVE];
+    float   act_feats[COOP_MAX_ACTIVE * OBS_TOKEN_F];
+    uint8_t act_owners[COOP_MAX_ACTIVE];
+    int32_t deck_eids_2p[2 * OBS_MAX_DECK_BAG];
+    uint8_t deck_counts_2p[2 * OBS_MAX_DECK_BAG * 3];
+    uint8_t deck_meta_2p[2 * OBS_MAX_DECK_BAG * 2];
+    int32_t relic_eids_2p[2 * OBS_MAX_RELIC_BAG];
+    int16_t p_pwr_ids_2p[2 * OBS_MAX_POWERS];
+    int16_t p_pwr_amts_2p[2 * OBS_MAX_POWERS];
+    uint8_t e_pwr_tok[OBS_MAX_ENEMIES];
+    int16_t e_pwr_ids[OBS_MAX_ENEMIES * OBS_MAX_POWERS];
+    int16_t e_pwr_amts[OBS_MAX_ENEMIES * OBS_MAX_POWERS];
+    uint8_t cand_mask[COOP_MAX_CANDS];
+    int16_t cand_src_tok[COOP_MAX_CANDS];
+    int16_t cand_dst_tok[COOP_MAX_CANDS];
+    int16_t cand_sem_type[COOP_MAX_CANDS];
+    float   cand_feats[COOP_MAX_CANDS * COOP_CAND_F];
+    int32_t cand_env_act_id[COOP_MAX_CANDS];
+    uint8_t cand_owners[COOP_MAX_CANDS];
+    uint8_t is_macro[1];
+    float   raw_logits[COOP_MAX_CANDS];
+};
+
+STS2_API void coop_live_snap_sizes(int32_t* out_player_sz, int32_t* out_enemy_sz, int32_t* out_combat_sz) {
+    if (out_player_sz) *out_player_sz = static_cast<int32_t>(sizeof(LiveCoopPlayerSnap));
+    if (out_enemy_sz)  *out_enemy_sz  = static_cast<int32_t>(sizeof(LiveCoopEnemySnap));
+    if (out_combat_sz) *out_combat_sz = static_cast<int32_t>(sizeof(LiveCoopCombatSnap));
+}
+
+STS2_API CoopNativeNetHandle* coop_net_load(const char* bin_path, int32_t use_int8) {
+    if (!bin_path) return nullptr;
+    auto* h = new CoopNativeNetHandle();
+    if (!h->net.load_from_file(bin_path, use_int8 != 0)) {
+        delete h;
+        return nullptr;
+    }
+    return h;
+}
+
+STS2_API void coop_net_destroy(CoopNativeNetHandle* h) {
+    delete h;
+}
+
+STS2_API int32_t coop_net_version(const CoopNativeNetHandle* h) {
+    return (h && h->net.loaded) ? h->net.cfg.version : 0;
+}
+
+STS2_API void coop_net_predict_batch(
+    CoopNativeNetHandle* h,
+    int32_t B,
+    const float* globals_2p,
+    const float* relic_bits_2p,
+    const float* player_2p_ctx,
+    const float* shared_2p_ctx,
+    const int32_t* act_types,
+    const int32_t* act_eids,
+    const float* act_feats,
+    const uint8_t* act_owners,
+    const int32_t* deck_eids_2p,
+    const uint8_t* deck_counts_2p,
+    const uint8_t* deck_meta_2p,
+    const int32_t* relic_eids_2p,
+    const int16_t* p_pwr_ids_2p,
+    const int16_t* p_pwr_amts_2p,
+    const uint8_t* e_pwr_tok,
+    const int16_t* e_pwr_ids,
+    const int16_t* e_pwr_amts,
+    const uint8_t* cand_mask,
+    const int16_t* cand_src_tok,
+    const int16_t* cand_dst_tok,
+    const int16_t* cand_sem_type,
+    const float* cand_feats,
+    const uint8_t* cand_owners,
+    const uint8_t* is_macro,
+    float* out_logits,
+    float* out_v_win,
+    float* out_v_mile,
+    float* out_v_combat,
+    float* out_aux_hp0,
+    float* out_aux_hp1,
+    int32_t use_mt)
+{
+    if (!h || !h->net.loaded || B <= 0) return;
+    std::lock_guard<std::mutex> lk(h->eval_mtx);
+    h->net.forward_batch(
+        B,
+        globals_2p, relic_bits_2p, player_2p_ctx, shared_2p_ctx,
+        act_types, act_eids, act_feats, act_owners,
+        deck_eids_2p, deck_counts_2p, deck_meta_2p, relic_eids_2p,
+        p_pwr_ids_2p, p_pwr_amts_2p, e_pwr_tok, e_pwr_ids, e_pwr_amts,
+        cand_mask, cand_src_tok, cand_dst_tok, cand_sem_type, cand_feats, cand_owners,
+        is_macro,
+        out_logits, out_v_win, out_v_mile, out_v_combat,
+        h->scratch, use_mt != 0,
+        out_aux_hp0, out_aux_hp1);
+}
+
+STS2_API int32_t coop_net_eval_live_combat(
+    CoopNativeNetHandle* h,
+    const LiveCoopCombatSnap* snap,
+    int32_t* out_num_cands,
+    int32_t* out_cand_joint_ids,
+    float* out_cand_logits,
+    float* out_v_win,
+    float* out_v_mile,
+    float* out_v_combat,
+    float* out_aux_hp0,
+    float* out_aux_hp1,
+    int32_t use_mt)
+{
+    if (!h || !h->net.loaded || !snap || !out_num_cands || !out_cand_joint_ids || !out_cand_logits) return 0;
+    std::lock_guard<std::mutex> lk(h->eval_mtx);
+
+    CoopRunState cr{};
+    build_coop_run_state_from_live_snap(*snap, cr);
+    encode_coop_obs(
+        cr,
+        h->globals_2p, h->relic_bits_2p, h->player_2p_ctx, h->shared_2p_ctx,
+        h->act_types, h->act_eids, h->act_feats, h->act_owners,
+        h->deck_eids_2p, h->deck_counts_2p, h->deck_meta_2p, h->relic_eids_2p,
+        h->p_pwr_ids_2p, h->p_pwr_amts_2p, h->e_pwr_tok, h->e_pwr_ids, h->e_pwr_amts,
+        h->cand_mask, h->cand_src_tok, h->cand_dst_tok, h->cand_sem_type,
+        h->cand_feats, h->cand_env_act_id, h->cand_owners, h->is_macro,
+        nullptr, nullptr, nullptr, nullptr);
+
+    // 128-bit hash of the exact encoded 2P observation so unchanged live polling frames return in <0.05ms!
+    uint64_t h1 = 0xCBF29CE484222325ULL;
+    uint64_t h2 = 0x9E3779B97F4A7C15ULL;
+    hash_obs_bytes_128(h->globals_2p, sizeof(h->globals_2p), h1, h2);
+    hash_obs_bytes_128(h->relic_bits_2p, sizeof(h->relic_bits_2p), h1, h2);
+    hash_obs_bytes_128(h->player_2p_ctx, sizeof(h->player_2p_ctx), h1, h2);
+    hash_obs_bytes_128(h->shared_2p_ctx, sizeof(h->shared_2p_ctx), h1, h2);
+    hash_obs_bytes_128(h->act_types, sizeof(h->act_types), h1, h2);
+    hash_obs_bytes_128(h->act_eids, sizeof(h->act_eids), h1, h2);
+    hash_obs_bytes_128(h->act_feats, sizeof(h->act_feats), h1, h2);
+    hash_obs_bytes_128(h->act_owners, sizeof(h->act_owners), h1, h2);
+    hash_obs_bytes_128(h->deck_eids_2p, sizeof(h->deck_eids_2p), h1, h2);
+    hash_obs_bytes_128(h->deck_counts_2p, sizeof(h->deck_counts_2p), h1, h2);
+    hash_obs_bytes_128(h->deck_meta_2p, sizeof(h->deck_meta_2p), h1, h2);
+    hash_obs_bytes_128(h->relic_eids_2p, sizeof(h->relic_eids_2p), h1, h2);
+    hash_obs_bytes_128(h->p_pwr_ids_2p, sizeof(h->p_pwr_ids_2p), h1, h2);
+    hash_obs_bytes_128(h->p_pwr_amts_2p, sizeof(h->p_pwr_amts_2p), h1, h2);
+    hash_obs_bytes_128(h->e_pwr_tok, sizeof(h->e_pwr_tok), h1, h2);
+    hash_obs_bytes_128(h->e_pwr_ids, sizeof(h->e_pwr_ids), h1, h2);
+    hash_obs_bytes_128(h->e_pwr_amts, sizeof(h->e_pwr_amts), h1, h2);
+    hash_obs_bytes_128(h->cand_mask, sizeof(h->cand_mask), h1, h2);
+    hash_obs_bytes_128(h->cand_env_act_id, sizeof(h->cand_env_act_id), h1, h2);
+    hash_obs_bytes_128(h->cand_owners, sizeof(h->cand_owners), h1, h2);
+
+    auto& ce = h->cache[static_cast<size_t>(h1 & CoopNativeNetHandle::CACHE_MASK)];
+    if (ce.valid && ce.h1 == h1 && ce.h2 == h2) {
+        *out_num_cands = ce.num_cands;
+        if (ce.num_cands > 0) {
+            std::memcpy(out_cand_joint_ids, ce.joint_ids, sizeof(int32_t) * static_cast<size_t>(ce.num_cands));
+            std::memcpy(out_cand_logits, ce.logits, sizeof(float) * static_cast<size_t>(ce.num_cands));
+        }
+        if (out_v_win) *out_v_win = ce.v_win;
+        if (out_v_mile) *out_v_mile = ce.v_mile;
+        if (out_v_combat) *out_v_combat = ce.v_combat;
+        if (out_aux_hp0) *out_aux_hp0 = ce.aux_hp0;
+        if (out_aux_hp1) *out_aux_hp1 = ce.aux_hp1;
+        return 1;
+    }
+
+    float vw = 0.5f, vm = 0.0f, vc = 0.0f, hp0 = 0.5f, hp1 = 0.5f;
+    h->net.forward_batch(
+        1,
+        h->globals_2p, h->relic_bits_2p, h->player_2p_ctx, h->shared_2p_ctx,
+        h->act_types, h->act_eids, h->act_feats, h->act_owners,
+        h->deck_eids_2p, h->deck_counts_2p, h->deck_meta_2p, h->relic_eids_2p,
+        h->p_pwr_ids_2p, h->p_pwr_amts_2p, h->e_pwr_tok, h->e_pwr_ids, h->e_pwr_amts,
+        h->cand_mask, h->cand_src_tok, h->cand_dst_tok, h->cand_sem_type, h->cand_feats, h->cand_owners,
+        h->is_macro,
+        h->raw_logits, &vw, &vm, &vc,
+        h->scratch, use_mt != 0,
+        &hp0, &hp1);
+
+    int32_t n = 0;
+    for (int32_t c = 0; c < COOP_MAX_CANDS; ++c) {
+        if (h->cand_mask[c] == 0) continue;
+        ce.joint_ids[n] = h->cand_env_act_id[c];
+        ce.logits[n] = h->raw_logits[c];
+        n++;
+    }
+    ce.h1 = h1;
+    ce.h2 = h2;
+    ce.valid = 1;
+    ce.num_cands = n;
+    ce.v_win = vw;
+    ce.v_mile = vm;
+    ce.v_combat = vc;
+    ce.aux_hp0 = hp0;
+    ce.aux_hp1 = hp1;
+
+    *out_num_cands = n;
+    if (n > 0) {
+        std::memcpy(out_cand_joint_ids, ce.joint_ids, sizeof(int32_t) * static_cast<size_t>(n));
+        std::memcpy(out_cand_logits, ce.logits, sizeof(float) * static_cast<size_t>(n));
+    }
+    if (out_v_win) *out_v_win = vw;
+    if (out_v_mile) *out_v_mile = vm;
+    if (out_v_combat) *out_v_combat = vc;
+    if (out_aux_hp0) *out_aux_hp0 = hp0;
+    if (out_aux_hp1) *out_aux_hp1 = hp1;
+    return 1;
+}
 
 } // extern "C"

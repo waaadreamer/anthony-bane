@@ -12,11 +12,12 @@ using MegaCrit.Sts2.Core.Runs;
 namespace Sts2CombatAI.Coop;
 
 /// <summary>
-/// Guest-side thin TCP client for 2-Player Co-op AI.
-/// Architecture (User Spec #4):
-///   - Never loads or executes any neural network locally.
-///   - Sends lightweight ~100B `CoopGuestInfoMsg` UI/modal heartbeats to Host Server.
-///   - Receives centralized `CoopActionCmdMsg` decisions from Host Server for HUD display / execution.
+/// Guest-side zero-model thin client for 2-Player Co-op AI.
+/// Supports:
+///   - Native STS2 P2P channel (`transport: "sts2"`, default): rides directly on STS2's active
+///     Steam P2P / Valve SDR Relay (or ENet) connection -> ZERO IP, ZERO firewall, ZERO config!
+///   - Optional direct TCP fallback (`transport: "tcp"`).
+/// Never loads or executes any neural network locally.
 /// </summary>
 public sealed class CoopGuestClient : IDisposable
 {
@@ -28,10 +29,23 @@ public sealed class CoopGuestClient : IDisposable
     CancellationTokenSource? _cts;
     long _seq;
     long _lastErrLogMs;
+    long _lastSts2SentMs;
     string _lastSentJson = "";
     volatile bool _disposed;
 
-    public bool IsConnected { get { lock (_sendLock) { return _writer != null; } } }
+    bool UseSts2Transport => !string.Equals((_cfg.Transport ?? "sts2").Trim(), "tcp", StringComparison.OrdinalIgnoreCase);
+    bool UseTcpTransport => string.Equals((_cfg.Transport ?? "sts2").Trim(), "tcp", StringComparison.OrdinalIgnoreCase)
+                         || string.Equals((_cfg.Transport ?? "sts2").Trim(), "both", StringComparison.OrdinalIgnoreCase);
+
+    public bool IsConnected
+    {
+        get
+        {
+            if (UseSts2Transport && CoopSts2Transport.IsGuestHostLinkAlive) return true;
+            lock (_sendLock) { return _writer != null; }
+        }
+    }
+
     public CoopActionCmdMsg? LatestHostCommand { get; private set; }
 
     public CoopGuestClient(CoopConfig cfg)
@@ -43,16 +57,43 @@ public sealed class CoopGuestClient : IDisposable
     {
         if (_cts != null || _disposed) return;
         _cts = new CancellationTokenSource();
-        _ = Task.Run(() => ConnectionLoopAsync(_cts.Token));
-        GD.Print($"[Sts2CombatAI.Coop] Guest client targeting Host {_cfg.HostAddress}:{_cfg.Port}");
+        if (UseSts2Transport)
+        {
+            CoopSts2Transport.RegisterGuestHandler(OnSts2HostMessage);
+            GD.Print("[Sts2CombatAI.Coop] Guest thin client active on native STS2 P2P channel (zero IP/firewall).");
+        }
+        if (UseTcpTransport)
+        {
+            _ = Task.Run(() => ConnectionLoopAsync(_cts.Token));
+            GD.Print($"[Sts2CombatAI.Coop] Guest TCP client targeting Host {_cfg.HostAddress}:{_cfg.Port}");
+        }
+    }
+
+    void OnSts2HostMessage(ulong hostId, string json)
+    {
+        if (_disposed || string.IsNullOrWhiteSpace(json)) return;
+        try
+        {
+            if (json.Contains("\"coop_hello\"", StringComparison.Ordinal))
+            {
+                // Force immediate guest_info reply so Host marks Guest link active!
+                lock (_sendLock) { _lastSentJson = ""; }
+                _lastSts2SentMs = 0;
+                return;
+            }
+            var cmd = JsonSerializer.Deserialize<CoopActionCmdMsg>(json, CoopJson.Options);
+            if (cmd != null)
+            {
+                LatestHostCommand = cmd.ActionKind == "wait" ? null : cmd;
+            }
+        }
+        catch { }
     }
 
     async Task ConnectionLoopAsync(CancellationToken ct)
     {
         while (!ct.IsCancellationRequested && !_disposed)
         {
-            // R2 L4 P0-2 FIX: Declare stream/reader/writer OUTSIDE `try` so they are disposed in `finally`
-            // strictly AFTER acquiring _writeSem and nulling _writer (preventing concurrent disposal during write)!
             TcpClient? cli = null;
             NetworkStream? stream = null;
             StreamReader? reader = null;
@@ -81,7 +122,6 @@ public sealed class CoopGuestClient : IDisposable
                     var cmd = JsonSerializer.Deserialize<CoopActionCmdMsg>(line, CoopJson.Options);
                     if (cmd != null)
                     {
-                        // Clear HUD cleanly on Host "wait" command (enemy turn / macro phases)
                         LatestHostCommand = cmd.ActionKind == "wait" ? null : cmd;
                     }
                 }
@@ -101,7 +141,6 @@ public sealed class CoopGuestClient : IDisposable
             }
             finally
             {
-                // Synchronize teardown with _writeSem BEFORE disposing writer/stream, and clear stale LatestHostCommand!
                 bool semHeld = false;
                 try
                 {
@@ -113,7 +152,8 @@ public sealed class CoopGuestClient : IDisposable
                         if (ReferenceEquals(_client, cli)) _client = null;
                         _lastSentJson = "";
                     }
-                    LatestHostCommand = null;
+                    if (!UseSts2Transport || !CoopSts2Transport.IsGuestHostLinkAlive)
+                        LatestHostCommand = null;
                 }
                 catch (ObjectDisposedException) { }
                 finally
@@ -132,69 +172,94 @@ public sealed class CoopGuestClient : IDisposable
     public void TickOnMainThread()
     {
         if (_disposed) return;
+
+        bool sts2Link = UseSts2Transport && CoopSts2Transport.IsGuestHostLinkAlive;
         StreamWriter? w;
         lock (_sendLock) { w = _writer; }
-        if (w == null) return;
+        if (!sts2Link && w == null) return;
 
         var rm = RunManager.Instance;
         var rs = rm?.DebugOnlyGetState();
         if (rs == null || rs.Players.Count != 2) return;
 
         var me = LocalContext.GetMe(rs);
-        var sel = E2Ev3ScreenHooks.CurrentSelect;
-        var msg = new CoopGuestInfoMsg
-        {
-            PlayerNetId = me?.NetId ?? 0,
-            StateSeq = Interlocked.Increment(ref _seq),
-            Phase = sel != null ? "modal_select" : (rs.CurrentRoom?.GetType().Name ?? "unknown"),
-            ModalMethod = sel?.Method,
-            ModalPromptKey = sel?.PromptKey,
-            ModalCancelable = sel?.Cancelable ?? false,
-            ReadyForCommand = true,
-        };
+        if (me == null) return;
+
+        long seq = Interlocked.Increment(ref _seq);
+        var msg = E2Ev3ModAdvisor.ExtractGuestScreenSnapshot(rs, me, seq);
 
         string json = JsonSerializer.Serialize(msg, CoopJson.Options);
-        string dedupKey = $"{msg.Phase}|{msg.ModalMethod}|{msg.ModalPromptKey}|{msg.ModalCancelable}";
+        var sb = new StringBuilder(128);
+        sb.Append(msg.ScreenKind).Append('|').Append(msg.Phase).Append('|')
+          .Append(msg.ModalMethod).Append('|').Append(msg.ModalPromptKey).Append('|')
+          .Append(msg.CanSkip).Append('|').Append(msg.CanReroll).Append('|')
+          .Append(msg.HasProceed).Append('|').Append(msg.DeckSelectPurpose).Append('|')
+          .Append(msg.RemainingPicks).Append('|').Append(me.Creature?.CurrentHp ?? 0).Append('|')
+          .Append(me.Gold).Append('|').Append(me.Deck?.Cards?.Count ?? 0);
+        if (msg.Offers != null)
+        {
+            foreach (var o in msg.Offers)
+                sb.Append(';').Append(o.Index).Append(':').Append(o.Kind).Append(':').Append(o.Id).Append(':').Append(o.Upgraded ? 1 : 0).Append(':').Append(o.Price);
+        }
+        string dedupKey = sb.ToString();
+        long now = System.Environment.TickCount64;
+        bool shouldSend;
         lock (_sendLock)
         {
-            if (dedupKey == _lastSentJson) return;
-            _lastSentJson = dedupKey;
+            bool changed = dedupKey != _lastSentJson;
+            bool keepaliveDue = sts2Link && (now - _lastSts2SentMs >= 3000);
+            shouldSend = changed || keepaliveDue;
+            if (shouldSend)
+            {
+                _lastSentJson = dedupKey;
+                if (sts2Link) _lastSts2SentMs = now;
+            }
+        }
+        if (!shouldSend) return;
+
+        if (sts2Link)
+        {
+            CoopSts2Transport.EnqueueGuestToHost(json);
         }
 
-        _ = Task.Run(async () =>
+        if (w != null)
         {
-            if (_disposed) return;
-            bool semHeld = false;
-            StreamWriter? curW = null;
-            try
+            _ = Task.Run(async () =>
             {
-                using var sendCts = CancellationTokenSource.CreateLinkedTokenSource(_cts?.Token ?? CancellationToken.None);
-                sendCts.CancelAfter(TimeSpan.FromMilliseconds(500));
-                await _writeSem.WaitAsync(sendCts.Token).ConfigureAwait(false);
-                semHeld = true;
-                lock (_sendLock) { curW = _writer; }
-                if (curW == null) return;
-                await curW.WriteLineAsync(json.AsMemory(), sendCts.Token).ConfigureAwait(false);
-            }
-            catch
-            {
-                lock (_sendLock)
+                if (_disposed) return;
+                bool semHeld = false;
+                StreamWriter? curW = null;
+                try
                 {
-                    if (curW != null && ReferenceEquals(_writer, curW)) _writer = null;
-                    _lastSentJson = "";
+                    using var sendCts = CancellationTokenSource.CreateLinkedTokenSource(_cts?.Token ?? CancellationToken.None);
+                    sendCts.CancelAfter(TimeSpan.FromMilliseconds(500));
+                    await _writeSem.WaitAsync(sendCts.Token).ConfigureAwait(false);
+                    semHeld = true;
+                    lock (_sendLock) { curW = _writer; }
+                    if (curW == null) return;
+                    await curW.WriteLineAsync(json.AsMemory(), sendCts.Token).ConfigureAwait(false);
                 }
-            }
-            finally
-            {
-                if (semHeld) { try { _writeSem.Release(); } catch { } }
-            }
-        });
+                catch
+                {
+                    lock (_sendLock)
+                    {
+                        if (curW != null && ReferenceEquals(_writer, curW)) _writer = null;
+                        _lastSentJson = "";
+                    }
+                }
+                finally
+                {
+                    if (semHeld) { try { _writeSem.Release(); } catch { } }
+                }
+            });
+        }
     }
 
     public void Dispose()
     {
         if (_disposed) return;
         _disposed = true;
+        if (UseSts2Transport) CoopSts2Transport.RegisterGuestHandler(null);
         try { _cts?.Cancel(); } catch { }
         TcpClient? c;
         lock (_sendLock)

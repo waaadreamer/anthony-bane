@@ -1,7 +1,6 @@
 {
   "enabled": true,
   "role": "guest",
-  "host_address": "192.168.1.100",
-  "port": 28765,
+  "transport": "sts2",
   "poll_interval_ms": 120
 }

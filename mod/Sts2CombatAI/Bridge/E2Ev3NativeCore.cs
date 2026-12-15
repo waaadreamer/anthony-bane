@@ -1158,7 +1158,8 @@ public static unsafe partial class E2Ev3ModAdvisor
             vx.toy_box_wax_melted = waxMelted;
             if (s.CurrentRoom is EventRoom evRmTag)
             {
-                var localEv = RunManager.Instance.EventSynchronizer?.GetLocalEvent();
+                EventModel? localEv = null;
+                try { localEv = RunManager.Instance.EventSynchronizer?.GetLocalEvent(); } catch { localEv = evRmTag.LocalMutableEvent; }
                 if (localEv is MegaCrit.Sts2.Core.Models.Events.EndlessConveyor ec && EndlessConveyorGrabsField?.GetValue(ec) is int nGrabs)
                     vx.endless_conveyor_grabs = Math.Max(0, nGrabs);
                 else if (localEv is MegaCrit.Sts2.Core.Models.Events.SlipperyBridge sb && SlipperyBridgeHoldOnsField?.GetValue(sb) is int nHold)

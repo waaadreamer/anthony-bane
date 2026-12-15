@@ -1,0 +1,1186 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using Godot;
+using MegaCrit.Sts2.Core.CardSelection;
+using MegaCrit.Sts2.Core.Combat;
+using MegaCrit.Sts2.Core.Entities.CardRewardAlternatives;
+using MegaCrit.Sts2.Core.Entities.Cards;
+using MegaCrit.Sts2.Core.Entities.Merchant;
+using MegaCrit.Sts2.Core.Entities.Players;
+using MegaCrit.Sts2.Core.Entities.RestSite;
+using MegaCrit.Sts2.Core.Events;
+using MegaCrit.Sts2.Core.Map;
+using MegaCrit.Sts2.Core.Models;
+using MegaCrit.Sts2.Core.Models.Potions;
+using MegaCrit.Sts2.Core.Nodes.Combat;
+using MegaCrit.Sts2.Core.Nodes.Rooms;
+using MegaCrit.Sts2.Core.Nodes.Screens;
+using MegaCrit.Sts2.Core.Nodes.Screens.CardSelection;
+using MegaCrit.Sts2.Core.Nodes.Screens.Map;
+using MegaCrit.Sts2.Core.Rewards;
+using MegaCrit.Sts2.Core.Rooms;
+using MegaCrit.Sts2.Core.Runs;
+using Sts2CombatAI.Coop;
+
+namespace Sts2CombatAI;
+
+/// <summary>
+/// Full-run zero-model Thin-Guest Macro &amp; Modal Advisor bridge!
+///   1. Guest calls `ExtractGuestScreenSnapshot` (zero neural models!) to capture whatever screen/overlay
+///      is open on Guest's PC (Neow/Events, Map, Rewards, Card Reward, Relic Choice, Shop, Rest Site,
+///      Treasure, Deck Upgrade/Remove/Transform/Enchant, In-Combat Hand Select).
+///   2. Host calls `EvaluateGuestMacroOnHost` using Host's lockstep `rs.Players[1]` + Host's native C++
+///      INT8 Unified 6-Char Foundation model (~5 ms pure CPU) and sends back ranked Top-4 + WinProb.
+///   3. Guest calls `BindGuestMacroAdvice` to re-bind every option to Guest's live Godot/STS2 controls
+///      for full Chinese Top-4 HUD, WinRateChart, and 60 FPS golden highlights on EVERY screen!
+/// </summary>
+public static unsafe partial class E2Ev3ModAdvisor
+{
+    static readonly object _guestMacroLock = new();
+
+    // =========================================================================
+    // 1. GUEST-SIDE: Extract lightweight UI snapshot (zero neural models!)
+    // =========================================================================
+    public static CoopGuestInfoMsg ExtractGuestScreenSnapshot(RunState s, Player me, long stateSeq)
+    {
+        var msg = new CoopGuestInfoMsg
+        {
+            PlayerNetId = me.NetId,
+            StateSeq = stateSeq,
+            Phase = s.CurrentRoom?.GetType().Name ?? "unknown",
+            ScreenKind = "none",
+            ReadyForCommand = true,
+        };
+
+        Control? topOv = GetVisibleTopOverlay();
+        NPlayerHand? hand = (NCombatRoom.Instance ?? NEventRoom.Instance?.EmbeddedCombatRoom)?.Ui?.Hand;
+        var sel = E2Ev3ScreenHooks.CurrentSelect;
+        if (sel != null)
+        {
+            msg.ModalMethod = sel.Method;
+            msg.ModalPromptKey = sel.PromptKey;
+            msg.ModalCancelable = sel.Cancelable;
+        }
+
+        // 1a. Card Reward Selection overlay (NCardRewardSelectionScreen)
+        if (topOv is NCardRewardSelectionScreen rewCardScr &&
+            FRewardOpts?.GetValue(rewCardScr) is IReadOnlyList<CardCreationResult> rewOpts && rewOpts.Count > 0)
+        {
+            var offers = new List<CoopGuestOfferSnap>(rewOpts.Count);
+            for (int i = 0; i < rewOpts.Count; i++)
+            {
+                var cm = rewOpts[i].Card;
+                if (cm == null) continue;
+                offers.Add(MakeCardOffer(i, "card", cm));
+            }
+            bool canReroll = false;
+            if (FRewardExtra?.GetValue(rewCardScr) is IReadOnlyList<CardRewardAlternative> extras)
+            {
+                foreach (var ex in extras)
+                {
+                    string oid = (ex.OptionId ?? "").ToUpperInvariant();
+                    if (oid.Contains("REROLL") || oid.Contains("DRIFTWOOD")) { canReroll = true; break; }
+                }
+            }
+            msg.ScreenKind = "card_reward";
+            msg.Phase = "card_reward";
+            msg.CanSkip = true;
+            msg.CanReroll = canReroll;
+            msg.RemainingPicks = 1;
+            msg.Offers = offers.ToArray();
+            return msg;
+        }
+
+        // 1b. Choose-a-Card overlay (NChooseACardSelectionScreen: events, discoveries, etc.)
+        if (topOv is NChooseACardSelectionScreen chooseCardScr &&
+            FChooseCards?.GetValue(chooseCardScr) is IReadOnlyList<CardModel> chooseCards && chooseCards.Count > 0)
+        {
+            var offers = new List<CoopGuestOfferSnap>(chooseCards.Count);
+            for (int i = 0; i < chooseCards.Count; i++)
+                offers.Add(MakeCardOffer(i, "card", chooseCards[i]));
+            msg.ScreenKind = "card_reward";
+            msg.Phase = "modal_select";
+            msg.CanSkip = FChooseCanSkip?.GetValue(chooseCardScr) is true;
+            msg.RemainingPicks = 1;
+            msg.Offers = offers.ToArray();
+            return msg;
+        }
+
+        // 1c. Multi-Relic Selection overlay (NChooseARelicSelection)
+        if (topOv is NChooseARelicSelection relSelScr &&
+            FChooseRelics?.GetValue(relSelScr) is IReadOnlyList<RelicModel> offeredRels && offeredRels.Count > 0)
+        {
+            var offers = new List<CoopGuestOfferSnap>(offeredRels.Count);
+            for (int i = 0; i < offeredRels.Count; i++)
+            {
+                var rm = offeredRels[i];
+                offers.Add(new CoopGuestOfferSnap
+                {
+                    Index = i,
+                    Kind = "relic",
+                    EntryKey = rm.Id?.Entry ?? "",
+                    Id = RelicIdOf(rm),
+                    Label = E2Ev3Loc.RelicName(rm),
+                });
+            }
+            msg.ScreenKind = "relic_choice";
+            msg.Phase = "modal_select";
+            msg.Offers = offers.ToArray();
+            return msg;
+        }
+
+        // 1d. Deck Selection Modals (Smith/Upgrade, Remove, Transform, Enchant, SimpleCardSelect)
+        if (topOv is NCardGridSelectionScreen gridScr &&
+            FGridCards?.GetValue(gridScr) is IReadOnlyList<CardModel> gridCards && gridCards.Count > 0)
+        {
+            int purpose = -1;
+            IEnumerable<CardModel>? alreadySel = null;
+            CardSelectorPrefs prefs = default;
+            if (topOv is NDeckUpgradeSelectScreen)
+            {
+                purpose = 0; // DSEL_SMITH
+                alreadySel = FDeckUpgSelected?.GetValue(topOv) as IEnumerable<CardModel>;
+                if (FDeckUpgPrefs?.GetValue(topOv) is CardSelectorPrefs p) prefs = p;
+            }
+            else if (topOv is NDeckTransformSelectScreen)
+            {
+                purpose = 2; // DSEL_TRANSFORM
+                alreadySel = FDeckTrSelected?.GetValue(topOv) as IEnumerable<CardModel>;
+                if (FDeckTrPrefs?.GetValue(topOv) is CardSelectorPrefs p) prefs = p;
+            }
+            else if (topOv is NDeckEnchantSelectScreen)
+            {
+                purpose = 4; // DSEL_ENCHANT
+                alreadySel = FDeckEnchSelected?.GetValue(topOv) as IEnumerable<CardModel>;
+                if (FDeckEnchPrefs?.GetValue(topOv) is CardSelectorPrefs p) prefs = p;
+            }
+            else if (topOv is NDeckCardSelectScreen)
+            {
+                alreadySel = FDeckSelected?.GetValue(topOv) as IEnumerable<CardModel>;
+                if (FDeckPrefs?.GetValue(topOv) is CardSelectorPrefs p) prefs = p;
+                purpose = InferDeckPurpose(prefs, sel);
+            }
+            else if (topOv is NSimpleCardSelectScreen)
+            {
+                alreadySel = FSimpleSelected?.GetValue(topOv) as IEnumerable<CardModel>;
+                if (FSimplePrefs?.GetValue(topOv) is CardSelectorPrefs p) prefs = p;
+                purpose = InferDeckPurpose(prefs, sel);
+            }
+
+            if (purpose >= 0)
+            {
+                var selSet = alreadySel != null
+                    ? new HashSet<CardModel>(alreadySel, ReferenceEqualityComparer.Instance)
+                    : new HashSet<CardModel>(ReferenceEqualityComparer.Instance);
+                var offers = new List<CoopGuestOfferSnap>(gridCards.Count);
+                for (int i = 0; i < gridCards.Count; i++)
+                {
+                    if (selSet.Contains(gridCards[i])) continue;
+                    offers.Add(MakeCardOffer(i, "card", gridCards[i]));
+                }
+                msg.ScreenKind = "deck_select";
+                msg.Phase = "modal_select";
+                msg.DeckSelectPurpose = purpose;
+                msg.CanSkip = prefs.Cancelable || prefs.MinSelect == 0 || (sel?.Cancelable == true);
+                msg.RemainingPicks = Math.Max(1, prefs.MaxSelect - selSet.Count);
+                msg.Offers = offers.ToArray();
+                return msg;
+            }
+        }
+
+        // 1e. In-Combat Hand Selection modal (Armaments, TrueGrit+, Survivor, GamblingChip, etc.)
+        if (CombatManager.Instance?.IsInProgress == true && hand is { IsInCardSelection: true })
+        {
+            msg.ScreenKind = "hand_select";
+            msg.Phase = "modal_select";
+            return msg;
+        }
+
+        // 2. Map screen when visibly open & travelable (mirrors EvaluateCurrent priority!)
+        EventModel? localEvChk = null;
+        if (s.CurrentRoom is EventRoom evChk)
+        {
+            try { localEvChk = RunManager.Instance?.EventSynchronizer?.GetLocalEvent(); } catch { }
+            localEvChk ??= evChk.LocalMutableEvent;
+        }
+        bool waitingOnLocalAncient = s.CurrentRoom is EventRoom evChk2 && !evChk2.IsPreFinished &&
+            evChk2.CanonicalEvent is AncientEventModel &&
+            localEvChk?.IsFinished != true;
+        bool mapVisiblyTravelable =
+            RunManager.Instance?.IsChangingRooms != true &&
+            s.CurrentRoom != null &&
+            NMapScreen.Instance is { IsOpen: true, IsTravelEnabled: true, IsTraveling: false } mapOpenScr &&
+            mapOpenScr.IsVisibleInTree() &&
+            !waitingOnLocalAncient;
+
+        if (mapVisiblyTravelable && (topOv == null || topOv is NRewardsScreen))
+        {
+            msg.ScreenKind = "map";
+            msg.Phase = "map";
+            return msg;
+        }
+
+        // 3. Rewards screen overlay (NRewardsScreen)
+        if (topOv is NRewardsScreen rewScr && FRewardsSet?.GetValue(rewScr) is RewardsSet rset)
+        {
+            var offers = new List<CoopGuestOfferSnap>();
+            var liveRewards = GetVisibleRewardsList(rset, rewScr);
+            for (int i = 0; i < liveRewards.Count; i++)
+            {
+                var rew = liveRewards[i];
+                if (rew is GoldReward gr)
+                {
+                    offers.Add(new CoopGuestOfferSnap { Index = i, Kind = "gold", Price = gr.Amount, Label = E2Ev3Loc.T($"领取金币 (+{gr.Amount})", $"Take Gold (+{gr.Amount})") });
+                }
+                else if (rew is RelicReward rr && rr.Relic != null)
+                {
+                    offers.Add(new CoopGuestOfferSnap { Index = i, Kind = "relic", EntryKey = rr.Relic.Id?.Entry ?? "", Id = RelicIdOf(rr.Relic), Label = E2Ev3Loc.RelicName(rr.Relic) });
+                }
+                else if (rew is PotionReward pr && pr.Potion != null)
+                {
+                    offers.Add(new CoopGuestOfferSnap { Index = i, Kind = "potion", EntryKey = pr.Potion.Id?.Entry ?? "", Id = PotionIdOf(pr.Potion), Label = E2Ev3Loc.PotionName(pr.Potion) });
+                }
+                else if (rew is CardReward or SpecialCardReward)
+                {
+                    offers.Add(new CoopGuestOfferSnap { Index = i, Kind = "card_reward", Label = E2Ev3Loc.T("打开选牌奖励", "Open Card Reward") });
+                }
+                else if (rew.GetType().Name == "CardRemovalReward")
+                {
+                    offers.Add(new CoopGuestOfferSnap { Index = i, Kind = "remove_card", Label = E2Ev3Loc.T("打开删牌奖励", "Open Card Removal") });
+                }
+            }
+            msg.ScreenKind = "rewards";
+            msg.Phase = "rewards";
+            msg.Offers = offers.ToArray();
+            return msg;
+        }
+
+        // 4. Active Combat (handled by STSN-2P on Host!)
+        if (CombatManager.Instance?.IsInProgress == true)
+        {
+            msg.ScreenKind = "combat";
+            msg.Phase = "combat";
+            return msg;
+        }
+
+        // 5. Merchant Shop room
+        if (s.CurrentRoom is MerchantRoom)
+        {
+            var offers = new List<CoopGuestOfferSnap>();
+            var inv = RunManager.Instance?.MerchantSynchronizer?.GetLocalInventory();
+            if (inv != null)
+            {
+                int idx = 0;
+                foreach (var entry in inv.AllEntries)
+                {
+                    int curIdx = idx++;
+                    if (!entry.IsStocked) continue;
+                    if (entry is MerchantCardEntry mce && mce.CreationResult?.Card is CardModel cm)
+                    {
+                        var o = MakeCardOffer(curIdx, "shop_card", cm);
+                        o.Price = entry.Cost;
+                        o.OnSale = mce.IsOnSale;
+                        o.Colorless = cm.Pool?.Id.Entry?.Contains("COLORLESS", StringComparison.OrdinalIgnoreCase) == true;
+                        offers.Add(o);
+                    }
+                    else if (entry is MerchantRelicEntry mre && mre.Model is RelicModel rm)
+                    {
+                        offers.Add(new CoopGuestOfferSnap { Index = curIdx, Kind = "shop_relic", EntryKey = rm.Id?.Entry ?? "", Id = RelicIdOf(rm), Price = entry.Cost, Label = E2Ev3Loc.RelicName(rm) });
+                    }
+                    else if (entry is MerchantPotionEntry mpe && mpe.Model is PotionModel pm)
+                    {
+                        offers.Add(new CoopGuestOfferSnap { Index = curIdx, Kind = "shop_potion", EntryKey = pm.Id?.Entry ?? "", Id = PotionIdOf(pm), Rarity = PotionRarityByte(pm), Price = entry.Cost, Label = E2Ev3Loc.PotionName(pm) });
+                    }
+                    else if (entry is MerchantCardRemovalEntry)
+                    {
+                        offers.Add(new CoopGuestOfferSnap { Index = curIdx, Kind = "shop_remove", Price = entry.Cost, Label = E2Ev3Loc.T($"删牌服务 ({entry.Cost}金)", $"Card Removal ({entry.Cost}g)") });
+                    }
+                }
+            }
+            msg.ScreenKind = "shop";
+            msg.Phase = "shop";
+            msg.Offers = offers.ToArray();
+            return msg;
+        }
+
+        // 6. Event / Ancient Room (Neow + all events!)
+        if (s.CurrentRoom is EventRoom)
+        {
+            msg.ScreenKind = "event";
+            msg.Phase = "event";
+            return msg;
+        }
+
+        // 7. Rest Site Room
+        if (s.CurrentRoom is RestSiteRoom rsRoom)
+        {
+            var offers = new List<CoopGuestOfferSnap>();
+            var opts = rsRoom.Options ?? NRestSiteRoom.Instance?.Options;
+            if (opts != null)
+            {
+                for (int i = 0; i < opts.Count; i++)
+                {
+                    var opt = opts[i];
+                    if (!opt.IsEnabled) continue;
+                    offers.Add(new CoopGuestOfferSnap
+                    {
+                        Index = i,
+                        Kind = "rest",
+                        EntryKey = opt.GetType().Name.ToUpperInvariant(),
+                        Label = E2Ev3Loc.RestOptionName(opt, opt.GetType().Name, opt.GetType().Name),
+                    });
+                }
+            }
+            msg.ScreenKind = "rest";
+            msg.Phase = "rest";
+            msg.HasProceed = NRestSiteRoom.Instance?.ProceedButton?.IsEnabled == true;
+            msg.Offers = offers.ToArray();
+            return msg;
+        }
+
+        // 8. Treasure Room
+        if (s.CurrentRoom is TreasureRoom)
+        {
+            var offers = new List<CoopGuestOfferSnap>();
+            var trRoom = MegaCrit.Sts2.Core.Nodes.NRun.Instance?.TreasureRoom;
+            bool chestEnabled = IsTreasureChestUnopened(trRoom);
+            bool relicOpen = trRoom != null && GodotObject.IsInstanceValid(trRoom) && FTreasureRelicOpenAdv?.GetValue(trRoom) is true;
+            bool proceedEn = trRoom != null && GodotObject.IsInstanceValid(trRoom) && trRoom.ProceedButton is { IsEnabled: true } pb && pb.IsVisibleInTree();
+            if (chestEnabled && !relicOpen)
+            {
+                offers.Add(new CoopGuestOfferSnap { Index = 0, Kind = "open_chest", Label = E2Ev3Loc.T("点击宝箱", "Open Chest") });
+            }
+            else
+            {
+                var rels = RunManager.Instance?.TreasureRoomRelicSynchronizer?.CurrentRelics;
+                if (rels != null && rels.Count > 0)
+                {
+                    for (int i = 0; i < rels.Count; i++)
+                        offers.Add(new CoopGuestOfferSnap { Index = i, Kind = "relic", EntryKey = rels[i].Id?.Entry ?? "", Id = RelicIdOf(rels[i]), Label = E2Ev3Loc.RelicName(rels[i]) });
+                }
+            }
+            msg.ScreenKind = "treasure";
+            msg.Phase = "treasure";
+            msg.HasProceed = proceedEn;
+            msg.Offers = offers.ToArray();
+            return msg;
+        }
+
+        return msg;
+    }
+
+    static CoopGuestOfferSnap MakeCardOffer(int idx, string kind, CardModel cm) => new()
+    {
+        Index = idx,
+        Kind = kind,
+        EntryKey = cm.Id?.Entry ?? "",
+        Id = CardIdOf(cm),
+        Upgraded = cm.IsUpgraded,
+        EnchantId = EnchantIdOf(cm),
+        EnchantAmt = EnchantAmtOf(cm),
+        Rarity = CardRarityByte(cm),
+        Label = CardLabel(cm),
+    };
+
+    static int InferDeckPurpose(CardSelectorPrefs prefs, ActiveSelectContext? sel)
+    {
+        string pk = (sel?.PromptKey ?? prefs.Prompt?.LocEntryKey ?? "").ToUpperInvariant();
+        string pm = (sel?.Method ?? "").ToUpperInvariant();
+        if (pk.Contains("UPGRADE") || pm.Contains("UPGRADE") || pk.Contains("SMITH")) return 0;
+        if (pk.Contains("TRANSFORM") || pm.Contains("TRANSFORM")) return 2;
+        if (pk.Contains("DUPLICATE") || pm.Contains("DUPLICATE") || pk.Contains("CLONE")) return 3;
+        if (pk.Contains("ENCHANT") || pm.Contains("ENCHANT")) return 4;
+        if (pk.Contains("REMOVE") || pm.Contains("REMOVE") || pk.Contains("PURGE")) return prefs.Cancelable ? 12 : 1;
+        return 1; // default Remove
+    }
+
+    static List<Reward> GetVisibleRewardsList(RewardsSet rset, NRewardsScreen rewScr)
+    {
+        var list = new List<Reward>();
+        var skipped = new HashSet<Reward>(ReferenceEqualityComparer.Instance);
+        if (FRewardsSkippedButtons?.GetValue(rewScr) is System.Collections.IEnumerable skBtns)
+        {
+            foreach (var b in skBtns)
+            {
+                var rProp = b?.GetType().GetProperty("Reward", BF)?.GetValue(b) as Reward;
+                if (rProp != null) skipped.Add(rProp);
+            }
+        }
+        if (FRewardsButtons?.GetValue(rewScr) is System.Collections.IEnumerable btns)
+        {
+            foreach (var b in btns)
+            {
+                if (b is Control bc && (!GodotObject.IsInstanceValid(bc) || !bc.IsVisibleInTree())) continue;
+                var rObj = b?.GetType().GetProperty("Reward", BF)?.GetValue(b) as Reward;
+                if (rObj != null && !skipped.Contains(rObj)) list.Add(rObj);
+            }
+        }
+        if (list.Count == 0 && rset.Rewards != null)
+        {
+            foreach (var r in rset.Rewards)
+                if (r != null && !skipped.Contains(r)) list.Add(r);
+        }
+        return list;
+    }
+
+    // =========================================================================
+    // 2. HOST-SIDE: Evaluate Guest's non-combat / modal screen on Host's CPU!
+    // =========================================================================
+    public static CoopActionCmdMsg? EvaluateGuestMacroOnHost(RunState s, Player guest, CoopGuestInfoMsg info, long stateSeq)
+    {
+        if (!IsReady || s == null || guest == null || info == null) return null;
+        string kind = (info.ScreenKind ?? "none").Trim().ToLowerInvariant();
+        if (kind == "none" || kind == "combat") return null;
+
+        lock (_guestMacroLock)
+        {
+            if (!SelectActiveNet(guest, out _)) return null;
+
+            return kind switch
+            {
+                "map" => ConvertAdviceToGuestCmd("map", EvaluateMap(s, guest), stateSeq),
+                "event" => s.CurrentRoom is EventRoom ? ConvertEventAdviceToGuestCmd(s, guest, EvaluateEvent(s, guest), stateSeq) : null,
+                "rest" => EvalGuestRestOnHost(s, guest, info, stateSeq),
+                "shop" => EvalGuestShopOnHost(s, guest, info, stateSeq),
+                "treasure" => EvalGuestTreasureOnHost(s, guest, info, stateSeq),
+                "rewards" => EvalGuestRewardsOnHost(s, guest, info, stateSeq),
+                "card_reward" => EvalGuestCardRewardOnHost(s, guest, info, stateSeq),
+                "relic_choice" => EvalGuestRelicChoiceOnHost(s, guest, info, stateSeq),
+                "deck_select" => EvalGuestDeckSelectOnHost(s, guest, info, stateSeq),
+                _ => null,
+            };
+        }
+    }
+
+    static CoopActionCmdMsg? ConvertAdviceToGuestCmd(string screenKind, AdviceResult? res, long stateSeq)
+    {
+        if (res == null || res.Options.Count == 0) return null;
+        int n = Math.Min(4, res.Options.Count);
+        var tops = new CoopOptionSnap[n];
+        for (int i = 0; i < n; i++)
+        {
+            var o = res.Options[i];
+            tops[i] = new CoopOptionSnap
+            {
+                TargetSlot = 1,
+                LocalActionId = o.EnvActId,
+                ActionKind = o.MapPoint != null ? "map_node" : (o.PotionSlot >= 0 ? "use_potion" : screenKind),
+                OptionIndex = i,
+                MapCol = o.MapPoint?.coord.col ?? -1,
+                MapRow = o.MapPoint?.coord.row ?? -1,
+                IsSkipOrDone = o.IsSkipOrDone,
+                IsReroll = o.IsReroll,
+                IsChestOpen = o.IsChestOpen,
+                PotionSlot = o.PotionSlot,
+                ActionProb = Math.Clamp(o.Prob, 0f, 1f),
+                DisplayLabel = o.Label,
+            };
+        }
+        return BuildMacroCmd(screenKind, res.VWin, tops, stateSeq);
+    }
+
+    static CoopActionCmdMsg? ConvertEventAdviceToGuestCmd(RunState s, Player guest, AdviceResult? res, long stateSeq)
+    {
+        if (res == null || res.Options.Count == 0) return null;
+        EventModel? evModel = null;
+        try { evModel = RunManager.Instance?.EventSynchronizer?.GetEventForPlayer(guest); } catch { }
+        var curOpts = evModel?.CurrentOptions;
+        int n = Math.Min(4, res.Options.Count);
+        var tops = new CoopOptionSnap[n];
+        for (int i = 0; i < n; i++)
+        {
+            var o = res.Options[i];
+            int optIdx = -1;
+            if (o.EventOption != null && curOpts != null)
+            {
+                for (int j = 0; j < curOpts.Count; j++)
+                    if (ReferenceEquals(curOpts[j], o.EventOption)) { optIdx = j; break; }
+            }
+            if (optIdx < 0 && o.EnvActId >= 119 && o.EnvActId <= 124) optIdx = o.EnvActId - 119;
+            tops[i] = new CoopOptionSnap
+            {
+                TargetSlot = 1,
+                LocalActionId = o.EnvActId,
+                ActionKind = "event_opt",
+                OptionIndex = optIdx,
+                IsSkipOrDone = o.IsSkipOrDone,
+                ActionProb = Math.Clamp(o.Prob, 0f, 1f),
+                DisplayLabel = o.Label,
+            };
+        }
+        return BuildMacroCmd("event", res.VWin, tops, stateSeq);
+    }
+
+    static CoopActionCmdMsg? EvalGuestRestOnHost(RunState s, Player guest, CoopGuestInfoMsg info, long stateSeq)
+    {
+        var offers = info.Offers ?? Array.Empty<CoopGuestOfferSnap>();
+        if (offers.Length == 0 && !info.HasProceed) return null;
+
+        LiveRunSyncState r = default;
+        FillRunBase(s, guest, ref r, 5);
+        var actLabels = new Dictionary<int, (string label, int optIdx)>();
+        foreach (var o in offers)
+        {
+            string nm = (o.EntryKey ?? "").ToUpperInvariant();
+            if (nm.Contains("HEAL")) actLabels[119] = (E2Ev3Loc.T("休息回血", "Rest (Heal)"), o.Index);
+            else if (nm.Contains("SMITH")) actLabels[120] = (E2Ev3Loc.T("锻造升级", "Smith (Upgrade)"), o.Index);
+            else if (nm.Contains("LIFT")) actLabels[121] = (E2Ev3Loc.T("举重 (+1 力量)", "Lift (+1 Str)"), o.Index);
+            else if (nm.Contains("DIG")) actLabels[122] = (E2Ev3Loc.T("挖掘遗物", "Dig"), o.Index);
+            else if (nm.Contains("COOK")) actLabels[123] = (E2Ev3Loc.T("烹饪", "Cook"), o.Index);
+            else if (nm.Contains("KINDLE")) actLabels[125] = (E2Ev3Loc.T("点亮南瓜灯", "Kindle"), o.Index);
+            else if (nm.Contains("CLONE")) actLabels[126] = (E2Ev3Loc.T("克隆卡牌", "Clone"), o.Index);
+            else if (nm.Contains("HATCH")) actLabels[410] = (E2Ev3Loc.T("孵化鸟蛋", "Hatch"), o.Index);
+            else if (nm.Contains("RESTORE")) actLabels[413] = (E2Ev3Loc.T("恢复 Wuppy", "Restore Wuppy"), o.Index);
+        }
+        if (info.HasProceed || actLabels.Count == 0)
+            actLabels[124] = (E2Ev3Loc.T("离开篝火", "Leave Rest Site"), -1);
+
+        if (offers.Length > 0 && info.HasProceed)
+        {
+            int usedMask = 0;
+            if (!actLabels.ContainsKey(119)) usedMask |= 1;
+            if (!actLabels.ContainsKey(120)) usedMask |= 2;
+            if (!actLabels.ContainsKey(121)) usedMask |= 4;
+            if (!actLabels.ContainsKey(122)) usedMask |= 8;
+            if (!actLabels.ContainsKey(123)) usedMask |= 16;
+            if (!actLabels.ContainsKey(125)) usedMask |= 32;
+            if (!actLabels.ContainsKey(126)) usedMask |= 64;
+            if (!actLabels.ContainsKey(410)) usedMask |= 128;
+            r.rest_used_mask = (r.rest_used_mask & ~0xFF) | (usedMask & 0xFF);
+        }
+
+        SyncLiveRun(_rsPtr, s, guest, ref r, IntPtr.Zero, IntPtr.Zero);
+        e2e_v2_eval_run_state(_rsPtr, _net, out _, out _, out int nc, _candActs, _candSem, _candProbs, _candLogits, out float vWin, out _, out _);
+
+        var list = new List<(float score, CoopOptionSnap snap)>();
+        for (int k = 0; k < Math.Min(nc, 64); k++)
+        {
+            int act = _candActs[k];
+            if (actLabels.TryGetValue(act, out var val))
+            {
+                list.Add((_candLogits[k], new CoopOptionSnap
+                {
+                    TargetSlot = 1,
+                    LocalActionId = act,
+                    ActionKind = "rest_opt",
+                    OptionIndex = val.optIdx,
+                    IsSkipOrDone = act == 124,
+                    ActionProb = _candProbs[k],
+                    DisplayLabel = val.label,
+                }));
+            }
+        }
+        list.Sort((a, b) => b.score.CompareTo(a.score));
+        return list.Count > 0 ? BuildMacroCmd("rest", vWin, list.Take(4).Select(x => x.snap).ToArray(), stateSeq) : null;
+    }
+
+    static CoopActionCmdMsg? EvalGuestShopOnHost(RunState s, Player guest, CoopGuestInfoMsg info, long stateSeq)
+    {
+        var foul = TryCheckShopFoulPotion(s, guest);
+        if (foul != null) return ConvertAdviceToGuestCmd("shop", foul, stateSeq);
+
+        LiveRunSyncState r = default;
+        FillRunBase(s, guest, ref r, 4);
+        var actLabels = new Dictionary<int, (string label, int optIdx)>();
+        int clsSlot = 0, clessSlot = 5, relSlot = 0, potSlot = 0;
+
+        foreach (var o in info.Offers ?? Array.Empty<CoopGuestOfferSnap>())
+        {
+            if (o.Kind == "shop_card")
+            {
+                int slot = o.Colorless
+                    ? (clessSlot < 7 ? clessSlot++ : (clsSlot < 5 ? clsSlot++ : -1))
+                    : (clsSlot < 5 ? clsSlot++ : -1);
+                if (slot >= 0)
+                {
+                    r.shop_card_ids[slot] = o.Id;
+                    r.shop_card_upg[slot] = (byte)(o.Upgraded ? 1 : 0);
+                    r.shop_card_ench_id[slot] = (byte)Math.Clamp(o.EnchantId, 0, 255);
+                    r.shop_card_ench_amt[slot] = (byte)Math.Clamp(o.EnchantAmt, 0, 255);
+                    r.shop_card_rarity[slot] = (byte)Math.Clamp(o.Rarity, 0, 3);
+                    r.shop_card_colorless[slot] = (byte)(o.Colorless ? 1 : 0);
+                    r.shop_card_on_sale[slot] = (byte)(o.OnSale ? 1 : 0);
+                    r.shop_card_price[slot] = o.Price;
+                    actLabels[127 + slot] = (E2Ev3Loc.T($"买牌: {o.Label} ({o.Price}金{(o.OnSale ? " 折" : "")})", $"Buy: {o.Label} ({o.Price}g)"), o.Index);
+                }
+            }
+            else if (o.Kind == "shop_relic" && relSlot < 3)
+            {
+                r.shop_relic_ids[relSlot] = o.Id;
+                r.shop_relic_price[relSlot] = o.Price;
+                actLabels[134 + relSlot] = (E2Ev3Loc.T($"买遗物: {o.Label} ({o.Price}金)", $"Buy Relic: {o.Label} ({o.Price}g)"), o.Index);
+                relSlot++;
+            }
+            else if (o.Kind == "shop_potion" && potSlot < 3)
+            {
+                r.shop_potion_ids[potSlot] = o.Id;
+                r.shop_potion_rarity[potSlot] = (byte)Math.Clamp(o.Rarity, 0, 3);
+                r.shop_potion_price[potSlot] = o.Price;
+                actLabels[137 + potSlot] = (E2Ev3Loc.T($"买药水: {o.Label} ({o.Price}金)", $"Buy Potion: {o.Label} ({o.Price}g)"), o.Index);
+                potSlot++;
+            }
+            else if (o.Kind == "shop_remove")
+            {
+                r.shop_remove_price = o.Price <= 0 ? -2 : o.Price;
+                actLabels[140] = (E2Ev3Loc.T($"删牌服务 ({o.Price}金)", $"Card Removal ({o.Price}g)"), o.Index);
+            }
+        }
+        for (int j = clsSlot; j < 5; j++) r.shop_card_sold[j] = 1;
+        for (int j = clessSlot; j < 7; j++) r.shop_card_sold[j] = 1;
+        for (int j = relSlot; j < 3; j++) r.shop_relic_sold[j] = 1;
+        for (int j = potSlot; j < 3; j++) r.shop_potion_sold[j] = 1;
+        if (r.shop_remove_price == 0) r.shop_remove_used_here = 1;
+        actLabels[141] = (E2Ev3Loc.T("离开商店", "Leave Shop"), -1);
+
+        SyncLiveRun(_rsPtr, s, guest, ref r, IntPtr.Zero, IntPtr.Zero);
+        e2e_v2_eval_run_state(_rsPtr, _net, out _, out _, out int nc, _candActs, _candSem, _candProbs, _candLogits, out float vWin, out _, out _);
+
+        var list = new List<(float score, CoopOptionSnap snap)>();
+        for (int k = 0; k < Math.Min(nc, 64); k++)
+        {
+            int act = _candActs[k];
+            if (actLabels.TryGetValue(act, out var val))
+            {
+                list.Add((_candLogits[k], new CoopOptionSnap
+                {
+                    TargetSlot = 1,
+                    LocalActionId = act,
+                    ActionKind = "shop_item",
+                    OptionIndex = val.optIdx,
+                    IsSkipOrDone = act == 141,
+                    ActionProb = _candProbs[k],
+                    DisplayLabel = val.label,
+                }));
+            }
+            else if (act >= 400 && act <= 409)
+            {
+                int sl = act >= 405 ? act - 405 : act - 400;
+                string pn = E2Ev3Loc.PotionName(sl < guest.PotionSlots.Count ? guest.PotionSlots[sl] : null, sl);
+                string verb = act >= 405 ? E2Ev3Loc.T("丢弃药水", "Discard Potion") : E2Ev3Loc.T("使用药水", "Use Potion");
+                list.Add((_candLogits[k], new CoopOptionSnap
+                {
+                    TargetSlot = 1,
+                    LocalActionId = act,
+                    ActionKind = "use_potion",
+                    PotionSlot = sl,
+                    ActionProb = _candProbs[k],
+                    DisplayLabel = $"{verb}: {pn}",
+                }));
+            }
+        }
+        list.Sort((a, b) => b.score.CompareTo(a.score));
+        return list.Count > 0 ? BuildMacroCmd("shop", vWin, list.Take(4).Select(x => x.snap).ToArray(), stateSeq) : null;
+    }
+
+    static CoopActionCmdMsg? EvalGuestTreasureOnHost(RunState s, Player guest, CoopGuestInfoMsg info, long stateSeq)
+    {
+        var offers = info.Offers ?? Array.Empty<CoopGuestOfferSnap>();
+        if (offers.Length == 1 && offers[0].Kind == "open_chest")
+        {
+            return BuildMacroCmd("treasure", -1f, new[]
+            {
+                new CoopOptionSnap { TargetSlot = 1, ActionKind = "open_chest", IsChestOpen = true, ActionProb = 1f, DisplayLabel = E2Ev3Loc.T("点击宝箱", "Open Chest") }
+            }, stateSeq);
+        }
+        if (offers.Length > 0) return EvalGuestRelicChoiceOnHost(s, guest, info, stateSeq, "treasure");
+        if (info.HasProceed)
+        {
+            return BuildMacroCmd("treasure", -1f, new[]
+            {
+                new CoopOptionSnap { TargetSlot = 1, ActionKind = "proceed", IsSkipOrDone = true, ActionProb = 1f, DisplayLabel = E2Ev3Loc.T("离开宝箱房 / 继续", "Leave Treasure / Proceed") }
+            }, stateSeq);
+        }
+        return null;
+    }
+
+    static CoopActionCmdMsg? EvalGuestRelicChoiceOnHost(RunState s, Player guest, CoopGuestInfoMsg info, long stateSeq, string screenKind = "relic_choice")
+    {
+        var offers = info.Offers ?? Array.Empty<CoopGuestOfferSnap>();
+        if (offers.Length == 0) return null;
+
+        var list = new List<(float score, CoopOptionSnap snap)>();
+        float vWinOut = -1f;
+        foreach (var o in offers)
+        {
+            LiveRunSyncState r = default;
+            FillRunBase(s, guest, ref r, 7); // PHASE_TREASURE
+            r.offered_relic_id = o.Id;
+            SyncLiveRun(_rsPtr, s, guest, ref r, IntPtr.Zero, IntPtr.Zero);
+            e2e_v2_eval_run_state(_rsPtr, _net, out int bestAct, out _, out int nc, _candActs, _candSem, _candProbs, _candLogits, out float vw, out _, out _);
+            vWinOut = vw;
+            float takeL = 0f, skipL = 0f;
+            for (int k = 0; k < Math.Min(nc, 64); k++)
+            {
+                if (_candActs[k] == 119) takeL = _candLogits[k];
+                else if (_candActs[k] == 120) skipL = _candLogits[k];
+            }
+            string verb = bestAct == 119 ? E2Ev3Loc.T("领取", "Take") : E2Ev3Loc.T("跳过", "Skip");
+            list.Add((takeL - skipL, new CoopOptionSnap
+            {
+                TargetSlot = 1,
+                ActionKind = "relic_pick",
+                OptionIndex = o.Index,
+                IsSkipOrDone = bestAct != 119,
+                ActionProb = bestAct == 119 ? 0.9f : 0.1f,
+                DisplayLabel = $"{verb}: {o.Label} (Δ={takeL - skipL:+0.00;-0.00})",
+            }));
+        }
+        list.Sort((a, b) => b.score.CompareTo(a.score));
+        return BuildMacroCmd(screenKind, vWinOut, list.Take(4).Select(x => x.snap).ToArray(), stateSeq);
+    }
+
+    static CoopActionCmdMsg? EvalGuestRewardsOnHost(RunState s, Player guest, CoopGuestInfoMsg info, long stateSeq)
+    {
+        var offers = info.Offers ?? Array.Empty<CoopGuestOfferSnap>();
+        var list = new List<(float score, CoopOptionSnap snap)>();
+        float vWinOut = -1f;
+        int heldPots = 0;
+        foreach (var p in guest.PotionSlots) if (p != null) heldPots++;
+        bool beltFull = heldPots >= guest.PotionSlots.Count;
+
+        foreach (var o in offers)
+        {
+            if (o.Kind == "gold")
+            {
+                list.Add((100f, new CoopOptionSnap { TargetSlot = 1, ActionKind = "reward_btn", OptionIndex = o.Index, ActionProb = 1f, DisplayLabel = o.Label }));
+            }
+            else if (o.Kind == "card_reward")
+            {
+                list.Add((40f, new CoopOptionSnap { TargetSlot = 1, ActionKind = "reward_btn", OptionIndex = o.Index, ActionProb = 0.85f, DisplayLabel = o.Label }));
+            }
+            else if (o.Kind == "relic")
+            {
+                LiveRunSyncState r = default;
+                FillRunBase(s, guest, ref r, 10);
+                r.offered_relic_id = o.Id;
+                SyncLiveRun(_rsPtr, s, guest, ref r, IntPtr.Zero, IntPtr.Zero);
+                e2e_v2_eval_run_state(_rsPtr, _net, out int bestAct, out _, out int nc, _candActs, _candSem, _candProbs, _candLogits, out float vw, out _, out _);
+                vWinOut = vw;
+                float takeL = 0f, skipL = 0f;
+                for (int k = 0; k < Math.Min(nc, 64); k++)
+                {
+                    if (_candActs[k] == 119) takeL = _candLogits[k];
+                    else if (_candActs[k] == 120) skipL = _candLogits[k];
+                }
+                bool want = bestAct == 119;
+                string verb = want ? E2Ev3Loc.T("领取遗物", "Take Relic") : E2Ev3Loc.T("建议跳过遗物", "Skip Relic");
+                list.Add((want ? 50f + (takeL - skipL) : -10f, new CoopOptionSnap
+                {
+                    TargetSlot = 1,
+                    ActionKind = "reward_btn",
+                    OptionIndex = o.Index,
+                    IsSkipOrDone = !want,
+                    ActionProb = want ? 0.9f : 0.1f,
+                    DisplayLabel = $"{verb}: {o.Label} (Δ={takeL - skipL:+0.00;-0.00})",
+                }));
+            }
+            else if (o.Kind == "potion")
+            {
+                LiveRunSyncState r = default;
+                FillRunBase(s, guest, ref r, 8);
+                r.offered_potion_id = o.Id;
+                SyncLiveRun(_rsPtr, s, guest, ref r, IntPtr.Zero, IntPtr.Zero);
+                e2e_v2_eval_run_state(_rsPtr, _net, out int bestAct, out _, out _, _candActs, _candSem, _candProbs, _candLogits, out float vw, out _, out _);
+                vWinOut = vw;
+                bool want = bestAct != 142;
+                int potSlot = (bestAct >= 400 && bestAct <= 404) ? bestAct - 400
+                            : ((bestAct >= 143 && bestAct <= 147) ? bestAct - 143 : -1);
+                string lbl = want
+                    ? (beltFull && potSlot >= 0
+                        ? E2Ev3Loc.T($"换药水(槽{potSlot + 1}) → {o.Label}", $"Swap Slot {potSlot + 1} → {o.Label}")
+                        : E2Ev3Loc.T($"领取药水: {o.Label}", $"Take Potion: {o.Label}"))
+                    : E2Ev3Loc.T($"跳过药水: {o.Label}", $"Skip Potion: {o.Label}");
+                list.Add((want ? 30f : -5f, new CoopOptionSnap
+                {
+                    TargetSlot = 1,
+                    ActionKind = "reward_btn",
+                    OptionIndex = o.Index,
+                    PotionSlot = beltFull && want ? potSlot : -1,
+                    IsSkipOrDone = !want,
+                    ActionProb = want ? 0.85f : 0.15f,
+                    DisplayLabel = lbl,
+                }));
+            }
+            else if (o.Kind == "remove_card")
+            {
+                list.Add((38f, new CoopOptionSnap { TargetSlot = 1, ActionKind = "reward_btn", OptionIndex = o.Index, ActionProb = 0.8f, DisplayLabel = o.Label }));
+            }
+        }
+        list.Sort((a, b) => b.score.CompareTo(a.score));
+        if (list.Count == 0 || list[0].snap.IsSkipOrDone)
+        {
+            list.Insert(0, (1f, new CoopOptionSnap
+            {
+                TargetSlot = 1,
+                ActionKind = "proceed",
+                IsSkipOrDone = true,
+                ActionProb = 0.9f,
+                DisplayLabel = E2Ev3Loc.T("继续 / 跳过剩余战利品", "Proceed / Skip Remaining"),
+            }));
+        }
+        return BuildMacroCmd("rewards", vWinOut, list.Take(4).Select(x => x.snap).ToArray(), stateSeq);
+    }
+
+    static CoopActionCmdMsg? EvalGuestCardRewardOnHost(RunState s, Player guest, CoopGuestInfoMsg info, long stateSeq)
+    {
+        var offers = info.Offers ?? Array.Empty<CoopGuestOfferSnap>();
+        if (offers.Length == 0) return null;
+
+        var raw = new List<(float score, CoopOptionSnap snap)>();
+        float vWinOut = -1f;
+
+        if (offers.Length <= 4)
+        {
+            LiveRunSyncState r = default;
+            FillRunBase(s, guest, ref r, 3);
+            r.num_card_offers = offers.Length;
+            for (int j = 0; j < offers.Length; j++)
+            {
+                r.offer_card_ids[j] = offers[j].Id;
+                r.offer_card_upg[j] = (byte)(offers[j].Upgraded ? 1 : 0);
+                r.offer_card_ench_id[j] = (byte)Math.Clamp(offers[j].EnchantId, 0, 255);
+                r.offer_card_ench_amt[j] = (byte)Math.Clamp(offers[j].EnchantAmt, 0, 255);
+                r.offer_card_rarity[j] = (byte)Math.Clamp(offers[j].Rarity, 0, 3);
+            }
+            SyncLiveRun(_rsPtr, s, guest, ref r, IntPtr.Zero, IntPtr.Zero, cardRewardCanReroll: info.CanReroll ? 1 : 0);
+            e2e_v2_eval_run_state(_rsPtr, _net, out _, out _, out int nc, _candActs, _candSem, _candProbs, _candLogits, out vWinOut, out _, out _);
+            for (int k = 0; k < Math.Min(nc, 64); k++)
+            {
+                int act = _candActs[k];
+                if (act >= 119 && act < 119 + offers.Length)
+                {
+                    var o = offers[act - 119];
+                    raw.Add((_candLogits[k], new CoopOptionSnap
+                    {
+                        TargetSlot = 1,
+                        LocalActionId = act,
+                        ActionKind = "card_pick",
+                        OptionIndex = o.Index,
+                        ActionProb = _candProbs[k],
+                        DisplayLabel = o.Label,
+                    }));
+                }
+                else if (act == 411 && info.CanReroll)
+                {
+                    raw.Add((_candLogits[k], new CoopOptionSnap
+                    {
+                        TargetSlot = 1,
+                        LocalActionId = act,
+                        ActionKind = "card_pick",
+                        IsReroll = true,
+                        ActionProb = _candProbs[k],
+                        DisplayLabel = E2Ev3Loc.T("重随选牌", "Reroll Cards"),
+                    }));
+                }
+                else if (act == 123 && info.CanSkip)
+                {
+                    raw.Add((_candLogits[k], new CoopOptionSnap
+                    {
+                        TargetSlot = 1,
+                        LocalActionId = act,
+                        ActionKind = "card_pick",
+                        IsSkipOrDone = true,
+                        ActionProb = _candProbs[k],
+                        DisplayLabel = E2Ev3Loc.T("跳过选牌", "Skip"),
+                    }));
+                }
+            }
+        }
+        else
+        {
+            for (int off = 0; off < offers.Length; off += 4)
+            {
+                LiveRunSyncState rB = default;
+                FillRunBase(s, guest, ref rB, 3);
+                int cnt = Math.Min(4, offers.Length - off);
+                rB.num_card_offers = cnt;
+                for (int j = 0; j < cnt; j++)
+                {
+                    var o = offers[off + j];
+                    rB.offer_card_ids[j] = o.Id;
+                    rB.offer_card_upg[j] = (byte)(o.Upgraded ? 1 : 0);
+                    rB.offer_card_ench_id[j] = (byte)Math.Clamp(o.EnchantId, 0, 255);
+                    rB.offer_card_ench_amt[j] = (byte)Math.Clamp(o.EnchantAmt, 0, 255);
+                    rB.offer_card_rarity[j] = (byte)Math.Clamp(o.Rarity, 0, 3);
+                }
+                SyncLiveRun(_rsPtr, s, guest, ref rB, IntPtr.Zero, IntPtr.Zero);
+                e2e_v2_eval_run_state(_rsPtr, _net, out _, out _, out int ncB, _candActs, _candSem, _candProbs, _candLogits, out float vwB, out _, out _);
+                vWinOut = vwB;
+                float skipL = 0f;
+                for (int k = 0; k < Math.Min(ncB, 64); k++) if (_candActs[k] == 123) skipL = _candLogits[k];
+                for (int k = 0; k < Math.Min(ncB, 64); k++)
+                {
+                    int act = _candActs[k];
+                    if (act >= 119 && act < 119 + cnt)
+                    {
+                        var o = offers[off + (act - 119)];
+                        raw.Add((_candLogits[k] - skipL, new CoopOptionSnap
+                        {
+                            TargetSlot = 1,
+                            LocalActionId = act,
+                            ActionKind = "card_pick",
+                            OptionIndex = o.Index,
+                            DisplayLabel = o.Label,
+                        }));
+                    }
+                }
+            }
+            if (info.CanSkip)
+            {
+                raw.Add((0f, new CoopOptionSnap
+                {
+                    TargetSlot = 1,
+                    LocalActionId = 123,
+                    ActionKind = "card_pick",
+                    IsSkipOrDone = true,
+                    DisplayLabel = E2Ev3Loc.T("跳过选牌", "Skip"),
+                }));
+            }
+            SoftmaxCoopOptions(raw);
+        }
+
+        raw.Sort((a, b) => b.score.CompareTo(a.score));
+        return raw.Count > 0 ? BuildMacroCmd("card_reward", vWinOut, raw.Take(4).Select(x => x.snap).ToArray(), stateSeq) : null;
+    }
+
+    static CoopActionCmdMsg? EvalGuestDeckSelectOnHost(RunState s, Player guest, CoopGuestInfoMsg info, long stateSeq)
+    {
+        var offers = info.Offers ?? Array.Empty<CoopGuestOfferSnap>();
+        if (offers.Length == 0) return null;
+
+        LiveRunSyncState r = default;
+        FillRunBase(s, guest, ref r, 9);
+        r.deck_sel_purpose = Math.Max(0, info.DeckSelectPurpose);
+        r.deck_sel_remaining = Math.Clamp(info.RemainingPicks, 1, 5);
+        SyncLiveRun(_rsPtr, s, guest, ref r, IntPtr.Zero, IntPtr.Zero);
+        e2e_v2_eval_run_state(_rsPtr, _net, out _, out _, out int nc, _candActs, _candSem, _candProbs, _candLogits, out float vWin, out _, out _);
+
+        // Map (cardId, upgraded) -> best logit/prob from deck group candidates [200..259]
+        var scoreByCard = new Dictionary<(int cid, int upg), (float lg, float prob)>();
+        float skipLg = -1e9f, skipProb = 0f;
+        for (int k = 0; k < Math.Min(nc, 64); k++)
+        {
+            int act = _candActs[k];
+            if (act == 412)
+            {
+                skipLg = _candLogits[k];
+                skipProb = _candProbs[k];
+            }
+            else if (act >= 200 && act <= 259)
+            {
+                int grp = act - 200;
+                if (e2e_v2_get_deck_group(_rsPtr, grp, out int gCid, out int gUpg, out _, out _, out _, out _) != 0)
+                {
+                    var key = (gCid, gUpg);
+                    if (!scoreByCard.TryGetValue(key, out var prev) || _candLogits[k] > prev.lg)
+                        scoreByCard[key] = (_candLogits[k], _candProbs[k]);
+                }
+            }
+        }
+
+        var list = new List<(float score, CoopOptionSnap snap)>();
+        var seenKey = new HashSet<(int cid, int upg)>();
+        foreach (var o in offers)
+        {
+            var key = (o.Id, o.Upgraded ? 1 : 0);
+            if (!seenKey.Add(key)) continue;
+            if (scoreByCard.TryGetValue(key, out var sc))
+            {
+                list.Add((sc.lg, new CoopOptionSnap
+                {
+                    TargetSlot = 1,
+                    ActionKind = "deck_card",
+                    OptionIndex = o.Index,
+                    ActionProb = sc.prob,
+                    DisplayLabel = o.Label,
+                }));
+            }
+        }
+        if (info.CanSkip && skipLg > -1e8f)
+        {
+            list.Add((skipLg, new CoopOptionSnap
+            {
+                TargetSlot = 1,
+                ActionKind = "deck_card",
+                IsSkipOrDone = true,
+                ActionProb = skipProb,
+                DisplayLabel = E2Ev3Loc.T("跳过 / 取消", "Skip / Cancel"),
+            }));
+        }
+        list.Sort((a, b) => b.score.CompareTo(a.score));
+        return list.Count > 0 ? BuildMacroCmd("deck_select", vWin, list.Take(4).Select(x => x.snap).ToArray(), stateSeq) : null;
+    }
+
+    static void SoftmaxCoopOptions(List<(float score, CoopOptionSnap snap)> list)
+    {
+        if (list.Count == 0) return;
+        float mx = list.Max(x => x.score);
+        double sum = 0.0;
+        var exps = new double[list.Count];
+        for (int i = 0; i < list.Count; i++) { exps[i] = Math.Exp(list[i].score - mx); sum += exps[i]; }
+        float inv = sum > 0.0 ? (float)(1.0 / sum) : 1f / list.Count;
+        for (int i = 0; i < list.Count; i++) list[i].snap.ActionProb = (float)exps[i] * inv;
+    }
+
+    static CoopActionCmdMsg BuildMacroCmd(string screenKind, float vWin, CoopOptionSnap[] topOpts, long stateSeq)
+    {
+        var best = topOpts[0];
+        return new CoopActionCmdMsg
+        {
+            Type = "action_cmd",
+            StateSeq = stateSeq,
+            TargetSlot = 1,
+            Phase = "guest_macro:" + screenKind,
+            LocalActionId = best.LocalActionId,
+            ActionKind = best.ActionKind,
+            OptionIndex = best.OptionIndex,
+            WinProb = vWin >= 0f ? Math.Clamp(vWin, 0f, 1f) : -1f,
+            ActionProb = best.ActionProb,
+            DisplayLabel = best.DisplayLabel,
+            TopOptions = topOpts,
+        };
+    }
+
+    // =========================================================================
+    // 3. GUEST-SIDE: Re-bind Host macro decision to Guest's live Godot/STS2 UI!
+    // =========================================================================
+    public static AdviceResult? BindGuestMacroAdvice(RunState s, Player me, CoopActionCmdMsg cmd)
+    {
+        if (cmd == null || string.IsNullOrEmpty(cmd.Phase) || !cmd.Phase.StartsWith("guest_macro:", StringComparison.Ordinal))
+            return null;
+
+        string screenKind = cmd.Phase.Substring("guest_macro:".Length);
+        var srcOpts = cmd.TopOptions is { Length: > 0 }
+            ? cmd.TopOptions
+            : new[]
+            {
+                new CoopOptionSnap
+                {
+                    TargetSlot = 1,
+                    LocalActionId = cmd.LocalActionId,
+                    ActionKind = cmd.ActionKind,
+                    OptionIndex = cmd.OptionIndex,
+                    ActionProb = cmd.ActionProb,
+                    DisplayLabel = cmd.DisplayLabel,
+                }
+            };
+
+        Control? topOv = GetVisibleTopOverlay();
+        var ranked = new List<RankedOption>(srcOpts.Length);
+
+        // Pre-fetch live screen collections once for instant binding
+        IReadOnlyList<EventOption>? evOpts = null;
+        if (screenKind == "event" && s.CurrentRoom is EventRoom evRm)
+        {
+            EventModel? lev = null;
+            try { lev = RunManager.Instance?.EventSynchronizer?.GetLocalEvent(); } catch { }
+            lev ??= evRm.LocalMutableEvent;
+            evOpts = lev?.CurrentOptions;
+        }
+        IReadOnlyList<RestSiteOption>? restOpts = (screenKind == "rest")
+            ? ((s.CurrentRoom as RestSiteRoom)?.Options ?? NRestSiteRoom.Instance?.Options)
+            : null;
+        List<MerchantEntry>? shopEntries = (screenKind == "shop")
+            ? RunManager.Instance?.MerchantSynchronizer?.GetLocalInventory()?.AllEntries?.ToList()
+            : null;
+        List<Reward>? liveRewards = (screenKind == "rewards" && topOv is NRewardsScreen rwS && FRewardsSet?.GetValue(rwS) is RewardsSet rset)
+            ? GetVisibleRewardsList(rset, rwS)
+            : null;
+        IReadOnlyList<CardCreationResult>? rewCardOpts = (screenKind == "card_reward" && topOv is NCardRewardSelectionScreen crS)
+            ? FRewardOpts?.GetValue(crS) as IReadOnlyList<CardCreationResult>
+            : null;
+        IReadOnlyList<CardModel>? chooseCards = (screenKind == "card_reward" && topOv is NChooseACardSelectionScreen chS)
+            ? FChooseCards?.GetValue(chS) as IReadOnlyList<CardModel>
+            : null;
+        IReadOnlyList<RelicModel>? liveRelics = (screenKind == "relic_choice" && topOv is NChooseARelicSelection rlS)
+            ? FChooseRelics?.GetValue(rlS) as IReadOnlyList<RelicModel>
+            : (screenKind == "treasure" ? RunManager.Instance?.TreasureRoomRelicSynchronizer?.CurrentRelics : null);
+        IReadOnlyList<CardModel>? deckCards = (screenKind == "deck_select" && topOv is NCardGridSelectionScreen grS)
+            ? FGridCards?.GetValue(grS) as IReadOnlyList<CardModel>
+            : null;
+
+        foreach (var o in srcOpts)
+        {
+            MapPoint? mp = null;
+            EventOption? evOpt = null;
+            RestSiteOption? restOpt = null;
+            MerchantEntry? shopEntry = null;
+            Reward? rew = null;
+            CardModel? card = null;
+            RelicModel? relic = null;
+
+            if (o.ActionKind == "map_node" && o.MapCol >= 0 && o.MapRow >= 0 && s.Map != null)
+            {
+                mp = s.Map.GetAllMapPoints().FirstOrDefault(p => p.coord.col == o.MapCol && p.coord.row == o.MapRow);
+            }
+            else if (o.ActionKind == "event_opt" && evOpts != null && o.OptionIndex >= 0 && o.OptionIndex < evOpts.Count)
+            {
+                evOpt = evOpts[o.OptionIndex];
+            }
+            else if (o.ActionKind == "rest_opt" && restOpts != null && o.OptionIndex >= 0 && o.OptionIndex < restOpts.Count)
+            {
+                restOpt = restOpts[o.OptionIndex];
+            }
+            else if (o.ActionKind == "shop_item" && shopEntries != null && o.OptionIndex >= 0 && o.OptionIndex < shopEntries.Count)
+            {
+                shopEntry = shopEntries[o.OptionIndex];
+                if (shopEntry is MerchantCardEntry mce) card = mce.CreationResult?.Card;
+            }
+            else if (o.ActionKind == "reward_btn" && liveRewards != null && o.OptionIndex >= 0 && o.OptionIndex < liveRewards.Count)
+            {
+                rew = liveRewards[o.OptionIndex];
+            }
+            else if (o.ActionKind == "card_pick" && !o.IsSkipOrDone && !o.IsReroll)
+            {
+                if (rewCardOpts != null && o.OptionIndex >= 0 && o.OptionIndex < rewCardOpts.Count)
+                    card = rewCardOpts[o.OptionIndex].Card;
+                else if (chooseCards != null && o.OptionIndex >= 0 && o.OptionIndex < chooseCards.Count)
+                    card = chooseCards[o.OptionIndex];
+            }
+            else if (o.ActionKind == "relic_pick" && liveRelics != null && o.OptionIndex >= 0 && o.OptionIndex < liveRelics.Count)
+            {
+                relic = liveRelics[o.OptionIndex];
+            }
+            else if (o.ActionKind == "deck_card" && !o.IsSkipOrDone && deckCards != null && o.OptionIndex >= 0 && o.OptionIndex < deckCards.Count)
+            {
+                card = deckCards[o.OptionIndex];
+            }
+
+            ranked.Add(new RankedOption(
+                o.DisplayLabel,
+                o.ActionProb,
+                o.ActionProb,
+                Card: card,
+                EnvActId: o.LocalActionId,
+                IsSkipOrDone: o.IsSkipOrDone,
+                IsReroll: o.IsReroll,
+                MapPoint: mp,
+                EventOption: evOpt,
+                RestOption: restOpt,
+                ShopEntry: shopEntry,
+                PotionSlot: o.PotionSlot,
+                Reward: rew,
+                Relic: relic,
+                IsChestOpen: o.IsChestOpen));
+        }
+
+        string screenTag = screenKind switch
+        {
+            "map" => E2Ev3Loc.T("双人 · 地图选路", "2P · Map"),
+            "event" => E2Ev3Loc.T("双人 · 事件", "2P · Event"),
+            "rest" => E2Ev3Loc.T("双人 · 篝火", "2P · Rest Site"),
+            "shop" => E2Ev3Loc.T("双人 · 商店", "2P · Shop"),
+            "treasure" => E2Ev3Loc.T("双人 · 宝箱", "2P · Treasure"),
+            "rewards" => E2Ev3Loc.T("双人 · 战利品", "2P · Rewards"),
+            "card_reward" => E2Ev3Loc.T("双人 · 选牌", "2P · Card Pick"),
+            "relic_choice" => E2Ev3Loc.T("双人 · 选遗物", "2P · Relic Pick"),
+            "deck_select" => E2Ev3Loc.T("双人 · 牌组选择", "2P · Deck Select"),
+            _ => E2Ev3Loc.T("双人 · 房客", "2P · Guest"),
+        };
+        string summary = cmd.WinProb >= 0f
+            ? $"{E2Ev3Loc.T("推荐", "Best")}: {cmd.DisplayLabel} | {E2Ev3Loc.T("胜率", "Win")}={cmd.WinProb * 100f:F1}%"
+            : $"{E2Ev3Loc.T("推荐", "Best")}: {cmd.DisplayLabel}";
+        return new AdviceResult(screenTag, cmd.WinProb, summary, ranked);
+    }
+}

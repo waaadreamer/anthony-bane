@@ -108,6 +108,9 @@ public static class CoopCoordinator
     public static void Tick()
     {
         if (!_cfg.Enabled) return;
+        // Flush STS2 P2P outbound queue on every call (60 FPS from AdvisorOverlay) for ~1-frame latency!
+        CoopSts2Transport.FlushOnMainThread();
+
         long nowMs = Environment.TickCount64;
         if (nowMs - _lastTickMs < _cfg.PollIntervalMs) return;
         _lastTickMs = nowMs;
@@ -118,6 +121,10 @@ public static class CoopCoordinator
             if (HasRunningSession) Shutdown();
             return;
         }
+
+        // Wait until NetService is initialized in auto mode so Host never briefly starts as Guest during load!
+        if (ConfiguredRole == "auto" && RunManager.Instance?.NetService == null)
+            return;
 
         // R2 L4 P2-3: Resolve IsHostRole BEFORE LocalSlot so fallback uses up-to-date role!
         bool isHost = ResolveIsHost(rs);
@@ -160,18 +167,27 @@ public static class CoopCoordinator
     public static string GetStatusSummary()
     {
         if (!IsActive2P) return "";
+        bool isSts2 = !string.Equals((_cfg.Transport ?? "sts2").Trim(), "tcp", StringComparison.OrdinalIgnoreCase);
         if (IsHostRole)
         {
             string g = IsHostGuestConnected
-                ? E2Ev3Loc.T("房客已连", "Guest OK")
-                : E2Ev3Loc.T($"待房客 {GetLocalLanIpHint()}:{_cfg.Port}", $"Wait Guest {GetLocalLanIpHint()}:{_cfg.Port}");
+                ? E2Ev3Loc.T(isSts2 ? "房客已连(STS2)" : "房客已连", isSts2 ? "Guest OK (STS2)" : "Guest OK")
+                : (isSts2
+                    ? E2Ev3Loc.T("待房客同步(STS2)", "Wait Guest (STS2)")
+                    : E2Ev3Loc.T($"待房客 {GetLocalLanIpHint()}:{_cfg.Port}", $"Wait Guest {GetLocalLanIpHint()}:{_cfg.Port}"));
             var dec = _hostServer?.LatestDecision;
             if (dec == null)
                 return E2Ev3Loc.T($"房主(P{LocalSlot}) · {g} | 等待战斗回合", $"Host(P{LocalSlot}) · {g} | Waiting turn");
             if (dec.ActionKind == "error")
+            {
+                if (!CoopNativeCore.IsLoaded && (_cfg.InferenceBackend ?? "auto").Trim().ToLowerInvariant() != "tcp")
+                    return E2Ev3Loc.T(
+                        $"房主 · {g} | 缺少 coop_2p_a10_v1_stsn27_int8.bin",
+                        $"Host · {g} | Missing coop_2p_a10_v1_stsn27_int8.bin");
                 return E2Ev3Loc.T(
                     $"房主 · {g} | 未连推理服 ({_cfg.InferenceHost}:{_cfg.InferencePort})",
                     $"Host · {g} | Inference offline ({_cfg.InferenceHost}:{_cfg.InferencePort})");
+            }
             string turnTag = dec.TargetSlot == LocalSlot
                 ? E2Ev3Loc.T("轮到你: ", "YOUR TURN: ")
                 : E2Ev3Loc.T($"队友P{dec.TargetSlot}: ", $"P{dec.TargetSlot} ACTS: ");
@@ -180,13 +196,20 @@ public static class CoopCoordinator
         else
         {
             string h = IsGuestConnectedToHost
-                ? E2Ev3Loc.T("已连房主", "Host OK")
-                : E2Ev3Loc.T($"连接房主 {_cfg.HostAddress}:{_cfg.Port}...", $"Connecting {_cfg.HostAddress}:{_cfg.Port}...");
+                ? E2Ev3Loc.T(isSts2 ? "已连房主(STS2)" : "已连房主", isSts2 ? "Host OK (STS2)" : "Host OK")
+                : (isSts2
+                    ? E2Ev3Loc.T("等待房主同步(STS2)...", "Waiting Host (STS2)...")
+                    : E2Ev3Loc.T($"连接房主 {_cfg.HostAddress}:{_cfg.Port}...", $"Connecting {_cfg.HostAddress}:{_cfg.Port}..."));
             var dec = _guestClient?.LatestHostCommand;
             if (dec == null)
                 return E2Ev3Loc.T($"房客(P{LocalSlot}) · {h} | 等待指令", $"Guest(P{LocalSlot}) · {h} | Waiting");
             if (dec.ActionKind == "error")
                 return E2Ev3Loc.T($"房客 · {h} | 房主推理服异常", $"Guest · {h} | Host inference error");
+            if (dec.Phase != null && dec.Phase.StartsWith("guest_macro:", StringComparison.Ordinal))
+            {
+                string winPart = dec.WinProb >= 0f ? $" | {E2Ev3Loc.T("胜率", "Win")} {dec.WinProb * 100f:F1}%" : "";
+                return $"P{LocalSlot} · {h}{winPart} | {E2Ev3Loc.T("推荐: ", "Best: ")}{dec.DisplayLabel}";
+            }
             string turnTag = dec.TargetSlot == LocalSlot
                 ? E2Ev3Loc.T("轮到你: ", "YOUR TURN: ")
                 : E2Ev3Loc.T($"等待队友P{dec.TargetSlot}: ", $"WAIT P{dec.TargetSlot}: ");
@@ -204,6 +227,10 @@ public static class CoopCoordinator
         var dec = GetLatestDecision();
         if (dec == null || dec.ActionKind == "wait" || dec.ActionKind == "error")
             return null;
+
+        // Thin Guest non-combat / modal advice computed on Host CPU and bound live to Guest UI!
+        if (!IsHostRole && dec.Phase != null && dec.Phase.StartsWith("guest_macro:", StringComparison.Ordinal))
+            return E2Ev3ModAdvisor.BindGuestMacroAdvice(rs, me, dec);
 
         var liveEnemies = new List<Creature>(6);
         if (cs != null)
@@ -319,7 +346,10 @@ public static class CoopCoordinator
         // A4 P1-1: Prefer authoritative STS2 NetService host detection; fall back to Players[0] check.
         try
         {
-            string? netType = RunManager.Instance?.NetService?.Type.ToString();
+            var netSvc = RunManager.Instance?.NetService;
+            if (netSvc is MegaCrit.Sts2.Core.Multiplayer.NetHostGameService) return true;
+            if (netSvc is MegaCrit.Sts2.Core.Multiplayer.NetClientGameService) return false;
+            string? netType = netSvc?.Type.ToString();
             if (string.Equals(netType, "Host", StringComparison.OrdinalIgnoreCase)) return true;
             if (string.Equals(netType, "Client", StringComparison.OrdinalIgnoreCase)) return false;
         }

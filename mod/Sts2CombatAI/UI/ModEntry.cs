@@ -53,6 +53,7 @@ public static class ModEntry
 
             _harmony = new Harmony("com.sts2rl.combat_ai_v31");
             E2Ev3ScreenHooks.Install(_harmony);
+            Coop.CoopSts2Transport.InstallHooks(_harmony);
             Coop.CoopCoordinator.Initialize(modDir);
 
             var post = typeof(ModEntry).GetMethod(nameof(OnNodeReady), BindingFlags.Static | BindingFlags.NonPublic)!;
@@ -68,24 +69,44 @@ public static class ModEntry
 
             if (Coop.CoopCoordinator.ConfiguredRole == "guest")
             {
-                // A4 P1-6: Thin Guest mode never loads 1P native neural weights locally!
-                GD.Print("[Sts2CombatAI] Configured as 2P Guest -> skipped loading local 1P neural models.");
-            }
-            else if (unifiedBin != null)
-            {
-                // v4.0 Unified 6-Character Foundation Model (STSN v26 INT8, ~5ms/eval on CPU, zero GPU required)
-                E2Ev3ModAdvisor.InitUnified(unifiedBin, useInt8: 1);
-                GD.Print($"[Sts2CombatAI] Loaded E2E v4.0 Unified 6-Char Foundation model: {unifiedBin}");
-            }
-            else if (ironcladBin != null || silentBin != null || foolBin != null || necroBin != null || regentBin != null || defectBin != null)
-            {
-                // Default useInt8=0 (Exact FP32, ~5ms/eval, exact parity with A10 real-game benchmarks)
-                E2Ev3ModAdvisor.InitHexa(ironcladBin, silentBin, foolBin, necroBin, regentBin, defectBin, useInt8: 0);
-                GD.Print($"[Sts2CombatAI] Loaded E2E v3.1 models: Ironclad={ironcladBin ?? "none"}, Silent={silentBin ?? "none"}, Fool={foolBin ?? "none"}, Necrobinder={necroBin ?? "none"}, Regent={regentBin ?? "none"}, Defect={defectBin ?? "none"}");
+                // A4 P1-6: Thin Guest mode never loads 1P or 2P native neural weights locally!
+                GD.Print("[Sts2CombatAI] Configured as 2P Guest -> skipped loading local 1P/2P neural models.");
             }
             else
             {
-                GD.PrintErr($"[Sts2CombatAI] No model files found in {modDir} (expected all_6char_a10_e2e_v40_stsn26.bin or per-character *_a10_e2e_v31_stsn25.bin)");
+                if (unifiedBin != null)
+                {
+                    // v4.0 Unified 6-Character Foundation Model (STSN v26 INT8, ~5ms/eval on CPU, zero GPU required)
+                    E2Ev3ModAdvisor.InitUnified(unifiedBin, useInt8: 1);
+                    GD.Print($"[Sts2CombatAI] Loaded E2E v4.0 Unified 6-Char Foundation model: {unifiedBin}");
+                }
+                else if (ironcladBin != null || silentBin != null || foolBin != null || necroBin != null || regentBin != null || defectBin != null)
+                {
+                    // Default useInt8=0 (Exact FP32, ~5ms/eval, exact parity with A10 real-game benchmarks)
+                    E2Ev3ModAdvisor.InitHexa(ironcladBin, silentBin, foolBin, necroBin, regentBin, defectBin, useInt8: 0);
+                    GD.Print($"[Sts2CombatAI] Loaded E2E v3.1 models: Ironclad={ironcladBin ?? "none"}, Silent={silentBin ?? "none"}, Fool={foolBin ?? "none"}, Necrobinder={necroBin ?? "none"}, Regent={regentBin ?? "none"}, Defect={defectBin ?? "none"}");
+                }
+                else
+                {
+                    GD.Print($"[Sts2CombatAI] No local 1P model files in {modDir} (OK for 2P Thin Guest mode).");
+                }
+
+                // Auto-load native C++20 INT8 STSN-2P (v27) on Host PC (zero Python, zero GPU!)
+                string? coopBin = Path.Combine(modDir, "coop_2p_a10_v1_stsn27_int8.bin");
+                if (!File.Exists(coopBin))
+                {
+                    coopBin = null;
+                    try
+                    {
+                        var found = Directory.GetFiles(modDir, "coop_2p*.bin");
+                        if (found.Length > 0) coopBin = found[0];
+                    }
+                    catch { }
+                }
+                if (coopBin != null)
+                {
+                    Coop.CoopNativeCore.Init(coopBin, useInt8: 1);
+                }
             }
 
             if (NGame.Instance != null)

@@ -36,13 +36,25 @@ public sealed class CoopHostServer : IDisposable
     long _cmdSeq;
     long _lastDispatchedSeq;
     long _lastInferErrMs;
+    string _lastGuestMacroKey = "";
     bool _sentWaitToGuest;
     volatile bool _evalBusy;
     volatile bool _disposed;
 
+    bool UseSts2Transport => !string.Equals((_cfg.Transport ?? "sts2").Trim(), "tcp", StringComparison.OrdinalIgnoreCase);
+    bool UseTcpTransport => string.Equals((_cfg.Transport ?? "sts2").Trim(), "tcp", StringComparison.OrdinalIgnoreCase)
+                         || string.Equals((_cfg.Transport ?? "sts2").Trim(), "both", StringComparison.OrdinalIgnoreCase);
+
     public CoopGuestInfoMsg? LatestGuestInfo { get; private set; }
     public CoopActionCmdMsg? LatestDecision { get; private set; }
-    public bool GuestConnected { get { lock (_guestLock) { return _guestWriter != null; } } }
+    public bool GuestConnected
+    {
+        get
+        {
+            if (UseSts2Transport && CoopSts2Transport.IsHostGuestLinkAlive) return true;
+            lock (_guestLock) { return _guestWriter != null; }
+        }
+    }
 
     public CoopHostServer(CoopConfig cfg)
     {
@@ -53,20 +65,54 @@ public sealed class CoopHostServer : IDisposable
     {
         if (_cts != null || _disposed) return;
         var cts = new CancellationTokenSource();
+        _cts = cts;
+
+        if (UseSts2Transport)
+        {
+            CoopSts2Transport.RegisterHostHandler(OnSts2GuestMessage);
+            GD.Print("[Sts2CombatAI.Coop] Host server active on native STS2 P2P channel (zero IP/firewall).");
+        }
+
+        if (UseTcpTransport)
+        {
+            try
+            {
+                _listener = new TcpListener(IPAddress.Any, _cfg.Port);
+                _listener.Start();
+                _ = Task.Run(() => AcceptLoopAsync(cts.Token));
+                GD.Print($"[Sts2CombatAI.Coop] Host TCP server listening on port {_cfg.Port}");
+            }
+            catch (Exception ex)
+            {
+                _listener = null;
+                GD.PrintErr($"[Sts2CombatAI.Coop] Failed to bind Host TCP port {_cfg.Port}: {ex.Message}");
+            }
+        }
+    }
+
+    void OnSts2GuestMessage(ulong peerId, string json)
+    {
+        if (_disposed || string.IsNullOrWhiteSpace(json)) return;
         try
         {
-            _listener = new TcpListener(IPAddress.Any, _cfg.Port);
-            _listener.Start();
-            _cts = cts;
-            _ = Task.Run(() => AcceptLoopAsync(cts.Token));
-            GD.Print($"[Sts2CombatAI.Coop] Host server listening on TCP port {_cfg.Port}");
+            bool firstInfo = LatestGuestInfo == null;
+            var msg = JsonSerializer.Deserialize<CoopGuestInfoMsg>(json, CoopJson.Options);
+            if (msg != null)
+            {
+                LatestGuestInfo = msg;
+                if (firstInfo)
+                {
+                    GD.Print($"[Sts2CombatAI.Coop] Guest {peerId} linked via native STS2 P2P channel!");
+                    var dec = LatestDecision;
+                    if (dec != null)
+                    {
+                        string line = JsonSerializer.Serialize(dec, CoopJson.Options);
+                        CoopSts2Transport.EnqueueHostToGuest(line);
+                    }
+                }
+            }
         }
-        catch (Exception ex)
-        {
-            cts.Dispose();
-            _listener = null;
-            GD.PrintErr($"[Sts2CombatAI.Coop] Failed to bind Host TCP port {_cfg.Port}: {ex.Message}");
-        }
+        catch { }
     }
 
     async Task AcceptLoopAsync(CancellationToken ct)
@@ -162,34 +208,82 @@ public sealed class CoopHostServer : IDisposable
     public void TickOnMainThread()
     {
         if (_evalBusy || _disposed) return;
+
+        // 1. Whenever Guest is on a non-combat screen or modal (Neow/Events/Map/Rewards/CardPick/Shop/Rest/Treasure/DeckSelect),
+        //    evaluate Guest's screen directly on Host's CPU using Guest's lockstep Player + Host's 1P Unified model!
+        var gInfo = LatestGuestInfo;
+        string gKind = (gInfo?.ScreenKind ?? "none").Trim().ToLowerInvariant();
+        bool guestNeedsMacro = gInfo != null && gKind != "none" && gKind != "combat" && gKind != "hand_select";
+        if (guestNeedsMacro && E2Ev3ModAdvisor.IsReady)
+        {
+            var rs = MegaCrit.Sts2.Core.Runs.RunManager.Instance?.DebugOnlyGetState();
+            if (rs != null && rs.Players.Count == 2)
+            {
+                var guestPlayer = rs.Players[1];
+                if (gInfo!.PlayerNetId != 0)
+                {
+                    foreach (var p in rs.Players)
+                        if (p.NetId == gInfo.PlayerNetId) { guestPlayer = p; break; }
+                }
+                string mKey = $"{gInfo.StateSeq}|{gKind}|{rs.TotalFloor}|{rs.CurrentRoom?.GetType().Name}|{guestPlayer.Creature?.CurrentHp}|{guestPlayer.Gold}|{guestPlayer.Deck?.Cards?.Count}";
+                if (mKey != _lastGuestMacroKey)
+                {
+                    long mSeq = Interlocked.Increment(ref _stateSeq);
+                    try
+                    {
+                        var macroCmd = E2Ev3ModAdvisor.EvaluateGuestMacroOnHost(rs, guestPlayer, gInfo, mSeq);
+                        if (macroCmd != null)
+                        {
+                            _lastGuestMacroKey = mKey;
+                            macroCmd.CommandId = Interlocked.Increment(ref _cmdSeq);
+                            lock (_guestLock) { _sentWaitToGuest = false; }
+                            _ = SendToGuestAsync(macroCmd);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        LogInferErrorRateLimited($"Guest macro eval error ({gKind}): {ex.Message}");
+                    }
+                }
+            }
+        }
+        else if (!guestNeedsMacro)
+        {
+            _lastGuestMacroKey = "";
+        }
+
         long seq = Interlocked.Increment(ref _stateSeq);
         if (!CoopStateExtractor.TryExtractSnapshot(seq, LatestGuestInfo, out var snap) ||
             snap.LegalCandidates.Length == 0)
         {
             LatestDecision = null;
-            // R2 L4 P1-1 FIX: Clear stale combat command on Guest HUD during enemy turn / macro phases!
-            bool shouldNotifyWait = false;
-            lock (_guestLock)
+            // Only send "wait" to Guest when Guest is NOT currently viewing a macro advice screen!
+            if (!guestNeedsMacro)
             {
-                if (_guestWriter != null && !_sentWaitToGuest)
+                bool shouldNotifyWait = false;
+                lock (_guestLock)
                 {
-                    _sentWaitToGuest = true;
-                    shouldNotifyWait = true;
+                    bool anyGuest = _guestWriter != null || (UseSts2Transport && CoopSts2Transport.IsHostGuestLinkAlive);
+                    if (anyGuest && !_sentWaitToGuest)
+                    {
+                        _sentWaitToGuest = true;
+                        shouldNotifyWait = true;
+                    }
                 }
-            }
-            if (shouldNotifyWait)
-            {
-                var waitCmd = new CoopActionCmdMsg
+                if (shouldNotifyWait)
                 {
-                    CommandId = Interlocked.Increment(ref _cmdSeq),
-                    StateSeq = seq,
-                    TargetSlot = -1,
-                    Phase = snap?.Phase ?? "wait",
-                    ActionKind = "wait",
-                    WinProb = 0.5f,
-                    DisplayLabel = "Waiting for player turn...",
-                };
-                _ = SendToGuestAsync(waitCmd);
+                    var waitCmd = new CoopActionCmdMsg
+                    {
+                        CommandId = Interlocked.Increment(ref _cmdSeq),
+                        StateSeq = seq,
+                        TargetSlot = -1,
+                        Phase = snap?.Phase ?? "wait",
+                        ActionKind = "wait",
+                        WinProb = 0.5f,
+                        DisplayLabel = "Waiting for player turn...",
+                    };
+                    _ = SendToGuestAsync(waitCmd);
+                }
             }
             return;
         }
@@ -245,28 +339,26 @@ public sealed class CoopHostServer : IDisposable
             semHeld = true;
             if (_disposed) return;
 
-            // R2 L4 P1-6 & R4 L4 P1-1/P2-1 FIX:
-            // Link timeoutCts with Host shutdown token, retry once on first stale-socket EOF,
-            // and fall through `finally` (no early `return;`!) so error commands ALWAYS reach Guest HUD!
-            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(hostToken);
-            timeoutCts.CancelAfter(TimeSpan.FromMilliseconds(1500));
-            string payload = JsonSerializer.Serialize(snap, CoopJson.Options);
-            string? respLine = null;
-            for (int attempt = 0; attempt < 2; attempt++)
+            string backend = (_cfg.InferenceBackend ?? "auto").Trim().ToLowerInvariant();
+            if (backend != "tcp" && CoopNativeCore.IsLoaded)
             {
-                await EnsureInferenceConnectedLocked(timeoutCts.Token).ConfigureAwait(false);
-                if (_disposed || _inferWriter == null || _inferReader == null) return;
-                await _inferWriter.WriteLineAsync(payload.AsMemory(), timeoutCts.Token).ConfigureAwait(false);
-                respLine = await _inferReader.ReadLineAsync(timeoutCts.Token).ConfigureAwait(false);
-                if (!string.IsNullOrWhiteSpace(respLine)) break;
-                CloseInferenceLocked();
+                // Native in-process C++20 INT8 STSN-2P (zero Python, zero GPU, zero localhost TCP!)
+                var nativeCmd = CoopNativeCore.EvalLiveCombat(snap);
+                if (nativeCmd != null && !_disposed)
+                {
+                    nativeCmd.CommandId = Interlocked.Increment(ref _cmdSeq);
+                    nativeCmd.StateSeq = snap.StateSeq;
+                    LatestDecision = nativeCmd;
+                    if (nativeCmd.ActionKind == "error")
+                        LogInferErrorRateLimited($"Native 2P inference error: {nativeCmd.StatusText}");
+                    cmdToSend = nativeCmd;
+                }
             }
-
-            if (string.IsNullOrWhiteSpace(respLine))
+            else if (backend == "native")
             {
                 if (!_disposed)
                 {
-                    var eofCmd = new CoopActionCmdMsg
+                    var missCmd = new CoopActionCmdMsg
                     {
                         CommandId = Interlocked.Increment(ref _cmdSeq),
                         StateSeq = snap.StateSeq,
@@ -274,28 +366,64 @@ public sealed class CoopHostServer : IDisposable
                         Phase = snap.Phase,
                         ActionKind = "error",
                         WinProb = 0.5f,
-                        DisplayLabel = "AI server disconnected",
-                        StatusText = "Empty response from inference server",
+                        DisplayLabel = "Missing coop_2p*.bin",
+                        StatusText = "Native 2P STSN v27 weights not loaded",
                     };
-                    LatestDecision = eofCmd;
-                    cmdToSend = eofCmd;
+                    LatestDecision = missCmd;
+                    cmdToSend = missCmd;
                 }
             }
             else
             {
-                var cmd = JsonSerializer.Deserialize<CoopActionCmdMsg>(respLine, CoopJson.Options);
-                if (cmd != null)
+                // Optional TCP inference backend (e.g. external GPU coop_live_server.py)
+                using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(hostToken);
+                timeoutCts.CancelAfter(TimeSpan.FromMilliseconds(1500));
+                string payload = JsonSerializer.Serialize(snap, CoopJson.Options);
+                string? respLine = null;
+                for (int attempt = 0; attempt < 2; attempt++)
                 {
-                    cmd.CommandId = Interlocked.Increment(ref _cmdSeq);
-                    cmd.StateSeq = snap.StateSeq;
-                    LatestDecision = cmd;
+                    await EnsureInferenceConnectedLocked(timeoutCts.Token).ConfigureAwait(false);
+                    if (_disposed || _inferWriter == null || _inferReader == null) return;
+                    await _inferWriter.WriteLineAsync(payload.AsMemory(), timeoutCts.Token).ConfigureAwait(false);
+                    respLine = await _inferReader.ReadLineAsync(timeoutCts.Token).ConfigureAwait(false);
+                    if (!string.IsNullOrWhiteSpace(respLine)) break;
+                    CloseInferenceLocked();
+                }
 
-                    if (cmd.ActionKind == "error")
+                if (string.IsNullOrWhiteSpace(respLine))
+                {
+                    if (!_disposed)
                     {
-                        LogInferErrorRateLimited($"Inference returned error: {cmd.StatusText}");
+                        var eofCmd = new CoopActionCmdMsg
+                        {
+                            CommandId = Interlocked.Increment(ref _cmdSeq),
+                            StateSeq = snap.StateSeq,
+                            TargetSlot = -1,
+                            Phase = snap.Phase,
+                            ActionKind = "error",
+                            WinProb = 0.5f,
+                            DisplayLabel = "AI server disconnected",
+                            StatusText = "Empty response from inference server",
+                        };
+                        LatestDecision = eofCmd;
+                        cmdToSend = eofCmd;
                     }
-                    // R2 L4 P1-1: Forward BOTH normal decisions and errors to Guest (never leave Guest stale!).
-                    cmdToSend = cmd;
+                }
+                else
+                {
+                    var cmd = JsonSerializer.Deserialize<CoopActionCmdMsg>(respLine, CoopJson.Options);
+                    if (cmd != null)
+                    {
+                        cmd.CommandId = Interlocked.Increment(ref _cmdSeq);
+                        cmd.StateSeq = snap.StateSeq;
+                        LatestDecision = cmd;
+
+                        if (cmd.ActionKind == "error")
+                        {
+                            LogInferErrorRateLimited($"Inference returned error: {cmd.StatusText}");
+                        }
+                        cmdToSend = cmd;
+                    }
                 }
             }
         }
@@ -379,13 +507,20 @@ public sealed class CoopHostServer : IDisposable
             semHeld = true;
             // R3 L4 P2-1 FIX: Drop out-of-order commands so an older combat decision never overwrites a newer wait/decision!
             if (cmd.StateSeq > 0 && cmd.StateSeq < _lastDispatchedSeq) return;
+            if (cmd.StateSeq > _lastDispatchedSeq) _lastDispatchedSeq = cmd.StateSeq;
+
+            // Primary path: native STS2 Steam P2P / ENet channel (zero IP / zero firewall!)
+            if (UseSts2Transport)
+            {
+                CoopSts2Transport.EnqueueHostToGuest(line);
+            }
+
             lock (_guestLock)
             {
                 w = _guestWriter;
                 gc = _guestClient;
             }
             if (w == null) return;
-            if (cmd.StateSeq > _lastDispatchedSeq) _lastDispatchedSeq = cmd.StateSeq;
             await w.WriteLineAsync(line.AsMemory(), sendCts.Token).ConfigureAwait(false);
         }
         catch
@@ -407,6 +542,7 @@ public sealed class CoopHostServer : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        if (UseSts2Transport) CoopSts2Transport.RegisterHostHandler(null);
         try { _cts?.Cancel(); } catch { }
         try { _listener?.Stop(); } catch { }
         TcpClient? gc;

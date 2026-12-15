@@ -1252,8 +1252,14 @@ public static unsafe partial class E2Ev3ModAdvisor
     public static AdviceResult EvaluateEvent(RunState s, Player me)
     {
         var evRoom = (EventRoom)s.CurrentRoom!;
-        var localEv = RunManager.Instance.EventSynchronizer?.GetLocalEvent();
-        bool isAncient = evRoom.CanonicalEvent is AncientEventModel;
+        EventModel? localEv = null;
+        try { localEv = RunManager.Instance?.EventSynchronizer?.GetEventForPlayer(me); } catch { }
+        if (localEv == null)
+        {
+            try { localEv = RunManager.Instance?.EventSynchronizer?.GetLocalEvent(); } catch { }
+        }
+        localEv ??= evRoom.LocalMutableEvent;
+        bool isAncient = (localEv ?? evRoom.CanonicalEvent) is AncientEventModel;
 
         LiveRunSyncState r = default;
         FillRunBase(s, me, ref r, isAncient ? 2 : 6); // PHASE_ANCIENT = 2, PHASE_EVENT = 6
