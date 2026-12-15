@@ -307,12 +307,33 @@ public sealed class SceneHighlighter
         var combatRoom = NCombatRoom.Instance ?? NEventRoom.Instance?.EmbeddedCombatRoom;
         if (combatRoom != null && topOverlay == null && !_cachedPlayerTurn) return;
 
-        var opt1 = _cachedRes.Options[0];
+        // Skip non-actionable 2P teammate banners at Options[0] so the local player STILL gets their own card/target highlighted!
+        static bool IsMateBannerOnly(RankedOption o) =>
+            o.EnvActId == -1 && o.Card == null && o.MapPoint == null && o.EventOption == null &&
+            o.RestOption == null && o.ShopEntry == null && o.Reward == null && o.Relic == null &&
+            !o.IsSkipOrDone && !o.IsReroll && !o.IsChestOpen && o.PotionSlot < 0 && o.BundleIndex < 0 && o.GridX < 0;
+
+        int primaryIdx = 0;
+        while (primaryIdx < _cachedRes.Options.Count && IsMateBannerOnly(_cachedRes.Options[primaryIdx]))
+            primaryIdx++;
+        if (primaryIdx >= _cachedRes.Options.Count) return;
+
+        bool waitingAfterMate = primaryIdx > 0;
+        var opt1 = _cachedRes.Options[primaryIdx];
         if (ResolveOptionNode(opt1, topOverlay, hand, combatRoom, out var pCtrl, out float pPad, out string? customBadge))
         {
             _primary.TrackedControl = pCtrl;
             _primary.Pad = pPad;
-            _primary.BadgeText = customBadge ?? FormatPrimaryBadge(opt1);
+            if (waitingAfterMate)
+            {
+                _primary.BadgeText = (opt1.EnvActId == 0 && opt1.IsSkipOrDone)
+                    ? E2Ev3Loc.T("⏳ 等队友后结束", "⏳ End After Mate")
+                    : E2Ev3Loc.T($"⏳ 你的待出 ({opt1.Prob:P0})", $"⏳ Your Next ({opt1.Prob:P0})");
+            }
+            else
+            {
+                _primary.BadgeText = customBadge ?? FormatPrimaryBadge(opt1);
+            }
         }
 
         if (opt1.Target != null && combatRoom != null && topOverlay == null)
@@ -326,9 +347,10 @@ public sealed class SceneHighlighter
         }
 
         // Show subtle #2 runner-up highlight only when it's a genuinely close alternative (>= 18%) on a distinct node
-        if (_cachedRes.Options.Count >= 2 && _cachedRes.Options[1].Prob >= 0.18f)
+        int secondIdx = primaryIdx + 1;
+        if (secondIdx < _cachedRes.Options.Count && !IsMateBannerOnly(_cachedRes.Options[secondIdx]) && _cachedRes.Options[secondIdx].Prob >= 0.18f)
         {
-            var opt2 = _cachedRes.Options[1];
+            var opt2 = _cachedRes.Options[secondIdx];
             if (ResolveOptionNode(opt2, topOverlay, hand, combatRoom, out var sCtrl, out float sPad, out _))
             {
                 if (sCtrl != null && !ReferenceEquals(sCtrl, _primary.TrackedControl))

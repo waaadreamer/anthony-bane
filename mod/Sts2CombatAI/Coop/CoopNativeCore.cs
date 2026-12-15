@@ -723,9 +723,8 @@ public static unsafe class CoopNativeCore
                         int costJ = (ps.HandCosts != null && j < ps.HandCosts.Length) ? ps.HandCosts[j] : lc.EnergyCost;
                         int starJ = (ps.HandStarCosts != null && j < ps.HandStarCosts.Length) ? ps.HandStarCosts[j] : lc.StarCost;
                         if (upgJ != upgI || costJ != lc.EnergyCost || starJ != lc.StarCost) continue;
-                        int altLocal = lc.ActionKind == "play_card_ally"
-                            ? (450 + j)
-                            : (1 + j * 6 + Math.Clamp(lc.TargetIndex >= 0 ? lc.TargetIndex : 0, 0, 5));
+                        int altTarget = (lc.TargetIndex >= 0 && lc.TargetIndex < 6) ? lc.TargetIndex : 0;
+                        int altLocal = 1 + j * 6 + altTarget;
                         int altJoint = lc.Slot * 512 + altLocal;
                         if (logitByJoint.TryGetValue(altJoint, out float dupLg))
                         {

@@ -39,12 +39,7 @@ public static class CoopStateExtractor
         var cm = CombatManager.Instance;
         var cs = cm?.DebugOnlyGetState();
         bool inCombat = cm != null && cm.IsInProgress && cs != null;
-        // P1-12 FIX: Detect modal selection on EITHER Host or Guest!
-        bool hostModal = E2Ev3ScreenHooks.CurrentSelect != null;
-        bool guestModal = string.Equals(guestUi?.Phase, "modal_select", StringComparison.OrdinalIgnoreCase);
-        snapshot.Phase = inCombat
-            ? ((hostModal || guestModal) ? "modal_select" : "combat")
-            : DetectMacroPhase(rs);
+        snapshot.Phase = inCombat ? "combat" : DetectMacroPhase(rs);
         snapshot.Turn = inCombat && cs != null ? cs.RoundNumber : 0;
         // P2 FIX: Populate room_type (0=Monster, 1=Elite, 2=Boss) & biome cleanly!
         snapshot.RoomType = rs.CurrentRoom switch
@@ -305,7 +300,9 @@ public static class CoopStateExtractor
             ArrowSlotsAvail = pcs?.AvailableArrowCount ?? 0,
             OrbSlotCount = pcs?.OrbQueue?.Capacity ?? 0,
             IsDowned = c != null && c.CurrentHp <= 0,
-            ReadyToEndTurn = cm != null && cm.IsPlayerReadyToEndTurn(p),
+            // PlayerActionsDisabled in sts2.dll is LOCAL-PLAYER-ONLY (set by OnEndedTurnLocally() when Host clicks End Turn!).
+            // Apply it strictly to the local player so ending Host's turn NEVER blanks Guest's combat recommendations!
+            ReadyToEndTurn = cm != null && (cm.IsPlayerReadyToEndTurn(p) || (MegaCrit.Sts2.Core.Context.LocalContext.IsMe(p) && cm.PlayerActionsDisabled)),
         };
 
         var playedThisTurn = new HashSet<CardModel>(ReferenceEqualityComparer.Instance);
@@ -744,21 +741,28 @@ public static class CoopStateExtractor
         var cands = new List<CoopLegalCandidateSnap>();
         if (!inCombat || cs == null || cm == null) return cands.ToArray();
 
-        // P1-12 FIX: Suppress normal combat candidates whenever either Host or Guest has an active modal selection!
-        if (string.Equals(snap.Phase, "modal_select", StringComparison.OrdinalIgnoreCase) ||
-            E2Ev3ScreenHooks.CurrentSelect != null ||
-            string.Equals(snap.GuestUi?.Phase, "modal_select", StringComparison.OrdinalIgnoreCase))
+        // Do not emit actions during enemy turn, end-of-turn transitions, or combat end.
+        // CRITICAL FIX: Do NOT gate on cm.PlayerActionsDisabled globally (it is Host-local only and flips true the instant
+        // Host presses End Turn, which previously wiped out Guest's entire combat HUD for the rest of the turn!).
+        if (cm.IsEnemyTurnStarted || cm.EndingPlayerTurnPhaseOne || cm.EndingPlayerTurnPhaseTwo ||
+            cm.IsOverOrEnding || cs.CurrentSide != CombatSide.Player)
             return cands.ToArray();
 
-        // A4 P1-2: Do not emit actions during enemy turn, end-of-turn transitions, disabled input, or combat end!
-        if (cm.IsEnemyTurnStarted || cm.EndingPlayerTurnPhaseOne || cm.EndingPlayerTurnPhaseTwo ||
-            cm.PlayerActionsDisabled || cm.IsOverOrEnding || cs.CurrentSide != CombatSide.Player)
-            return cands.ToArray();
+        // Per-slot combat modal suppression: if ONE player opens Armaments/Headbutt/Seek, only skip THAT player's
+        // combat candidates so the OTHER player never loses their combat HUD!
+        var hostHand = (MegaCrit.Sts2.Core.Nodes.Rooms.NCombatRoom.Instance ?? MegaCrit.Sts2.Core.Nodes.Rooms.NEventRoom.Instance?.EmbeddedCombatRoom)?.Ui?.Hand;
+        bool hostInCombatModal = E2Ev3ScreenHooks.CurrentSelect != null || hostHand?.IsInCardSelection == true;
+        string gScreen = (snap.GuestUi?.ScreenKind ?? "").Trim().ToLowerInvariant();
+        bool guestInCombatModal = string.Equals(snap.GuestUi?.Phase, "modal_select", StringComparison.OrdinalIgnoreCase) &&
+            (gScreen == "hand_select" || gScreen == "combat_pile_select" || gScreen == "combat_discover");
 
         for (int slot = 0; slot < snap.Players.Length && slot < rs.Players.Count; slot++)
         {
             var pSnap = snap.Players[slot];
             var player = rs.Players[slot];
+            bool isHostPlayer = MegaCrit.Sts2.Core.Context.LocalContext.IsMe(player);
+            if (isHostPlayer && hostInCombatModal) continue;
+            if (!isHostPlayer && guestInCombatModal) continue;
             if (pSnap.IsDowned || pSnap.ReadyToEndTurn) continue;
             var allyPlayer = rs.Players[slot ^ 1];
             bool allyAlive = !snap.Players[slot ^ 1].IsDowned && allyPlayer.Creature != null && allyPlayer.Creature.IsAlive;

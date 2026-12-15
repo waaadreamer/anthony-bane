@@ -978,10 +978,9 @@ public sealed class AdvisorOverlay
                     _winChart.RootControl.Visible = true;
                 if (rs2p != null && me2p != null) _winChart.Record(rs2p, me2p, coopRes);
                 RenderOptionRows(coopRes, isRewardsScreen: topOv2p is MegaCrit.Sts2.Core.Nodes.Screens.NRewardsScreen);
-                if (isGuestMacro2p || (latestDec2p != null && latestDec2p.TargetSlot == Coop.CoopCoordinator.LocalSlot))
-                    _highlighter.UpdateTargets(coopRes, topOv2p, hand2p, isPlay2p);
-                else
-                    _highlighter.Clear();
+                // Always highlight the local player's own best card/action (even when teammate acts first,
+                // SceneHighlighter skips the teammate banner at Options[0] and highlights your own #1 play with a clear wait-after-mate badge!)
+                _highlighter.UpdateTargets(coopRes, topOv2p, hand2p, isPlay2p);
             }
             else if ((!inCombat2p || topOv2p != null || (hand2p?.IsInCardSelection == true)) &&
                      rs2p != null && me2p != null && E2Ev3ModAdvisor.IsReady)
@@ -1227,8 +1226,10 @@ public sealed class AdvisorOverlay
             if (i < limit)
             {
                 var o = res.Options[i];
-                // In compact mode, hide low-probability (<2%) noise for non-primary rows (never hide on Rewards screen)
-                if (!_expanded && !isRewardsScreen && i > 0 && o.Prob > 0f && o.Prob < CompactMinProb)
+                // In compact mode, hide low-probability (<2%) noise for non-primary rows
+                // (never hide on Rewards screen, and never hide Row 2 when Row 1 is a 2P teammate-first banner!)
+                bool isFirstLocalUnderMateBanner = i == 1 && res.Options[0].EnvActId == -1 && res.Options[0].Card == null;
+                if (!_expanded && !isRewardsScreen && !isFirstLocalUnderMateBanner && i > 0 && o.Prob > 0f && o.Prob < CompactMinProb)
                 {
                     row.Box.Visible = false;
                     continue;
