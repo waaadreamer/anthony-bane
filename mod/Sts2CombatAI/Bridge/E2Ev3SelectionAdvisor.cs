@@ -145,6 +145,12 @@ public static unsafe partial class E2Ev3ModAdvisor
     static readonly FieldInfo? FHandCombatState = typeof(NPlayerHand).GetField("_combatState", BF);
 
     public static bool IsReady => _rsPtr != IntPtr.Zero && (_netUnified != IntPtr.Zero || _netIronclad != IntPtr.Zero || _netSilent != IntPtr.Zero || _netFool != IntPtr.Zero || _netNecro != IntPtr.Zero || _netRegent != IntPtr.Zero || _netDefect != IntPtr.Zero || _net != IntPtr.Zero);
+    public static bool IsReadyFor2P => IsReady || Coop.CoopNativeCore.IsLoaded;
+
+    static void EnsureRunStatePtr()
+    {
+        if (_rsPtr == IntPtr.Zero) _rsPtr = e2e_v2_run_state_create();
+    }
     public static bool HasUnifiedModel => _netUnified != IntPtr.Zero;
     public static bool HasIroncladModel => _netUnified != IntPtr.Zero || _netIronclad != IntPtr.Zero;
     public static bool HasSilentModel => _netUnified != IntPtr.Zero || _netSilent != IntPtr.Zero;
@@ -185,6 +191,12 @@ public static unsafe partial class E2Ev3ModAdvisor
     static bool SelectActiveNet(Player me, out string? missingReason)
     {
         missingReason = null;
+        if (RunManager.Instance?.DebugOnlyGetState()?.Players.Count == 2 && Coop.CoopNativeCore.IsLoaded)
+        {
+            EnsureRunStatePtr();
+            if (_netUnified != IntPtr.Zero) _net = _netUnified;
+            return true;
+        }
         if (_netUnified != IntPtr.Zero && (IsDefect(me) || IsRegent(me) || IsNecrobinder(me) || IsFool(me) || IsSilent(me) || IsIronclad(me)))
         {
             _net = _netUnified;
@@ -1249,7 +1261,7 @@ public static unsafe partial class E2Ev3ModAdvisor
                 r.offer_card_rarity[j] = CardRarityByte(cm);
             }
             SyncLiveRun(_rsPtr, s, me, ref r, IntPtr.Zero, IntPtr.Zero);
-            e2e_v2_eval_run_state(_rsPtr, _net, out _, out _, out int nc, _candActs, _candSem, _candProbs, _candLogits, out float vwB, out _, out _);
+            EvalMacroRunState(s, me, 3, out _, out int nc, out float vwB);
             vWinOut = vwB;
             float skipL = 0f;
             for (int k = 0; k < Math.Min(nc, 64); k++) if (_candActs[k] == 123) skipL = _candLogits[k];
@@ -1382,11 +1394,40 @@ public static unsafe partial class E2Ev3ModAdvisor
         bool isSharedEvent = false, int restDoneMask = 0,
         int treasureRelicId0 = 0, int treasureRelicId1 = 0)
     {
+        EnsureRunStatePtr();
         if (s.Players.Count == 2 && Coop.CoopNativeCore.IsLoaded)
         {
             int actorSlot = s.Players[0].NetId == me.NetId ? 0 : 1;
-            var ally = s.Players[actorSlot ^ 1];
+            int allySlot = actorSlot ^ 1;
+            var ally = s.Players[allySlot];
             if (_rsPtrAlly == IntPtr.Zero) _rsPtrAlly = e2e_v2_run_state_create();
+
+            // Detect real ally completion masks for joint 2P RestSite / Treasure rooms!
+            int effRestDone = restDoneMask;
+            int effTreasDone = 0;
+            if (phase == 5)
+            {
+                if (ally.Creature == null || ally.Creature.CurrentHp <= 0) effRestDone |= (1 << allySlot);
+                else
+                {
+                    try
+                    {
+                        var rsSync = RunManager.Instance?.RestSiteSynchronizer;
+                        if (rsSync != null && rsSync.GetOptionsForPlayer(ally).Count == 0)
+                            effRestDone |= (1 << allySlot);
+                    }
+                    catch { }
+                }
+            }
+            else if (phase == 7)
+            {
+                try
+                {
+                    var tv = RunManager.Instance?.TreasureRoomRelicSynchronizer?.GetPlayerVote(ally);
+                    if (tv?.voteReceived == true) effTreasDone |= (1 << allySlot);
+                }
+                catch { }
+            }
 
             LiveRunSyncState rAlly = default;
             int allyPhase = (phase == 1 || phase == 5 || phase == 7 || (phase == 6 && isSharedEvent)) ? phase : 1;
@@ -1396,12 +1437,17 @@ public static unsafe partial class E2Ev3ModAdvisor
             IntPtr p0Ptr = actorSlot == 0 ? _rsPtr : _rsPtrAlly;
             IntPtr p1Ptr = actorSlot == 0 ? _rsPtrAlly : _rsPtr;
             if (Coop.CoopNativeCore.EvalLiveRunPair(
-                    p0Ptr, p1Ptr, phase, actorSlot, isSharedEvent, restDoneMask, 0,
+                    p0Ptr, p1Ptr, phase, actorSlot, isSharedEvent, effRestDone, effTreasDone,
                     treasureRelicId0, treasureRelicId1,
                     out bestAct, out nc, _candActs, _candProbs, _candLogits, out vWin))
             {
                 return;
             }
+        }
+        if (_net == IntPtr.Zero)
+        {
+            bestAct = -1; nc = 0; vWin = -1f;
+            return;
         }
         e2e_v2_eval_run_state(_rsPtr, _net, out bestAct, out _, out nc, _candActs, _candSem, _candProbs, _candLogits, out vWin, out _, out _);
     }

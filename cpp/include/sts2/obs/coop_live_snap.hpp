@@ -461,10 +461,50 @@ struct LiveCoopPlayerExtra {
     uint16_t relic_flags;
     uint16_t cards_drawn_combat;
     uint16_t times_damaged_combat;
+    // Full 6-character + pile + facing parity fields (zero-skew with obs_encoder.hpp!)
+    int8_t   facing_enemy;
+    uint8_t  first_in_series_plays_turn;  // Defect Echo Form!
+    uint8_t  lightning_channeled_combat;  // Defect Voltaic
+    uint8_t  energy_spent_turn;           // Defect Helix Drill
+    uint8_t  metronome_orbs_channeled;    // Defect Metronome
+    uint8_t  feral_zero_atks_turn;        // Defect Feral
+    uint8_t  status_drawn_turn;           // Defect Iteration
+    uint8_t  defect_turn_flags;           // Defect EmotionChip / status_drawn
+    uint8_t  stars_gained_turn;           // Regent Radiate
+    uint8_t  stars_spent_turn;            // Regent
+    uint8_t  cards_generated_combat;      // Regent Supermassive
+    uint8_t  galactic_dust_ctr;           // Regent GalacticDust
+    uint8_t  void_form_played_turn;       // Regent VoidForm
+    uint8_t  regent_turn_flags;           // Regent MiniRegent/Regalite/PaleBlueDot
+    uint8_t  orbit_inst_cnt;              // Regent Orbit
+    uint8_t  orbit_inst_spent[4];
+    uint8_t  monologue_inst_cnt;          // Regent Monologue
+    uint8_t  monologue_inst_applied[4];
+    uint8_t  osty_attacks_turn;           // Necro Rattle
+    uint8_t  ethereal_played_combat;      // Necro PullFromBelow
+    uint8_t  non_initial_draws_turn;      // Necro DeathMarch
+    uint8_t  necro_turn_flags;            // Necro Doom/Osty
+    uint8_t  wah_started_turn;            // Fool Melody
+    uint8_t  ki_started_turn;             // Fool Melody
+    uint8_t  encore_played_since;         // Fool Encore
+    uint8_t  ennui_sadness_amt;           // Fool Ennui
+    uint16_t orbs_channeled_combat;       // Defect
+    uint16_t forge_total_combat;          // Regent
+    int8_t   hand_cost_delta_until_played[10];
+    int8_t   hand_cost_delta_combat[10];
+    uint8_t  hand_replay_count[10];
+    int8_t   draw_cost[64];               // -1 = use canonical cost
+    uint8_t  draw_ench_id[64];
+    uint8_t  draw_ench_amt[64];
+    int8_t   discard_cost[64];            // -1 = use canonical cost
+    uint8_t  discard_ench_id[64];
+    uint8_t  discard_ench_amt[64];
+    int16_t  draw_misc[64];
+    int16_t  discard_misc[64];
 };
 
 struct LiveCoopEnemyExtra {
-    uint8_t special_flags; // bit0=EF_ABOUT_TO_BLOW, bit2=Decimillipede reviving, bit3=TestSubject reviving
+    uint8_t special_flags; // bit0=EF_ABOUT_TO_BLOW, bit2=Decimillipede reviving, bit3=TestSubject reviving, bit4=stunned
     uint8_t move_state;
     uint8_t knockdown_flanking_mult[2];
     uint8_t tag_team_extra[2];
@@ -475,7 +515,8 @@ struct LiveCoopEnemyExtra {
     uint8_t sic_em_by_slot[2];
     uint8_t sandpit_by_slot[2];
     uint8_t osty_atk_hits_turn;
-    uint8_t _pad0;
+    uint8_t hit_this_turn;
+    int16_t hp_lost_this_turn; // Hardened Shell remaining cap!
 };
 
 struct LiveCoopCombatExtra {
@@ -532,6 +573,35 @@ static inline void apply_live_coop_combat_extra(const LiveCoopCombatSnap& base_s
         cp.relic_flags2 |= pe.relic_flags2;
         cp.cards_drawn_combat = pe.cards_drawn_combat;
         cp.times_damaged_combat = pe.times_damaged_combat;
+        cp.facing_enemy = pe.facing_enemy;
+        // Full 6-character combat counters (Defect Echo Form, Regent Radiate/VoidForm/Orbit, Necro Pull/Rattle/Doom, Fool Melody/Encore!)
+        cp.first_in_series_plays_turn = pe.first_in_series_plays_turn;
+        cp.lightning_channeled_combat = pe.lightning_channeled_combat;
+        cp.energy_spent_turn = pe.energy_spent_turn;
+        cp.metronome_orbs_channeled = pe.metronome_orbs_channeled;
+        cp.feral_zero_atks_turn = pe.feral_zero_atks_turn;
+        cp.status_drawn_turn = pe.status_drawn_turn;
+        cp.defect_turn_flags = pe.defect_turn_flags;
+        cp.orbs_channeled_combat = pe.orbs_channeled_combat;
+        cp.stars_gained_turn = pe.stars_gained_turn;
+        cp.stars_spent_turn = pe.stars_spent_turn;
+        cp.cards_generated_combat = pe.cards_generated_combat;
+        cp.galactic_dust_ctr = std::min<uint8_t>(pe.galactic_dust_ctr, 9);
+        cp.void_form_played_turn = pe.void_form_played_turn;
+        cp.regent_turn_flags = pe.regent_turn_flags;
+        cp.orbit_inst_cnt = std::min<uint8_t>(pe.orbit_inst_cnt, 4);
+        for (int oi = 0; oi < 4; ++oi) cp.orbit_inst_spent[oi] = pe.orbit_inst_spent[oi];
+        cp.monologue_inst_cnt = std::min<uint8_t>(pe.monologue_inst_cnt, 4);
+        for (int mi = 0; mi < 4; ++mi) cp.monologue_inst_applied[mi] = pe.monologue_inst_applied[mi];
+        cp.forge_total_combat = pe.forge_total_combat;
+        cp.osty_attacks_turn = pe.osty_attacks_turn;
+        cp.ethereal_played_combat = pe.ethereal_played_combat;
+        cp.non_initial_draws_turn = pe.non_initial_draws_turn;
+        cp.necro_turn_flags = pe.necro_turn_flags;
+        cp.wah_started_turn = pe.wah_started_turn;
+        cp.ki_started_turn = pe.ki_started_turn;
+        cp.encore_played_since = pe.encore_played_since;
+        cp.ennui_sadness_amt = pe.ennui_sadness_amt;
 
         const int nh = std::min<int>(cp.hand.count, 10);
         for (int i = 0; i < nh; ++i) {
@@ -540,6 +610,12 @@ static inline void apply_live_coop_combat_extra(const LiveCoopCombatSnap& base_s
             ci.enchant_amt = pe.hand_ench_amt[i];
             ci.afflictions = pe.hand_afflictions[i];
             ci.misc = pe.hand_misc[i];
+            ci.cost_delta_until_played = pe.hand_cost_delta_until_played[i];
+            ci.cost_delta_combat = pe.hand_cost_delta_combat[i];
+            uint8_t rep = std::min<uint8_t>(pe.hand_replay_count[i], 7);
+            if (rep > 0) {
+                ci.enchant_flags = static_cast<uint8_t>((ci.enchant_flags & ~CEF_REPLAY_MASK) | (rep << CEF_REPLAY_SHIFT));
+            }
             const uint8_t xf = pe.hand_extra_flags[i];
             if (xf & 0x01u) ci.flags |= CF_EXHAUST;
             if (xf & 0x02u) ci.flags |= CF_ETHEREAL;
@@ -562,6 +638,28 @@ static inline void apply_live_coop_combat_extra(const LiveCoopCombatSnap& base_s
                 ci.cost_override = -1;
             }
         }
+
+        // Lockstep draw/discard pile costs, enchants & misc
+        const int ndr_src = std::min<int>(lp.draw_count, std::min<int>(64, MAX_PILE));
+        int dst_dr = 0;
+        for (int i = 0; i < ndr_src && dst_dr < cp.draw.count; ++i) {
+            if (lp.draw_ids[i] <= 0 || lp.draw_ids[i] >= static_cast<int16_t>(NUM_CARDS)) continue;
+            CardInstance& dc = cp.draw.cards[dst_dr++];
+            if (pe.draw_cost[i] >= 0) dc.cost_override = pe.draw_cost[i];
+            dc.enchant_id = pe.draw_ench_id[i];
+            dc.enchant_amt = pe.draw_ench_amt[i];
+            dc.misc = pe.draw_misc[i];
+        }
+        const int ndi_src = std::min<int>(lp.discard_count, std::min<int>(64, MAX_PILE));
+        int dst_di = 0;
+        for (int i = 0; i < ndi_src && dst_di < cp.discard.count; ++i) {
+            if (lp.discard_ids[i] <= 0 || lp.discard_ids[i] >= static_cast<int16_t>(NUM_CARDS)) continue;
+            CardInstance& dc = cp.discard.cards[dst_di++];
+            if (pe.discard_cost[i] >= 0) dc.cost_override = pe.discard_cost[i];
+            dc.enchant_id = pe.discard_ench_id[i];
+            dc.enchant_amt = pe.discard_ench_amt[i];
+            dc.misc = pe.discard_misc[i];
+        }
     }
 
     const int ne = std::min<int>(cs.num_enemies, MAX_ENEMIES);
@@ -570,8 +668,11 @@ static inline void apply_live_coop_combat_extra(const LiveCoopCombatSnap& base_s
         EnemyState& e = cs.enemies[ei];
         if (ee.special_flags & 0x01u) e.flags |= EF_ABOUT_TO_BLOW;
         if (ee.special_flags & 0x0Cu) e.flags |= EF_REVIVING; // bit2=Decimillipede reviving, bit3=TestSubject reviving
+        if (ee.special_flags & 0x10u) e.stunned = 1;
         e.move_state = ee.move_state;
         e.osty_atk_hits_turn = ee.osty_atk_hits_turn;
+        e.hit_this_turn = ee.hit_this_turn;
+        e.hp_lost_this_turn = std::max<int16_t>(0, ee.hp_lost_this_turn);
         for (int s = 0; s < 2; ++s) {
             e.knockdown_flanking_mult[s] = std::max<uint8_t>(1, ee.knockdown_flanking_mult[s]);
             e.tag_team_extra[s] = ee.tag_team_extra[s];

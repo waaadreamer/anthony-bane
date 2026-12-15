@@ -281,6 +281,24 @@ public static class CoopStateExtractor
                     extraBaseMaxE++;
             }
         }
+        int dynMaxE = 0;
+        if (inCombat && cs != null && c != null)
+        {
+            foreach (var pw in c.Powers)
+            {
+                string pe = pw.Id?.Entry ?? "";
+                if (pe == "PYRE_POWER" || pe == "DEMESNE_POWER" || pe == "FRIENDSHIP_POWER") dynMaxE += pw.Amount;
+                else if (pe == "WASTE_AWAY_POWER") dynMaxE -= pw.Amount;
+            }
+            foreach (var rel in p.Relics)
+            {
+                if (rel.IsMelted) continue;
+                string rn = rel.Id?.Entry ?? "";
+                if (rn == "BREAD" && cs.RoundNumber > 1) dynMaxE += 1;
+                else if (rn == "PAELS_FLESH" && cs.RoundNumber >= 3) dynMaxE += 1;
+                else if (rn == "PUMPKIN_CANDLE" && !rel.IsUsedUp && rel.Status != MegaCrit.Sts2.Core.Entities.Relics.RelicStatus.Disabled && rel.DisplayAmount > 0) dynMaxE += 1;
+            }
+        }
         var snap = new CoopPlayerSnap
         {
             Slot = slot,
@@ -291,7 +309,7 @@ public static class CoopStateExtractor
             Block = c?.Block ?? 0,
             Gold = p.Gold,
             Energy = pcs?.Energy ?? 0,
-            MaxEnergy = pcs?.MaxEnergy ?? Math.Clamp(p.MaxEnergy + extraBaseMaxE, 1, 10),
+            MaxEnergy = pcs != null ? Math.Clamp(pcs.MaxEnergy - dynMaxE, 1, 99) : Math.Clamp(p.MaxEnergy + extraBaseMaxE, 1, 10),
             Stars = pcs?.Stars ?? 0,
             OstyAlive = p.Osty is { IsAlive: true },
             OstyHp = p.Osty?.CurrentHp ?? 0,
@@ -312,8 +330,14 @@ public static class CoopStateExtractor
             try
             {
                 int cp = 0, ap = 0, sp = 0, manualCp = 0, boundP = 0, discT = 0, shivT = 0, drawnC = 0, tdc = 0;
+                int firstSerT = 0, zeroAtkT = 0, orbsChan = 0, lightChan = 0, enSpentT = 0, statDrawT = 0;
+                int sGainT = 0, sSpendT = 0, cGenC = 0;
+                int ethC = 0, ostyAtkT = 0, nonInitDrawT = 0;
+                int wahT = 0, kiT = 0;
+                byte ntf = 0;
                 bool exhT = false, lostHpT = false;
                 bool anyBlkC = false, anyPowC = false, anyCardC = false, exhSklC = false;
+                var ostyRef = p.Osty;
                 foreach (var h in cm.History.Entries)
                 {
                     if (h is MegaCrit.Sts2.Core.Combat.History.Entries.CardPlayStartedEntry cps && cps.CardPlay.Card.Owner == p)
@@ -328,15 +352,32 @@ public static class CoopStateExtractor
                             cp++;
                             playedThisTurn.Add(cc);
                             if (!cps.CardPlay.IsAutoPlay) manualCp++;
-                            if (cc.Type == CardType.Attack) ap++;
+                            if (cps.CardPlay.IsFirstInSeries) firstSerT++;
+                            if (cc.Type == CardType.Attack)
+                            {
+                                ap++;
+                                if (cps.CardPlay.Resources.EnergyValue == 0) zeroAtkT++;
+                            }
                             else if (cc.Type == CardType.Skill) sp++;
                             if (cc.Id?.Entry == "SHIV") shivT++;
                             if (E2Ev3ModAdvisor.AfflictionFlagsOf(cc) == 1) boundP++;
+                            if (cc.Tags.Contains(CardTag.Wah)) wahT++;
+                            if (cc.Tags.Contains(CardTag.Ki)) kiT++;
                         }
+                    }
+                    else if (h is MegaCrit.Sts2.Core.Combat.History.Entries.CardPlayFinishedEntry cpf && cpf.CardPlay.Card.Owner == p)
+                    {
+                        bool wasEth = cpf.CardPlay.Card.Keywords.Contains(CardKeyword.Ethereal);
+                        if (wasEth) ethC++;
                     }
                     else if (h is MegaCrit.Sts2.Core.Combat.History.Entries.CardDrawnEntry cd && cd.Card.Owner == p)
                     {
                         drawnC++;
+                        if (cd.HappenedThisTurn(cs))
+                        {
+                            if (!cd.FromHandDraw) nonInitDrawT++;
+                            if (cd.Card.Type == CardType.Status) statDrawT++;
+                        }
                     }
                     else if (h is MegaCrit.Sts2.Core.Combat.History.Entries.CardDiscardedEntry cdi && cdi.Card.Owner == p && cdi.HappenedThisTurn(cs))
                     {
@@ -352,6 +393,40 @@ public static class CoopStateExtractor
                         tdc++;
                         if (dr.HappenedThisTurn(cs)) lostHpT = true;
                     }
+                    else if (h is MegaCrit.Sts2.Core.Combat.History.Entries.OrbChanneledEntry oce && oce.Actor == c)
+                    {
+                        orbsChan++;
+                        if (oce.Orb is MegaCrit.Sts2.Core.Models.Orbs.LightningOrb) lightChan++;
+                    }
+                    else if (h is MegaCrit.Sts2.Core.Combat.History.Entries.EnergySpentEntry ese && ese.Actor == c && ese.HappenedThisTurn(cs))
+                    {
+                        if (ese.Amount > 0) enSpentT += ese.Amount;
+                    }
+                    else if (h is MegaCrit.Sts2.Core.Combat.History.Entries.StarsModifiedEntry sme && sme.Actor == c && sme.HappenedThisTurn(cs))
+                    {
+                        if (sme.Amount > 0) sGainT += sme.Amount;
+                        else if (sme.Amount < 0) sSpendT += -sme.Amount;
+                    }
+                    else if (h is MegaCrit.Sts2.Core.Combat.History.Entries.CardGeneratedEntry cg && cg.Creator == p)
+                    {
+                        cGenC++;
+                    }
+                    else if (h is MegaCrit.Sts2.Core.Combat.History.Entries.CreatureAttackedEntry cae && ostyRef != null && cae.Actor == ostyRef && cae.HappenedThisTurn(cs))
+                    {
+                        ostyAtkT++;
+                        ntf |= 2;
+                    }
+                    else if (h is MegaCrit.Sts2.Core.Combat.History.Entries.PowerReceivedEntry pr && pr.HappenedThisTurn(cs) &&
+                             pr.Power.Id?.Entry == "DOOM_POWER" && pr.Amount > 0 &&
+                             (pr.Applier == c || (ostyRef != null && pr.Applier == ostyRef)))
+                    {
+                        ntf |= 1;
+                    }
+                    else if (h.GetType().Name == "MelodiesLostEntry" && h.HappenedThisTurn(cs))
+                    {
+                        var actorProp = h.GetType().GetProperty("Actor", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+                        if (actorProp != null && ReferenceEquals(actorProp.GetValue(h), c)) { wahT = 0; kiT = 0; }
+                    }
                 }
                 snap.CardsPlayedTurn = cp;
                 snap.AttacksPlayedTurn = ap;
@@ -364,6 +439,22 @@ public static class CoopStateExtractor
                 snap.LostHpThisTurn = lostHpT;
                 snap.CardsDrawnCombat = drawnC;
                 snap.TimesDamagedCombat = tdc;
+                snap.FirstInSeriesPlaysTurn = firstSerT;
+                snap.OrbsChanneledCombat = orbsChan;
+                snap.LightningChanneledCombat = lightChan;
+                snap.EnergySpentTurn = enSpentT;
+                snap.StatusDrawnTurn = statDrawT;
+                if (statDrawT > 0) snap.DefectTurnFlags |= 2;
+                snap.FeralZeroAtksTurn = zeroAtkT;
+                snap.StarsGainedTurn = sGainT;
+                snap.StarsSpentTurn = sSpendT;
+                snap.CardsGeneratedCombat = cGenC;
+                snap.EtherealPlayedCombat = ethC;
+                snap.OstyAttacksTurn = ostyAtkT;
+                snap.NonInitialDrawsTurn = nonInitDrawT;
+                snap.NecroTurnFlags = ntf;
+                snap.WahStartedTurn = wahT;
+                snap.KiStartedTurn = kiT;
                 ushort rflags = 0;
                 if (lostHpT) rflags |= (1 << 1);
                 if (tdc > 0) rflags |= (1 << 3);
@@ -374,6 +465,83 @@ public static class CoopStateExtractor
                 if (exhSklC) rflags2 |= (1 << 0);
                 snap.RelicFlags = rflags;
                 snap.RelicFlags2 = rflags2;
+
+                // Character power internals (Feral, Orbit, Monologue, VoidForm, PaleBlueDot, Encore, Ennui, Surrounded)
+                var powIntFld = typeof(PowerModel).GetField("_internalData", BindingFlags.Instance | BindingFlags.NonPublic);
+                byte orbCnt = 0, monoCnt = 0;
+                if (c?.Powers != null)
+                {
+                    foreach (var pw in c.Powers)
+                    {
+                        string pe = pw.Id?.Entry ?? "";
+                        if (pe == "FERAL_POWER")
+                        {
+                            try
+                            {
+                                object? fd = powIntFld?.GetValue(pw);
+                                var zf = fd?.GetType().GetField("zeroCostAttacksPlayed", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+                                snap.FeralZeroAtksTurn = (zf?.GetValue(fd) is int zv) ? zv : Math.Max(0, pw.Amount - pw.DisplayAmount);
+                            }
+                            catch { }
+                        }
+                        else if (pe == "ORBIT_POWER" && orbCnt < 4)
+                        {
+                            int es = ((4 - pw.DisplayAmount) % 4 + 4) % 4;
+                            try
+                            {
+                                object? od = powIntFld?.GetValue(pw);
+                                var esf = od?.GetType().GetField("energySpent", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+                                if (esf?.GetValue(od) is int esv) es = Math.Max(0, esv) % 4;
+                            }
+                            catch { }
+                            snap.OrbitInstSpent[orbCnt++] = (byte)es;
+                        }
+                        else if (pe == "MONOLOGUE_POWER" && monoCnt < 4)
+                        {
+                            snap.MonologueInstApplied[monoCnt++] = (byte)Math.Clamp(pw.DisplayAmount, 0, 255);
+                        }
+                        else if (pe == "VOID_FORM_POWER")
+                        {
+                            try
+                            {
+                                object? vd = powIntFld?.GetValue(pw);
+                                var cpf2 = vd?.GetType().GetField("cardsPlayedThisTurn", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+                                if (cpf2?.GetValue(vd) is int cpv) snap.VoidFormPlayedTurn = cpv;
+                            }
+                            catch { }
+                        }
+                        else if (pe == "PALE_BLUE_DOT_POWER")
+                        {
+                            try
+                            {
+                                object? pd = powIntFld?.GetValue(pw);
+                                var af = pd?.GetType().GetField("alreadyActivatedThisTurn", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+                                if (af?.GetValue(pd) is bool act && act) snap.RegentTurnFlags |= 4;
+                            }
+                            catch { }
+                        }
+                        else if (pw is MegaCrit.Sts2.Core.Models.Powers.EncorePower ep)
+                        {
+                            try
+                            {
+                                object? ed = powIntFld?.GetValue(ep);
+                                var nf = ed?.GetType().GetField("numberOfCardsPlayedSinceApplied", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+                                if (nf?.GetValue(ed) is int pl) snap.EncorePlayedSince = pl;
+                            }
+                            catch { }
+                        }
+                        else if (pw is MegaCrit.Sts2.Core.Models.Powers.EnnuiPower enp && enp.DynamicVars.TryGetValue("Cards", out var cv))
+                        {
+                            snap.EnnuiSadnessAmt = (int)Math.Round(cv.BaseValue);
+                        }
+                        else if (pw is MegaCrit.Sts2.Core.Models.Powers.SurroundedPower surr)
+                        {
+                            snap.FacingEnemy = (sbyte)(surr.Facing == MegaCrit.Sts2.Core.Models.Powers.SurroundedPower.Direction.Left ? 0 : 1);
+                        }
+                    }
+                }
+                snap.OrbitInstCnt = orbCnt;
+                snap.MonologueInstCnt = monoCnt;
             }
             catch { }
         }
@@ -396,7 +564,11 @@ public static class CoopStateExtractor
                 snap.HandAfflictions = new byte[n];
                 snap.HandExtraFlags = new byte[n];
                 snap.HandMisc = new short[n];
+                snap.HandCostDeltaUntilPlayed = new sbyte[n];
+                snap.HandCostDeltaCombat = new sbyte[n];
+                snap.HandReplayCount = new byte[n];
                 int roundNum = cs?.RoundNumber ?? 1;
+                bool isConf = c?.Powers?.Any(pw => pw.Id?.Entry == "CONFUSED_POWER" && pw.Amount > 0) == true;
                 for (int i = 0; i < n; i++)
                 {
                     var card = hand[i];
@@ -416,6 +588,11 @@ public static class CoopStateExtractor
                     snap.HandEnchAmts[i] = E2Ev3ModAdvisor.EnchantAmtOf(card);
                     snap.HandAfflictions[i] = E2Ev3ModAdvisor.AfflictionFlagsOf(card);
                     snap.HandMisc[i] = E2Ev3ModAdvisor.CardMiscOf(card, totalCardsPlayedCombat, playedThisTurn, roundNum);
+                    byte cfTmp = 0;
+                    E2Ev3ModAdvisor.FillCardCostAndFlags(card, ref cfTmp, out _, out sbyte cDeltaUp, isConf, snap.AttacksPlayedTurn, snap.SkillsPlayedTurn);
+                    snap.HandCostDeltaUntilPlayed[i] = cDeltaUp;
+                    snap.HandCostDeltaCombat[i] = E2Ev3ModAdvisor.CombatCostDeltaOf(card);
+                    snap.HandReplayCount[i] = E2Ev3ModAdvisor.CardBaseReplayCountOf(card);
                     byte xf = 0;
                     try
                     {
@@ -423,6 +600,8 @@ public static class CoopStateExtractor
                         if (card.Keywords.Contains(CardKeyword.Ethereal)) xf |= 0x02;
                         if (card.Keywords.Contains(CardKeyword.Retain)) xf |= 0x04;
                         if (card.Keywords.Contains(CardKeyword.Innate)) xf |= 0x08;
+                        if ((cfTmp & 32) != 0) xf |= 0x10; // CF_FREE_TURN
+                        if ((cfTmp & 64) != 0) xf |= 0x20; // CF_FREE_COMBAT
                         if (card.Keywords.Contains(CardKeyword.Sly))
                         {
                             xf |= 0x40;
@@ -433,15 +612,36 @@ public static class CoopStateExtractor
                     snap.HandExtraFlags[i] = xf;
                 }
             }
-            ExtractPile(pcs.DrawPile?.Cards, out var drawIds, out var drawUpg);
+            int roundNumP = cs?.RoundNumber ?? 1;
+            ExtractPileRich(pcs.DrawPile?.Cards, totalCardsPlayedCombat, playedThisTurn, roundNumP,
+                out var drawIds, out var drawUpg, out var drawCosts, out var drawEnchIds, out var drawEnchAmts, out var drawMisc);
             snap.DrawCardIds = drawIds;
             snap.DrawUpgraded = drawUpg;
-            ExtractPile(pcs.DiscardPile?.Cards, out var discIds, out var discUpg);
+            snap.DrawCosts = drawCosts;
+            snap.DrawEnchIds = drawEnchIds;
+            snap.DrawEnchAmts = drawEnchAmts;
+            snap.DrawMisc = drawMisc;
+            ExtractPileRich(pcs.DiscardPile?.Cards, totalCardsPlayedCombat, playedThisTurn, roundNumP,
+                out var discIds, out var discUpg, out var discCosts, out var discEnchIds, out var discEnchAmts, out var discMisc);
             snap.DiscardCardIds = discIds;
             snap.DiscardUpgraded = discUpg;
+            snap.DiscardCosts = discCosts;
+            snap.DiscardEnchIds = discEnchIds;
+            snap.DiscardEnchAmts = discEnchAmts;
+            snap.DiscardMisc = discMisc;
             ExtractPile(pcs.ExhaustPile?.Cards, out var exhIds, out var exhUpg);
             snap.ExhaustCardIds = exhIds;
             snap.ExhaustUpgraded = exhUpg;
+
+            int maxBladeBonus = 0;
+            foreach (var pile in new[] { pcs.Hand?.Cards, pcs.DrawPile?.Cards, pcs.DiscardPile?.Cards, pcs.ExhaustPile?.Cards })
+            {
+                if (pile == null) continue;
+                foreach (var bc in pile)
+                    if (bc.Id?.Entry == "SOVEREIGN_BLADE" && bc.DynamicVars.TryGetValue("Damage", out var bd))
+                        maxBladeBonus = Math.Max(maxBladeBonus, Math.Max(0, (int)Math.Round(bd.BaseValue) - 10));
+            }
+            snap.ForgeTotalCombat = maxBladeBonus;
 
             // R3 L4 P1-2: Extract Defect Orb Queue (exact ORB_LIGHTNING=1..ORB_GLASS=5 & Dark/Glass charges!)
             if (pcs.OrbQueue?.Orbs != null)
@@ -501,6 +701,25 @@ public static class CoopStateExtractor
             else if (re == "IRON_CLUB") snap.IronClubCtr = Math.Clamp(rel.DisplayAmount, 0, 4);
             else if (re == "KUSARIGAMA") snap.KusarigamaCtr = Math.Clamp(rel.DisplayAmount, 0, 3);
             else if (re == "WING_BOOTS" || re == "WINGED_BOOTS") snap.WingedBootsCharges = Math.Clamp(rel.DisplayAmount, 0, 10);
+            else if (rel is MegaCrit.Sts2.Core.Models.Relics.EmotionChip ec && ec.Status == MegaCrit.Sts2.Core.Entities.Relics.RelicStatus.Active)
+                snap.DefectTurnFlags |= 1;
+            else if (rel is MegaCrit.Sts2.Core.Models.Relics.Metronome mt)
+            {
+                var mf = typeof(MegaCrit.Sts2.Core.Models.Relics.Metronome).GetField("_orbsChanneled", BindingFlags.Instance | BindingFlags.NonPublic);
+                snap.MetronomeOrbsChanneled = Math.Clamp(mf?.GetValue(mt) is int mv ? mv : mt.DisplayAmount, 0, 255);
+            }
+            else if (rel is MegaCrit.Sts2.Core.Models.Relics.GalacticDust gd)
+                snap.GalacticDustCtr = Math.Max(0, gd.StarsSpent) % 10;
+            else if (rel is MegaCrit.Sts2.Core.Models.Relics.MiniRegent mr)
+            {
+                var mrf = typeof(MegaCrit.Sts2.Core.Models.Relics.MiniRegent).GetField("_usedThisTurn", BindingFlags.Instance | BindingFlags.NonPublic);
+                if (mrf?.GetValue(mr) is bool mru && mru) snap.RegentTurnFlags |= 1;
+            }
+            else if (rel is MegaCrit.Sts2.Core.Models.Relics.Regalite rg)
+            {
+                var rgf = typeof(MegaCrit.Sts2.Core.Models.Relics.Regalite).GetField("_usedThisTurn", BindingFlags.Instance | BindingFlags.NonPublic);
+                if (rgf?.GetValue(rg) is bool rgu && rgu) snap.RegentTurnFlags |= 2;
+            }
             else if (re == "PUMPKIN_CANDLE" && !rel.IsUsedUp && rel.Status != MegaCrit.Sts2.Core.Entities.Relics.RelicStatus.Disabled && rel.DisplayAmount > 0)
                 snap.RelicFlags |= (1 << 11);
         }
@@ -570,10 +789,11 @@ public static class CoopStateExtractor
 
             if (nextMove?.Intents != null)
             {
-                bool hasAtk = false, hasDef = false, hasBuff = false, hasDebuff = false, hasSummon = false;
+                bool hasAtk = false, hasDef = false, hasBuff = false, hasDebuff = false, hasSummon = false, hasStun = false;
                 foreach (var intent in nextMove.Intents)
                 {
-                    if (intent is AttackIntent ai)
+                    if (intent is StunIntent) hasStun = true;
+                    else if (intent is AttackIntent ai)
                     {
                         hasAtk = true;
                         int baseDmg;
@@ -583,8 +803,20 @@ public static class CoopStateExtractor
                         }
                         else
                         {
-                            // R2 L4 P2-5: Reverse enemy Weak/Strength when DamageCalc is null (matching 1P E2Ev3NativeCore.cs:2466-2472)!
+                            // Exact 1P parity: reverse player Colossus (0.5x), player Vulnerable (1.5x), enemy Weak (0.75x), and enemy Strength!
                             double raw = ai.GetSingleDamage(cs.PlayerCreatures, cr);
+                            var refP = cs.PlayerCreatures.FirstOrDefault(pc => pc.IsAlive);
+                            if (refP?.Powers != null)
+                            {
+                                bool pCol = false, pVuln = false;
+                                foreach (var ppw in refP.Powers)
+                                {
+                                    if (ppw.Id?.Entry == "COLOSSUS_POWER" && ppw.Amount > 0) pCol = true;
+                                    else if (ppw.Id?.Entry == "VULNERABLE_POWER" && ppw.Amount > 0) pVuln = true;
+                                }
+                                if (pCol) raw /= 0.5;
+                                if (pVuln) raw /= 1.5;
+                            }
                             int eStr = 0, eWeak = 0;
                             if (cr.Powers != null)
                             {
@@ -625,6 +857,7 @@ public static class CoopStateExtractor
                 else if (hasDebuff) iType = 6;
                 else if (hasDef) iType = 7;
                 else if (hasSummon) iType = 8;
+                if (hasStun) specialFlags |= 16;
             }
             if (cr.Monster is MegaCrit.Sts2.Core.Models.Monsters.WaterfallGiant && cr.Monster.NextMove?.StateId == "EXPLODE_MOVE" && cr.Powers != null)
             {
@@ -660,6 +893,26 @@ public static class CoopStateExtractor
         var p0Cr = rs.Players.Count > 0 ? rs.Players[0].Creature : null;
         var p1Cr = rs.Players.Count > 1 ? rs.Players[1].Creature : null;
 
+        short eHpLostTurn = 0;
+        byte eHitTurn = 0;
+        try
+        {
+            var cmHist = CombatManager.Instance?.History?.Entries;
+            if (cmHist != null)
+            {
+                foreach (var h in cmHist)
+                {
+                    if (h is MegaCrit.Sts2.Core.Combat.History.Entries.DamageReceivedEntry dr &&
+                        dr.HappenedThisTurn(cs) && dr.Result.Receiver == cr && dr.Result.UnblockedDamage > 0)
+                    {
+                        eHpLostTurn = (short)Math.Min(30000, eHpLostTurn + dr.Result.UnblockedDamage);
+                        if (dr.CardSource != null && dr.CardSource.Type == CardType.Attack) eHitTurn = 1;
+                    }
+                }
+            }
+        }
+        catch { }
+
         var snap = new CoopEnemySnap
         {
             Slot = slot,
@@ -682,6 +935,8 @@ public static class CoopStateExtractor
             SicEmBySlot = sicEmBySlot,
             SandpitBySlot = sandpitBySlot,
             OstyAtkHitsTurn = (byte)Math.Clamp(ostyH, 0, 255),
+            HitThisTurn = eHitTurn,
+            HpLostThisTurn = eHpLostTurn,
         };
         if (cr.Powers != null)
         {
@@ -970,6 +1225,41 @@ public static class CoopStateExtractor
             });
         }
         return cands.ToArray();
+    }
+
+    static void ExtractPileRich(
+        IReadOnlyList<CardModel>? cards, int totalCardsPlayedCombat, HashSet<CardModel> playedThisTurn, int roundNum,
+        out int[] ids, out bool[] upg, out sbyte[] costs, out byte[] enchIds, out byte[] enchAmts, out short[] misc)
+    {
+        if (cards == null || cards.Count == 0)
+        {
+            ids = Array.Empty<int>();
+            upg = Array.Empty<bool>();
+            costs = Array.Empty<sbyte>();
+            enchIds = Array.Empty<byte>();
+            enchAmts = Array.Empty<byte>();
+            misc = Array.Empty<short>();
+            return;
+        }
+        int n = Math.Min(64, cards.Count);
+        ids = new int[n];
+        upg = new bool[n];
+        costs = new sbyte[n];
+        enchIds = new byte[n];
+        enchAmts = new byte[n];
+        misc = new short[n];
+        for (int i = 0; i < n; i++)
+        {
+            var c = cards[i];
+            ids[i] = LookupCardId(c.Id?.Entry);
+            upg[i] = c.IsUpgraded;
+            byte cfTmp = 0;
+            E2Ev3ModAdvisor.FillCardCostAndFlags(c, ref cfTmp, out sbyte cOv, out _);
+            costs[i] = cOv;
+            enchIds[i] = E2Ev3ModAdvisor.EnchantIdOf(c);
+            enchAmts[i] = E2Ev3ModAdvisor.EnchantAmtOf(c);
+            misc[i] = E2Ev3ModAdvisor.CardMiscOf(c, totalCardsPlayedCombat, playedThisTurn, roundNum);
+        }
     }
 
     static void ExtractPile(IReadOnlyList<CardModel>? cards, out int[] ids, out bool[] upg)

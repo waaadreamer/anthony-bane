@@ -962,8 +962,9 @@ public static unsafe partial class E2Ev3ModAdvisor
         // 2-Player Co-op Shared Team Map Routing via native STSN-2P INT8!
         // Both Host (EvaluateMap(s, host)) and Guest (EvaluateGuestMacroOnHost -> EvaluateMap(s, guest))
         // call the EXACT SAME symmetric team evaluation on Host CPU -> 100% IDENTICAL route & WinProb!
+        int mapActorSlot = (s.Players.Count == 2 && s.Players[0].NetId == me.NetId) ? 0 : 1;
         if (s.Players.Count == 2 && Coop.CoopNativeCore.IsLoaded &&
-            Coop.CoopNativeCore.EvalLiveMap(s, out float vWin2p, out var mapItems2p) &&
+            Coop.CoopNativeCore.EvalLiveMap(s, mapActorSlot, out float vWin2p, out var mapItems2p) &&
             mapItems2p.Count > 0)
         {
             var curPt2 = s.CurrentMapPoint;
@@ -996,6 +997,15 @@ public static unsafe partial class E2Ev3ModAdvisor
             var ranked2 = new List<RankedOption>(mapItems2p.Count);
             foreach (var it in mapItems2p)
             {
+                if (it.PotionSlot >= 0)
+                {
+                    string pn = E2Ev3Loc.PotionName(it.PotionSlot < me.PotionSlots.Count ? me.PotionSlots[it.PotionSlot] : null, it.PotionSlot);
+                    string pLbl = it.IsDiscard
+                        ? E2Ev3Loc.T($"丢弃药水: {pn}", $"Discard Potion: {pn}")
+                        : E2Ev3Loc.T($"局外喝药: {pn}", $"Use Potion: {pn}");
+                    ranked2.Add(new RankedOption(pLbl, it.Logit, it.Prob, EnvActId: it.LocalActId, PotionSlot: it.PotionSlot));
+                    continue;
+                }
                 int col = it.Col;
                 var mp = childPts2.FirstOrDefault(p => p.coord.col == col);
                 bool isWingJump = false;
@@ -1094,15 +1104,15 @@ public static unsafe partial class E2Ev3ModAdvisor
                 }
                 ranked.Add(new RankedOption(E2Ev3Loc.T($"前往 {tname}", $"Go to {tname}"), _candLogits[k], _candProbs[k], EnvActId: act, MapPoint: mp));
             }
-            else if (act >= 400 && act <= 404)
+            else if (act >= 400 && act <= 409)
             {
                 int sl = act - 400;
                 string pn = E2Ev3Loc.PotionName(sl < me.PotionSlots.Count ? me.PotionSlots[sl] : null, sl);
                 ranked.Add(new RankedOption(E2Ev3Loc.T($"局外喝药: {pn}", $"Use Potion: {pn}"), _candLogits[k], _candProbs[k], EnvActId: act, PotionSlot: sl));
             }
-            else if (act >= 405 && act <= 409)
+            else if (act >= 450 && act <= 459)
             {
-                int sl = act - 405;
+                int sl = act - 450;
                 string pn = E2Ev3Loc.PotionName(sl < me.PotionSlots.Count ? me.PotionSlots[sl] : null, sl);
                 ranked.Add(new RankedOption(E2Ev3Loc.T($"丢弃药水: {pn}", $"Discard Potion: {pn}"), _candLogits[k], _candProbs[k], EnvActId: act, PotionSlot: sl));
             }
@@ -1186,11 +1196,12 @@ public static unsafe partial class E2Ev3ModAdvisor
             int act = _candActs[k];
             if (actLabels.TryGetValue(act, out var info))
                 ranked.Add(new RankedOption(info.label, _candLogits[k], _candProbs[k], Card: info.card, EnvActId: act, IsSkipOrDone: act == 141, ShopEntry: info.entry));
-            else if (act >= 400 && act <= 409)
+            else if ((act >= 400 && act <= 409) || (act >= 450 && act <= 459))
             {
-                int sl = act >= 405 ? act - 405 : act - 400;
+                bool isDisc = act >= 450;
+                int sl = isDisc ? (act - 450) : (act - 400);
                 string pn = E2Ev3Loc.PotionName(sl < me.PotionSlots.Count ? me.PotionSlots[sl] : null, sl);
-                string verb = act >= 405 ? E2Ev3Loc.T("丢弃药水", "Discard Potion") : E2Ev3Loc.T("使用药水", "Use Potion");
+                string verb = isDisc ? E2Ev3Loc.T("丢弃药水", "Discard Potion") : E2Ev3Loc.T("使用药水", "Use Potion");
                 ranked.Add(new RankedOption($"{verb}: {pn}", _candLogits[k], _candProbs[k], EnvActId: act, PotionSlot: sl));
             }
         }
@@ -1309,7 +1320,7 @@ public static unsafe partial class E2Ev3ModAdvisor
             if (!actLabels.ContainsKey(125)) usedMask |= 32;
             if (!actLabels.ContainsKey(126)) usedMask |= 64;
             if (!actLabels.ContainsKey(410)) usedMask |= 128;
-            if (!actLabels.ContainsKey(415)) r.rest_used_mask |= 512; // bit9 = Mend Ally used
+            if (!actLabels.ContainsKey(415)) r.rest_used_mask |= unchecked((int)0x80000000); // bit31 -> C++ 512 (zero collision with pumpkin_candle_left!)
             if (!actLabels.ContainsKey(413)) r.rest_used_mask |= 0x4000; // bit14 = Restore Wuppy used
             if (proceedEnabled && usedMask == 0) usedMask = 32;
             if (usedMask != 0) r.rest_used_mask = (r.rest_used_mask & ~0xFF) | (usedMask & 0xFF);

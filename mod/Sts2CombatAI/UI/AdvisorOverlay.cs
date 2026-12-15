@@ -983,7 +983,7 @@ public sealed class AdvisorOverlay
                 _highlighter.UpdateTargets(coopRes, topOv2p, hand2p, isPlay2p);
             }
             else if ((!inCombat2p || topOv2p != null || (hand2p?.IsInCardSelection == true)) &&
-                     rs2p != null && me2p != null && E2Ev3ModAdvisor.IsReady)
+                     rs2p != null && me2p != null && E2Ev3ModAdvisor.IsReadyFor2P)
             {
                 // Host (with 1P weights loaded): smoothly provide 1P/2P macro/modal advice outside 2P combat!
                 AdviceResult? macroRes = null;

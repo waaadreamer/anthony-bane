@@ -1315,6 +1315,7 @@ STS2_API void e2e_v2_sync_live_run(
     r->rest_used_mask = static_cast<uint16_t>(d->rest_used_mask & 0xFF);
     if (d->rest_used_mask & 0x100) r->pumpkin_candle_left = static_cast<uint8_t>((d->rest_used_mask >> 9) & 0x1F);
     if (d->rest_used_mask & 0x4000) r->rest_used_mask |= 256u; // Restore Wuppy used
+    if (static_cast<uint32_t>(d->rest_used_mask) & 0x80000000u) r->rest_used_mask |= 512u; // 2P Mend Ally used (bit31 -> zero collision with pumpkin_candle_left!)
     r->wuppy_hp = static_cast<int16_t>((d->rest_used_mask >> 15) & 0xFF);
     r->wuppy_max_hp = static_cast<int16_t>((d->rest_used_mask >> 23) & 0xFF);
     r->combat.player.wuppy_hp = r->wuppy_hp;

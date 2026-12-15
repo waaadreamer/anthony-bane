@@ -216,8 +216,8 @@ public sealed class CoopHostServer : IDisposable
         //    evaluate Guest's screen directly on Host's CPU using Guest's lockstep Player + Host's 1P Unified model!
         var gInfo = LatestGuestInfo;
         string gKind = (gInfo?.ScreenKind ?? "none").Trim().ToLowerInvariant();
-        bool guestNeedsMacro = gInfo != null && gKind != "none" && gKind != "combat" && gKind != "hand_select";
-        if (guestNeedsMacro && E2Ev3ModAdvisor.IsReady)
+        bool guestNeedsMacro = gInfo != null && gKind != "none" && gKind != "combat";
+        if (guestNeedsMacro && E2Ev3ModAdvisor.IsReadyFor2P)
         {
             var rs = MegaCrit.Sts2.Core.Runs.RunManager.Instance?.DebugOnlyGetState();
             if (rs != null && rs.Players.Count == 2)

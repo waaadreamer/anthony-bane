@@ -212,10 +212,21 @@ public sealed class CoopPlayerSnap
     public byte[] HandAfflictions { get; set; } = Array.Empty<byte>();
     public byte[] HandExtraFlags { get; set; } = Array.Empty<byte>();
     public short[] HandMisc { get; set; } = Array.Empty<short>();
+    public sbyte[] HandCostDeltaUntilPlayed { get; set; } = Array.Empty<sbyte>();
+    public sbyte[] HandCostDeltaCombat { get; set; } = Array.Empty<sbyte>();
+    public byte[] HandReplayCount { get; set; } = Array.Empty<byte>();
     public int[] DrawCardIds { get; set; } = Array.Empty<int>();
     public bool[] DrawUpgraded { get; set; } = Array.Empty<bool>();
+    public sbyte[] DrawCosts { get; set; } = Array.Empty<sbyte>();
+    public byte[] DrawEnchIds { get; set; } = Array.Empty<byte>();
+    public byte[] DrawEnchAmts { get; set; } = Array.Empty<byte>();
+    public short[] DrawMisc { get; set; } = Array.Empty<short>();
     public int[] DiscardCardIds { get; set; } = Array.Empty<int>();
     public bool[] DiscardUpgraded { get; set; } = Array.Empty<bool>();
+    public sbyte[] DiscardCosts { get; set; } = Array.Empty<sbyte>();
+    public byte[] DiscardEnchIds { get; set; } = Array.Empty<byte>();
+    public byte[] DiscardEnchAmts { get; set; } = Array.Empty<byte>();
+    public short[] DiscardMisc { get; set; } = Array.Empty<short>();
     public int[] ExhaustCardIds { get; set; } = Array.Empty<int>();
     public bool[] ExhaustUpgraded { get; set; } = Array.Empty<bool>();
     public int[] DeckCardIds { get; set; } = Array.Empty<int>();
@@ -244,6 +255,35 @@ public sealed class CoopPlayerSnap
     public int TimesDamagedCombat { get; set; }
     public int RemovalsUsed { get; set; }
     public int WingedBootsCharges { get; set; }
+    public sbyte FacingEnemy { get; set; } = 1;
+    // Character-specific combat parity fields (Defect/Regent/Necro/Fool)
+    public int FirstInSeriesPlaysTurn { get; set; }
+    public int LightningChanneledCombat { get; set; }
+    public int EnergySpentTurn { get; set; }
+    public int MetronomeOrbsChanneled { get; set; }
+    public int FeralZeroAtksTurn { get; set; }
+    public int StatusDrawnTurn { get; set; }
+    public byte DefectTurnFlags { get; set; }
+    public int OrbsChanneledCombat { get; set; }
+    public int StarsGainedTurn { get; set; }
+    public int StarsSpentTurn { get; set; }
+    public int CardsGeneratedCombat { get; set; }
+    public int GalacticDustCtr { get; set; }
+    public int VoidFormPlayedTurn { get; set; }
+    public byte RegentTurnFlags { get; set; }
+    public byte OrbitInstCnt { get; set; }
+    public byte[] OrbitInstSpent { get; set; } = new byte[4];
+    public byte MonologueInstCnt { get; set; }
+    public byte[] MonologueInstApplied { get; set; } = new byte[4];
+    public int ForgeTotalCombat { get; set; }
+    public int OstyAttacksTurn { get; set; }
+    public int EtherealPlayedCombat { get; set; }
+    public int NonInitialDrawsTurn { get; set; }
+    public byte NecroTurnFlags { get; set; }
+    public int WahStartedTurn { get; set; }
+    public int KiStartedTurn { get; set; }
+    public int EncorePlayedSince { get; set; }
+    public int EnnuiSadnessAmt { get; set; }
     public int[] RelicIds { get; set; } = Array.Empty<int>();
     public int[] PotionIds { get; set; } = Array.Empty<int>();
     public int[] PowerIds { get; set; } = Array.Empty<int>();
@@ -274,6 +314,8 @@ public sealed class CoopEnemySnap
     public byte[] SicEmBySlot { get; set; } = new byte[] { 0, 0 };
     public byte[] SandpitBySlot { get; set; } = new byte[] { 0, 0 };
     public byte OstyAtkHitsTurn { get; set; }
+    public byte HitThisTurn { get; set; }
+    public short HpLostThisTurn { get; set; }
 }
 
 public sealed class CoopLegalCandidateSnap

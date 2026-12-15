@@ -870,7 +870,7 @@ public static unsafe partial class E2Ev3ModAdvisor
         }
     }
 
-    static sbyte CombatCostDeltaOf(CardModel c)
+    internal static sbyte CombatCostDeltaOf(CardModel c)
     {
         try
         {
@@ -887,7 +887,7 @@ public static unsafe partial class E2Ev3ModAdvisor
         return 0;
     }
 
-    static byte CardBaseReplayCountOf(CardModel c)
+    internal static byte CardBaseReplayCountOf(CardModel c)
     {
         try
         {
@@ -902,7 +902,7 @@ public static unsafe partial class E2Ev3ModAdvisor
     // leaving EndOfCombat relative deltas (AddThisCombat: BansheesCry/Melancholy/Transfigure) to LiveNecroExtra.*_cost_delta_combat
     // and leaving cost_override = -1 for unmodified cards so global modifiers (Corruption/FreeAttack/BrilliantScarf/Stomp/Pinpoint/FranticEscape/Tangled/SpikedGauntlets)
     // are computed natively in cards_ironclad.hpp:get_card_cost_fast with ZERO double-counting!
-    static void FillCardCostAndFlags(CardModel c, ref byte flags, out sbyte costOverride, out sbyte costDelta, bool isConfused = false, int attacksPlayedTurn = 0, int skillsPlayedTurn = 0)
+    internal static void FillCardCostAndFlags(CardModel c, ref byte flags, out sbyte costOverride, out sbyte costDelta, bool isConfused = false, int attacksPlayedTurn = 0, int skillsPlayedTurn = 0)
     {
         costOverride = -1;
         costDelta = 0;

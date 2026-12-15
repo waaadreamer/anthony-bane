@@ -131,24 +131,42 @@ public static unsafe partial class E2Ev3ModAdvisor
             return msg;
         }
 
-        // 1c2. In-Combat Pile Card Selection overlay (Headbutt, LiquidMemories, Exhume, Seek, etc.)
-        if (topOv is NCombatPileCardSelectScreen)
+        // 1c2. In-Combat Pile Card Selection overlay (Headbutt, LiquidMemories, Exhume, Seek, Hologram, etc.)
+        if (topOv is NCombatPileCardSelectScreen pileScr &&
+            FGridCards?.GetValue(pileScr) is IReadOnlyList<CardModel> pileCards && pileCards.Count > 0)
         {
+            var alreadySelP = FPileSelected?.GetValue(pileScr) as IEnumerable<CardModel>;
+            CardSelectorPrefs prefsP = FPilePrefs?.GetValue(pileScr) is CardSelectorPrefs pp ? pp : default;
+            var selSetP = alreadySelP != null
+                ? new HashSet<CardModel>(alreadySelP, ReferenceEqualityComparer.Instance)
+                : new HashSet<CardModel>(ReferenceEqualityComparer.Instance);
+            if (prefsP.MaxSelect > 0 && selSetP.Count >= prefsP.MaxSelect)
+            {
+                msg.ScreenKind = "confirm_select";
+                msg.Phase = "modal_select";
+                msg.Offers = Array.Empty<CoopGuestOfferSnap>();
+                return msg;
+            }
+            string pileKind = ((FPilePile?.GetValue(pileScr) as CardPile)?.Type.ToString() ?? "discard").ToLowerInvariant();
+            var offersP = new List<CoopGuestOfferSnap>(pileCards.Count);
+            for (int i = 0; i < pileCards.Count; i++)
+            {
+                if (selSetP.Contains(pileCards[i])) continue;
+                offersP.Add(MakeCardOffer(i, pileKind, pileCards[i]));
+            }
             msg.ScreenKind = "combat_pile_select";
             msg.Phase = "modal_select";
+            msg.ModalPromptKey ??= prefsP.Prompt?.LocEntryKey;
+            msg.CanSkip = prefsP.Cancelable || selSetP.Count >= prefsP.MinSelect;
+            msg.RemainingPicks = Math.Max(1, prefsP.MaxSelect - selSetP.Count);
+            msg.Offers = offersP.ToArray();
             return msg;
         }
 
-        // 1d. Simple Card Select (out-of-combat e.g. RoomFullOfCheese 8-pick-2 -> card_reward; in-combat -> combat_pile_select)
+        // 1d. Simple Card Select (out-of-combat e.g. RoomFullOfCheese 8-pick-2 -> card_reward; in-combat -> combat_discover)
         if (topOv is NSimpleCardSelectScreen simpleScr &&
             FGridCards?.GetValue(simpleScr) is IReadOnlyList<CardModel> simpleCards && simpleCards.Count > 0)
         {
-            if (CombatManager.Instance?.IsInProgress == true)
-            {
-                msg.ScreenKind = "combat_pile_select";
-                msg.Phase = "modal_select";
-                return msg;
-            }
             var alreadySelS = FSimpleSelected?.GetValue(simpleScr) as IEnumerable<CardModel>;
             CardSelectorPrefs prefsS = FSimplePrefs?.GetValue(simpleScr) is CardSelectorPrefs sp ? sp : default;
             var selSetS = alreadySelS != null
@@ -167,7 +185,7 @@ public static unsafe partial class E2Ev3ModAdvisor
                 if (selSetS.Contains(simpleCards[i])) continue;
                 offersS.Add(MakeCardOffer(i, "card", simpleCards[i]));
             }
-            msg.ScreenKind = "card_reward";
+            msg.ScreenKind = CombatManager.Instance?.IsInProgress == true ? "combat_discover" : "card_reward";
             msg.Phase = "modal_select";
             msg.CanSkip = prefsS.Cancelable || selSetS.Count >= prefsS.MinSelect;
             msg.RemainingPicks = Math.Max(1, prefsS.MaxSelect - selSetS.Count);
@@ -248,11 +266,40 @@ public static unsafe partial class E2Ev3ModAdvisor
             }
         }
 
-        // 1e. In-Combat Hand Selection modal (Armaments, TrueGrit+, Survivor, GamblingChip, etc.)
+        // 1e. In-Combat Hand Selection modal (Armaments, TrueGrit+, Survivor, Acrobatics, GamblingChip, Purity, etc.)
         if (CombatManager.Instance?.IsInProgress == true && hand is { IsInCardSelection: true })
         {
+            var alreadySelH = (FHandSelected?.GetValue(hand) as IEnumerable<CardModel>) ?? Array.Empty<CardModel>();
+            CardSelectorPrefs prefsH = FHandPrefs?.GetValue(hand) is CardSelectorPrefs hp ? hp : default;
+            var filterH = FHandFilter?.GetValue(hand) as Func<CardModel, bool>;
+            var selSetH = new HashSet<CardModel>(alreadySelH, ReferenceEqualityComparer.Instance);
+            if (prefsH.MaxSelect > 0 && selSetH.Count >= prefsH.MaxSelect)
+            {
+                msg.ScreenKind = "hand_confirm";
+                msg.Phase = "modal_select";
+                msg.Offers = Array.Empty<CoopGuestOfferSnap>();
+                return msg;
+            }
+            var offersH = new List<CoopGuestOfferSnap>(10);
+            var hCards = me.PlayerCombatState?.Hand?.Cards;
+            if (hCards != null)
+            {
+                for (int i = 0; i < hCards.Count; i++)
+                {
+                    var hc = hCards[i];
+                    if (selSetH.Contains(hc)) continue;
+                    bool ok = true;
+                    try { if (filterH != null) ok = filterH(hc); } catch { }
+                    if (!ok) continue;
+                    offersH.Add(MakeCardOffer(i, "hand", hc));
+                }
+            }
             msg.ScreenKind = "hand_select";
             msg.Phase = "modal_select";
+            msg.ModalPromptKey ??= prefsH.Prompt?.LocEntryKey;
+            msg.CanSkip = prefsH.Cancelable || selSetH.Count >= prefsH.MinSelect;
+            msg.RemainingPicks = Math.Max(1, prefsH.MaxSelect - selSetH.Count);
+            msg.Offers = offersH.ToArray();
             return msg;
         }
 
@@ -513,7 +560,7 @@ public static unsafe partial class E2Ev3ModAdvisor
     // =========================================================================
     public static CoopActionCmdMsg? EvaluateGuestMacroOnHost(RunState s, Player guest, CoopGuestInfoMsg info, long stateSeq)
     {
-        if (!IsReady || s == null || guest == null || info == null) return null;
+        if (!IsReadyFor2P || s == null || guest == null || info == null) return null;
         string kind = (info.ScreenKind ?? "none").Trim().ToLowerInvariant();
         if (kind == "none" || kind == "combat") return null;
 
@@ -533,6 +580,9 @@ public static unsafe partial class E2Ev3ModAdvisor
                 "card_reward" => EvalGuestCardRewardOnHost(s, guest, info, stateSeq),
                 "relic_choice" => EvalGuestRelicChoiceOnHost(s, guest, info, stateSeq),
                 "deck_select" => EvalGuestDeckSelectOnHost(s, guest, info, stateSeq),
+                "hand_select" => EvalGuestHandSelectOnHost(s, guest, info, stateSeq),
+                "combat_pile_select" => EvalGuestCombatPileSelectOnHost(s, guest, info, stateSeq),
+                "combat_discover" => EvalGuestCombatDiscoverOnHost(s, guest, info, stateSeq),
                 "confirm_select" => BuildMacroCmd("confirm_select", -1f, new[]
                 {
                     new CoopOptionSnap
@@ -543,6 +593,18 @@ public static unsafe partial class E2Ev3ModAdvisor
                         IsSkipOrDone = true,
                         ActionProb = 1f,
                         DisplayLabel = E2Ev3Loc.T("确认提交选择", "Confirm Selection"),
+                    }
+                }, stateSeq),
+                "hand_confirm" => BuildMacroCmd("hand_confirm", -1f, new[]
+                {
+                    new CoopOptionSnap
+                    {
+                        TargetSlot = guestSlot,
+                        LocalActionId = 310,
+                        ActionKind = "confirm",
+                        IsSkipOrDone = true,
+                        ActionProb = 1f,
+                        DisplayLabel = E2Ev3Loc.T("确认提交手牌选择", "Confirm Hand Choice"),
                     }
                 }, stateSeq),
                 _ => null,
@@ -652,7 +714,7 @@ public static unsafe partial class E2Ev3ModAdvisor
             if (!actLabels.ContainsKey(125)) usedMask |= 32;
             if (!actLabels.ContainsKey(126)) usedMask |= 64;
             if (!actLabels.ContainsKey(410)) usedMask |= 128;
-            if (!actLabels.ContainsKey(415)) r.rest_used_mask |= 512;
+            if (!actLabels.ContainsKey(415)) r.rest_used_mask |= unchecked((int)0x80000000);
             r.rest_used_mask = (r.rest_used_mask & ~0xFF) | (usedMask & 0xFF);
         }
 
@@ -759,11 +821,12 @@ public static unsafe partial class E2Ev3ModAdvisor
                     DisplayLabel = val.label,
                 }));
             }
-            else if (act >= 400 && act <= 409)
+            else if ((act >= 400 && act <= 409) || (act >= 450 && act <= 459))
             {
-                int sl = act >= 405 ? act - 405 : act - 400;
+                bool isDisc = act >= 450;
+                int sl = isDisc ? (act - 450) : (act - 400);
                 string pn = E2Ev3Loc.PotionName(sl < guest.PotionSlots.Count ? guest.PotionSlots[sl] : null, sl);
-                string verb = act >= 405 ? E2Ev3Loc.T("丢弃药水", "Discard Potion") : E2Ev3Loc.T("使用药水", "Use Potion");
+                string verb = isDisc ? E2Ev3Loc.T("丢弃药水", "Discard Potion") : E2Ev3Loc.T("使用药水", "Use Potion");
                 list.Add((_candLogits[k], new CoopOptionSnap
                 {
                     TargetSlot = 1,
@@ -1219,6 +1282,228 @@ public static unsafe partial class E2Ev3ModAdvisor
         return list.Count > 0 ? BuildMacroCmd("deck_select", vWin, list.Take(4).Select(x => x.snap).ToArray(), stateSeq) : null;
     }
 
+    static CoopActionCmdMsg? EvalGuestHandSelectOnHost(RunState s, Player guest, CoopGuestInfoMsg info, long stateSeq)
+    {
+        if (_net == IntPtr.Zero) return null;
+        var cs = (s.CurrentRoom as CombatRoom)?.CombatState ?? CombatManager.Instance?.DebugOnlyGetState();
+        var gHand = guest.PlayerCombatState?.Hand?.Cards;
+        if (cs == null || gHand == null || gHand.Count == 0) return null;
+        var offers = info.Offers ?? Array.Empty<CoopGuestOfferSnap>();
+        var eligibleIdx = new HashSet<int>();
+        foreach (var o in offers) eligibleIdx.Add(o.Index);
+
+        var alreadySel = new List<CardModel>();
+        for (int i = 0; i < gHand.Count; i++)
+            if (!eligibleIdx.Contains(i)) alreadySel.Add(gHand[i]);
+
+        int maxSel = alreadySel.Count + Math.Max(1, info.RemainingPicks);
+        var prefs = new CardSelectorPrefs(new MegaCrit.Sts2.Core.Localization.LocString("card_selection", info.ModalPromptKey ?? ""), info.CanSkip ? 0 : maxSel, maxSel)
+        {
+            Cancelable = info.ModalCancelable,
+        };
+        var ctx = new ActiveSelectContext("card_selection", info.ModalPromptKey, info.ModalMethod ?? "", null, null, 0, info.ModalCancelable);
+        bool forceUpg = string.Equals(info.ModalMethod, nameof(MegaCrit.Sts2.Core.Commands.CardSelectCmd.FromHandForUpgrade), StringComparison.OrdinalIgnoreCase);
+        var res = EvaluateCombatHandSelect(s, guest, cs, alreadySel, c =>
+        {
+            for (int i = 0; i < gHand.Count; i++)
+                if (ReferenceEquals(gHand[i], c)) return eligibleIdx.Contains(i);
+            return false;
+        }, prefs, ctx, forceUpgrade: forceUpg);
+
+        if (res == null || res.Options.Count == 0) return null;
+        var list = new List<CoopOptionSnap>(4);
+        foreach (var opt in res.Options.Take(4))
+        {
+            int hIdx = -1;
+            if (opt.Card != null)
+            {
+                for (int i = 0; i < gHand.Count; i++)
+                    if (ReferenceEquals(gHand[i], opt.Card)) { hIdx = i; break; }
+            }
+            list.Add(new CoopOptionSnap
+            {
+                TargetSlot = 1,
+                LocalActionId = opt.EnvActId,
+                ActionKind = opt.IsSkipOrDone ? "confirm" : "hand_card",
+                OptionIndex = hIdx,
+                IsSkipOrDone = opt.IsSkipOrDone,
+                ActionProb = Math.Clamp(opt.Prob, 0f, 1f),
+                DisplayLabel = opt.Label,
+            });
+        }
+        return list.Count > 0 ? BuildMacroCmd("hand_select", res.VWin, list.ToArray(), stateSeq) : null;
+    }
+
+    static CoopActionCmdMsg? EvalGuestCombatPileSelectOnHost(RunState s, Player guest, CoopGuestInfoMsg info, long stateSeq)
+    {
+        if (_net == IntPtr.Zero) return null;
+        var cs = (s.CurrentRoom as CombatRoom)?.CombatState ?? CombatManager.Instance?.DebugOnlyGetState();
+        var offers = info.Offers ?? Array.Empty<CoopGuestOfferSnap>();
+        if (cs == null || offers.Length == 0 || guest.PlayerCombatState == null) return null;
+
+        string pKind = (offers[0].Kind ?? "discard").ToLowerInvariant();
+        CardPile? pile = pKind.Contains("draw") ? guest.PlayerCombatState.DrawPile
+            : (pKind.Contains("exhaust") ? guest.PlayerCombatState.ExhaustPile : guest.PlayerCombatState.DiscardPile);
+        if (pile == null || pile.Cards.Count == 0) return null;
+
+        // Match each Guest offer back to lockstep pile cards by (CardId, Upgraded)
+        var usedPile = new HashSet<int>();
+        var cardToOfferIdx = new Dictionary<CardModel, int>(ReferenceEqualityComparer.Instance);
+        var matchedCards = new List<CardModel>(offers.Length);
+        foreach (var o in offers)
+        {
+            for (int j = 0; j < pile.Cards.Count; j++)
+            {
+                if (usedPile.Contains(j)) continue;
+                var pc = pile.Cards[j];
+                if (CardIdOf(pc) == o.Id && pc.IsUpgraded == o.Upgraded)
+                {
+                    usedPile.Add(j);
+                    matchedCards.Add(pc);
+                    cardToOfferIdx[pc] = o.Index;
+                    break;
+                }
+            }
+        }
+        if (matchedCards.Count == 0) return null;
+
+        int maxSel = Math.Max(1, info.RemainingPicks);
+        var prefs = new CardSelectorPrefs(new MegaCrit.Sts2.Core.Localization.LocString("card_selection", info.ModalPromptKey ?? ""), info.CanSkip ? 0 : maxSel, maxSel)
+        {
+            Cancelable = info.ModalCancelable,
+        };
+        var ctx = new ActiveSelectContext("card_selection", info.ModalPromptKey, info.ModalMethod ?? "", null, null, 0, info.ModalCancelable);
+        var res = EvaluateCombatPileSelect(s, guest, cs, matchedCards, pile, Array.Empty<CardModel>(), prefs, ctx);
+        if (res == null || res.Options.Count == 0) return null;
+
+        var list = new List<CoopOptionSnap>(4);
+        foreach (var opt in res.Options.Take(4))
+        {
+            int oIdx = (opt.Card != null && cardToOfferIdx.TryGetValue(opt.Card, out int idx)) ? idx : -1;
+            list.Add(new CoopOptionSnap
+            {
+                TargetSlot = 1,
+                LocalActionId = opt.EnvActId,
+                ActionKind = opt.IsSkipOrDone ? "confirm" : "pile_card",
+                OptionIndex = oIdx,
+                IsSkipOrDone = opt.IsSkipOrDone,
+                ActionProb = Math.Clamp(opt.Prob, 0f, 1f),
+                DisplayLabel = opt.Label,
+            });
+        }
+        return list.Count > 0 ? BuildMacroCmd("combat_pile_select", res.VWin, list.ToArray(), stateSeq) : null;
+    }
+
+    static CoopActionCmdMsg? EvalGuestCombatDiscoverOnHost(RunState s, Player guest, CoopGuestInfoMsg info, long stateSeq)
+    {
+        if (_net == IntPtr.Zero) return null;
+        var cs = (s.CurrentRoom as CombatRoom)?.CombatState ?? CombatManager.Instance?.DebugOnlyGetState();
+        var offers = info.Offers ?? Array.Empty<CoopGuestOfferSnap>();
+        if (cs == null || offers.Length == 0) return null;
+
+        SyncCombatIntoRun(s, guest, cs);
+        var list = new List<(float score, CoopOptionSnap snap)>();
+        float vWinOut = -1f;
+
+        if (offers.Length <= 3 && offers.All(o => o.Upgraded == offers[0].Upgraded))
+        {
+            LiveCombatChoiceSync chs = default;
+            chs.mode = 10; // CHOICE_DISCOVER
+            if (offers[0].Upgraded) chs.pending_exhaust = 1;
+            int n = offers.Length;
+            for (int i = 0; i < n; i++)
+            {
+                chs.discover_ids[i] = offers[i].Id;
+                chs.candidates[i] = (byte)i;
+            }
+            int nCand = n;
+            if (info.CanSkip) chs.candidates[nCand++] = 0xFF;
+            chs.num_candidates = nCand;
+            e2e_v2_sync_live_choice(_rsPtr, ref chs);
+            e2e_v2_eval_run_state(_rsPtr, _net, out _, out _, out int nc, _candActs, _candSem, _candProbs, _candLogits, out vWinOut, out _, out _);
+            for (int k = 0; k < Math.Min(nc, 64); k++)
+            {
+                int act = _candActs[k];
+                if (act >= 300 && act < 300 + n)
+                {
+                    var o = offers[act - 300];
+                    list.Add((_candLogits[k], new CoopOptionSnap
+                    {
+                        TargetSlot = 1,
+                        LocalActionId = act,
+                        ActionKind = "discover_card",
+                        OptionIndex = o.Index,
+                        ActionProb = _candProbs[k],
+                        DisplayLabel = o.Label,
+                    }));
+                }
+                else if (info.CanSkip && act == 300 + n)
+                {
+                    list.Add((_candLogits[k], new CoopOptionSnap
+                    {
+                        TargetSlot = 1,
+                        LocalActionId = act,
+                        ActionKind = "discover_card",
+                        IsSkipOrDone = true,
+                        ActionProb = _candProbs[k],
+                        DisplayLabel = E2Ev3Loc.T("跳过选择", "Skip"),
+                    }));
+                }
+            }
+        }
+        else
+        {
+            int anchorCid = IsDefect(guest) ? E2Ev3Ids.Cards["STRIKE_DEFECT"]
+                : (IsRegent(guest) ? E2Ev3Ids.Cards["STRIKE_REGENT"]
+                : (IsNecrobinder(guest) ? E2Ev3Ids.Cards["STRIKE_NECROBINDER"]
+                : (IsFool(guest) ? E2Ev3Ids.Cards["STRIKE_FOOL"]
+                : (IsSilent(guest) ? E2Ev3Ids.Cards["STRIKE_SILENT"] : E2Ev3Ids.Cards["STRIKE_IRONCLAD"]))));
+            foreach (bool isUpg in new[] { true, false })
+            {
+                var grp = offers.Where(o => o.Upgraded == isUpg).ToList();
+                for (int off = 0; off < grp.Count; off += 2)
+                {
+                    int cnt = Math.Min(2, grp.Count - off);
+                    LiveCombatChoiceSync chs = default;
+                    chs.mode = 10;
+                    if (isUpg) chs.pending_exhaust = 1;
+                    chs.discover_ids[0] = anchorCid;
+                    chs.candidates[0] = 0;
+                    for (int j = 0; j < cnt; j++)
+                    {
+                        chs.discover_ids[1 + j] = grp[off + j].Id;
+                        chs.candidates[1 + j] = (byte)(1 + j);
+                    }
+                    chs.num_candidates = 1 + cnt;
+                    e2e_v2_sync_live_choice(_rsPtr, ref chs);
+                    e2e_v2_eval_run_state(_rsPtr, _net, out _, out _, out int nc, _candActs, _candSem, _candProbs, _candLogits, out float vwB, out _, out _);
+                    vWinOut = vwB;
+                    float anchorL = 0f;
+                    for (int k = 0; k < Math.Min(nc, 64); k++) if (_candActs[k] == 300) anchorL = _candLogits[k];
+                    for (int k = 0; k < Math.Min(nc, 64); k++)
+                    {
+                        int act = _candActs[k];
+                        if (act >= 301 && act <= 300 + cnt)
+                        {
+                            var o = grp[off + (act - 301)];
+                            list.Add((_candLogits[k] - anchorL, new CoopOptionSnap
+                            {
+                                TargetSlot = 1,
+                                LocalActionId = act,
+                                ActionKind = "discover_card",
+                                OptionIndex = o.Index,
+                                DisplayLabel = o.Label,
+                            }));
+                        }
+                    }
+                }
+            }
+            SoftmaxCoopOptions(list);
+        }
+        list.Sort((a, b) => b.score.CompareTo(a.score));
+        return list.Count > 0 ? BuildMacroCmd("combat_discover", vWinOut, list.Take(4).Select(x => x.snap).ToArray(), stateSeq) : null;
+    }
+
     static void SoftmaxCoopOptions(List<(float score, CoopOptionSnap snap)> list)
     {
         if (list.Count == 0) return;
@@ -1274,6 +1559,7 @@ public static unsafe partial class E2Ev3ModAdvisor
             };
 
         Control? topOv = GetVisibleTopOverlay();
+        NPlayerHand? liveHand = (NCombatRoom.Instance ?? NEventRoom.Instance?.EmbeddedCombatRoom)?.Ui?.Hand;
 
         // Validate live Guest screen matches screenKind so stale Host macro commands NEVER flash on the wrong screen!
         bool screenMatches = screenKind switch
@@ -1288,6 +1574,10 @@ public static unsafe partial class E2Ev3ModAdvisor
             "relic_choice" => topOv is NChooseARelicSelection,
             "deck_select" => topOv is NCardGridSelectionScreen,
             "confirm_select" => topOv is NCardGridSelectionScreen,
+            "hand_select" => CombatManager.Instance?.IsInProgress == true && liveHand is { IsInCardSelection: true },
+            "hand_confirm" => CombatManager.Instance?.IsInProgress == true && liveHand is { IsInCardSelection: true },
+            "combat_pile_select" => topOv is NCombatPileCardSelectScreen,
+            "combat_discover" => topOv is NChooseACardSelectionScreen or NSimpleCardSelectScreen,
             _ => false,
         };
         if (!screenMatches) return null;
@@ -1315,17 +1605,18 @@ public static unsafe partial class E2Ev3ModAdvisor
         IReadOnlyList<CardCreationResult>? rewCardOpts = (screenKind == "card_reward" && topOv is NCardRewardSelectionScreen crS)
             ? FRewardOpts?.GetValue(crS) as IReadOnlyList<CardCreationResult>
             : null;
-        IReadOnlyList<CardModel>? chooseCards = (screenKind == "card_reward" && topOv is NChooseACardSelectionScreen chS)
+        IReadOnlyList<CardModel>? chooseCards = ((screenKind == "card_reward" || screenKind == "combat_discover") && topOv is NChooseACardSelectionScreen chS)
             ? FChooseCards?.GetValue(chS) as IReadOnlyList<CardModel>
-            : ((screenKind == "card_reward" && topOv is NSimpleCardSelectScreen simS)
+            : (((screenKind == "card_reward" || screenKind == "combat_discover") && topOv is NSimpleCardSelectScreen simS)
                 ? FGridCards?.GetValue(simS) as IReadOnlyList<CardModel>
                 : null);
         IReadOnlyList<RelicModel>? liveRelics = (screenKind == "relic_choice" && topOv is NChooseARelicSelection rlS)
             ? FChooseRelics?.GetValue(rlS) as IReadOnlyList<RelicModel>
             : (screenKind == "treasure" ? RunManager.Instance?.TreasureRoomRelicSynchronizer?.CurrentRelics : null);
-        IReadOnlyList<CardModel>? deckCards = (screenKind == "deck_select" && topOv is NCardGridSelectionScreen grS)
+        IReadOnlyList<CardModel>? deckCards = ((screenKind == "deck_select" || screenKind == "combat_pile_select") && topOv is NCardGridSelectionScreen grS)
             ? FGridCards?.GetValue(grS) as IReadOnlyList<CardModel>
             : null;
+        IReadOnlyList<CardModel>? handCards = (screenKind == "hand_select") ? me.PlayerCombatState?.Hand?.Cards : null;
 
         foreach (var o in srcOpts)
         {
@@ -1360,7 +1651,7 @@ public static unsafe partial class E2Ev3ModAdvisor
             {
                 rew = liveRewards[o.OptionIndex];
             }
-            else if (o.ActionKind == "card_pick" && !o.IsSkipOrDone && !o.IsReroll)
+            else if ((o.ActionKind == "card_pick" || o.ActionKind == "discover_card") && !o.IsSkipOrDone && !o.IsReroll)
             {
                 if (rewCardOpts != null && o.OptionIndex >= 0 && o.OptionIndex < rewCardOpts.Count)
                     card = rewCardOpts[o.OptionIndex].Card;
@@ -1371,9 +1662,13 @@ public static unsafe partial class E2Ev3ModAdvisor
             {
                 relic = liveRelics[o.OptionIndex];
             }
-            else if (o.ActionKind == "deck_card" && !o.IsSkipOrDone && deckCards != null && o.OptionIndex >= 0 && o.OptionIndex < deckCards.Count)
+            else if ((o.ActionKind == "deck_card" || o.ActionKind == "pile_card") && !o.IsSkipOrDone && deckCards != null && o.OptionIndex >= 0 && o.OptionIndex < deckCards.Count)
             {
                 card = deckCards[o.OptionIndex];
+            }
+            else if (o.ActionKind == "hand_card" && !o.IsSkipOrDone && handCards != null && o.OptionIndex >= 0 && o.OptionIndex < handCards.Count)
+            {
+                card = handCards[o.OptionIndex];
             }
 
             ranked.Add(new RankedOption(
@@ -1406,6 +1701,10 @@ public static unsafe partial class E2Ev3ModAdvisor
             "relic_choice" => E2Ev3Loc.T("双人 · 选遗物", "2P · Relic Pick"),
             "deck_select" => E2Ev3Loc.T("双人 · 牌组选择", "2P · Deck Select"),
             "confirm_select" => E2Ev3Loc.T("双人 · 确认选择", "2P · Confirm"),
+            "hand_select" => E2Ev3Loc.T("双人 · 手牌选择", "2P · Hand Choice"),
+            "hand_confirm" => E2Ev3Loc.T("双人 · 确认手牌", "2P · Confirm Hand"),
+            "combat_pile_select" => E2Ev3Loc.T("双人 · 牌堆选择", "2P · Pile Choice"),
+            "combat_discover" => E2Ev3Loc.T("双人 · 发现选牌", "2P · Discover"),
             _ => E2Ev3Loc.T("双人 · 房客", "2P · Guest"),
         };
         string summary = cmd.WinProb >= 0f

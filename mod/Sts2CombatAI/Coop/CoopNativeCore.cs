@@ -154,6 +154,45 @@ public static unsafe class CoopNativeCore
         public ushort relic_flags;
         public ushort cards_drawn_combat;
         public ushort times_damaged_combat;
+        public sbyte facing_enemy;
+        public byte first_in_series_plays_turn;
+        public byte lightning_channeled_combat;
+        public byte energy_spent_turn;
+        public byte metronome_orbs_channeled;
+        public byte feral_zero_atks_turn;
+        public byte status_drawn_turn;
+        public byte defect_turn_flags;
+        public byte stars_gained_turn;
+        public byte stars_spent_turn;
+        public byte cards_generated_combat;
+        public byte galactic_dust_ctr;
+        public byte void_form_played_turn;
+        public byte regent_turn_flags;
+        public byte orbit_inst_cnt;
+        public fixed byte orbit_inst_spent[4];
+        public byte monologue_inst_cnt;
+        public fixed byte monologue_inst_applied[4];
+        public byte osty_attacks_turn;
+        public byte ethereal_played_combat;
+        public byte non_initial_draws_turn;
+        public byte necro_turn_flags;
+        public byte wah_started_turn;
+        public byte ki_started_turn;
+        public byte encore_played_since;
+        public byte ennui_sadness_amt;
+        public ushort orbs_channeled_combat;
+        public ushort forge_total_combat;
+        public fixed sbyte hand_cost_delta_until_played[10];
+        public fixed sbyte hand_cost_delta_combat[10];
+        public fixed byte hand_replay_count[10];
+        public fixed sbyte draw_cost[64];
+        public fixed byte draw_ench_id[64];
+        public fixed byte draw_ench_amt[64];
+        public fixed sbyte discard_cost[64];
+        public fixed byte discard_ench_id[64];
+        public fixed byte discard_ench_amt[64];
+        public fixed short draw_misc[64];
+        public fixed short discard_misc[64];
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -170,7 +209,8 @@ public static unsafe class CoopNativeCore
         public fixed byte sic_em_by_slot[2];
         public fixed byte sandpit_by_slot[2];
         public byte osty_atk_hits_turn;
-        public byte _pad0;
+        public byte hit_this_turn;
+        public short hp_lost_this_turn;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -321,7 +361,7 @@ public static unsafe class CoopNativeCore
 
     public readonly record struct CardRewardOfferInput(int CardId, bool Upgraded, byte EnchId, byte EnchAmt, byte Rarity);
     public readonly record struct CardRewardScoredItem(int OfferIdx, bool IsSkip, bool IsReroll, int LocalActId, float Logit, float Prob);
-    public readonly record struct MapScoredItem(int Col, int LocalActId, float Logit, float Prob);
+    public readonly record struct MapScoredItem(int Col, int PotionSlot, bool IsDiscard, int LocalActId, float Logit, float Prob);
 
     public static bool IsLoaded => _netHandle != IntPtr.Zero;
     public static string LoadedPath => _loadedPath;
@@ -584,6 +624,59 @@ public static unsafe class CoopNativeCore
         dst.winged_boots_charges = (byte)Math.Clamp(src.WingedBootsCharges, 0, 10);
         dst.cards_drawn_combat = (ushort)Math.Clamp(src.CardsDrawnCombat, 0, 65000);
         dst.times_damaged_combat = (ushort)Math.Clamp(src.TimesDamagedCombat, 0, 65000);
+        dst.facing_enemy = src.FacingEnemy;
+        dst.first_in_series_plays_turn = (byte)Math.Clamp(src.FirstInSeriesPlaysTurn, 0, 255);
+        dst.lightning_channeled_combat = (byte)Math.Clamp(src.LightningChanneledCombat, 0, 255);
+        dst.energy_spent_turn = (byte)Math.Clamp(src.EnergySpentTurn, 0, 255);
+        dst.metronome_orbs_channeled = (byte)Math.Clamp(src.MetronomeOrbsChanneled, 0, 255);
+        dst.feral_zero_atks_turn = (byte)Math.Clamp(src.FeralZeroAtksTurn, 0, 255);
+        dst.status_drawn_turn = (byte)Math.Clamp(src.StatusDrawnTurn, 0, 255);
+        dst.defect_turn_flags = src.DefectTurnFlags;
+        dst.orbs_channeled_combat = (ushort)Math.Clamp(src.OrbsChanneledCombat, 0, 65000);
+        dst.stars_gained_turn = (byte)Math.Clamp(src.StarsGainedTurn, 0, 255);
+        dst.stars_spent_turn = (byte)Math.Clamp(src.StarsSpentTurn, 0, 255);
+        dst.cards_generated_combat = (byte)Math.Clamp(src.CardsGeneratedCombat, 0, 255);
+        dst.galactic_dust_ctr = (byte)Math.Clamp(src.GalacticDustCtr, 0, 9);
+        dst.void_form_played_turn = (byte)Math.Clamp(src.VoidFormPlayedTurn, 0, 255);
+        dst.regent_turn_flags = src.RegentTurnFlags;
+        dst.orbit_inst_cnt = (byte)Math.Clamp((int)src.OrbitInstCnt, 0, 4);
+        if (src.OrbitInstSpent != null)
+            for (int i = 0; i < 4 && i < src.OrbitInstSpent.Length; i++) dst.orbit_inst_spent[i] = src.OrbitInstSpent[i];
+        dst.monologue_inst_cnt = (byte)Math.Clamp((int)src.MonologueInstCnt, 0, 4);
+        if (src.MonologueInstApplied != null)
+            for (int i = 0; i < 4 && i < src.MonologueInstApplied.Length; i++) dst.monologue_inst_applied[i] = src.MonologueInstApplied[i];
+        dst.forge_total_combat = (ushort)Math.Clamp(src.ForgeTotalCombat, 0, 65000);
+        dst.osty_attacks_turn = (byte)Math.Clamp(src.OstyAttacksTurn, 0, 255);
+        dst.ethereal_played_combat = (byte)Math.Clamp(src.EtherealPlayedCombat, 0, 255);
+        dst.non_initial_draws_turn = (byte)Math.Clamp(src.NonInitialDrawsTurn, 0, 255);
+        dst.necro_turn_flags = src.NecroTurnFlags;
+        dst.wah_started_turn = (byte)Math.Clamp(src.WahStartedTurn, 0, 255);
+        dst.ki_started_turn = (byte)Math.Clamp(src.KiStartedTurn, 0, 255);
+        dst.encore_played_since = (byte)Math.Clamp(src.EncorePlayedSince, 0, 255);
+        dst.ennui_sadness_amt = (byte)Math.Clamp(src.EnnuiSadnessAmt, 0, 255);
+        for (int i = 0; i < nh; i++)
+        {
+            if (src.HandCostDeltaUntilPlayed != null && i < src.HandCostDeltaUntilPlayed.Length) dst.hand_cost_delta_until_played[i] = src.HandCostDeltaUntilPlayed[i];
+            if (src.HandCostDeltaCombat != null && i < src.HandCostDeltaCombat.Length) dst.hand_cost_delta_combat[i] = src.HandCostDeltaCombat[i];
+            if (src.HandReplayCount != null && i < src.HandReplayCount.Length) dst.hand_replay_count[i] = src.HandReplayCount[i];
+        }
+        for (int i = 0; i < 64; i++) { dst.draw_cost[i] = -1; dst.discard_cost[i] = -1; }
+        int ndr = src.DrawCardIds != null ? Math.Min(64, src.DrawCardIds.Length) : 0;
+        for (int i = 0; i < ndr; i++)
+        {
+            if (src.DrawCosts != null && i < src.DrawCosts.Length) dst.draw_cost[i] = src.DrawCosts[i];
+            if (src.DrawEnchIds != null && i < src.DrawEnchIds.Length) dst.draw_ench_id[i] = src.DrawEnchIds[i];
+            if (src.DrawEnchAmts != null && i < src.DrawEnchAmts.Length) dst.draw_ench_amt[i] = src.DrawEnchAmts[i];
+            if (src.DrawMisc != null && i < src.DrawMisc.Length) dst.draw_misc[i] = src.DrawMisc[i];
+        }
+        int ndi = src.DiscardCardIds != null ? Math.Min(64, src.DiscardCardIds.Length) : 0;
+        for (int i = 0; i < ndi; i++)
+        {
+            if (src.DiscardCosts != null && i < src.DiscardCosts.Length) dst.discard_cost[i] = src.DiscardCosts[i];
+            if (src.DiscardEnchIds != null && i < src.DiscardEnchIds.Length) dst.discard_ench_id[i] = src.DiscardEnchIds[i];
+            if (src.DiscardEnchAmts != null && i < src.DiscardEnchAmts.Length) dst.discard_ench_amt[i] = src.DiscardEnchAmts[i];
+            if (src.DiscardMisc != null && i < src.DiscardMisc.Length) dst.discard_misc[i] = src.DiscardMisc[i];
+        }
     }
 
     static void FillEnemyExtra(ref LiveCoopEnemyExtra dst, CoopEnemySnap src)
@@ -591,6 +684,8 @@ public static unsafe class CoopNativeCore
         dst.special_flags = src.SpecialFlags;
         dst.move_state = src.MoveState;
         dst.osty_atk_hits_turn = src.OstyAtkHitsTurn;
+        dst.hit_this_turn = src.HitThisTurn;
+        dst.hp_lost_this_turn = src.HpLostThisTurn;
         for (int s = 0; s < 2; s++)
         {
             dst.knockdown_flanking_mult[s] = (src.KnockdownFlankingMult != null && s < src.KnockdownFlankingMult.Length) ? Math.Max((byte)1, src.KnockdownFlankingMult[s]) : (byte)1;
@@ -1080,6 +1175,7 @@ public static unsafe class CoopNativeCore
     /// </summary>
     public static bool EvalLiveMap(
         RunState rs,
+        int actorSlot,
         out float vWin,
         out List<MapScoredItem> results)
     {
@@ -1088,6 +1184,7 @@ public static unsafe class CoopNativeCore
         if (_netHandle == IntPtr.Zero || rs == null || rs.Players.Count != 2)
             return false;
 
+        int slot = (actorSlot == 1) ? 1 : 0;
         var mapSnap = CoopStateExtractor.ExtractMapSnap(rs, isMapPhase: true);
         if (!mapSnap.Valid) return false;
 
@@ -1144,13 +1241,18 @@ public static unsafe class CoopNativeCore
         if (ok == 0 || nc <= 0) return false;
         vWin = Math.Clamp(vw, 0f, 1f);
 
-        // Shared map candidates use local_act in [112..118] (col = lact - 112), joint_id = 1024 + lact (or lact)
-        var raw = new List<(int col, int lact, float lg)>(7);
+        // Shared map columns [112..118] + this player's OOC potion drink [400..409] & discard [450..459]
+        int stride = slot * 512;
+        var raw = new List<(int col, int pSlot, bool isDisc, int lact, float lg)>(16);
         for (int k = 0; k < nc && k < MaxCoopCands; k++)
         {
-            int lact = cJointIds[k] & 511;
-            if (lact >= 112 && lact <= 118)
-                raw.Add((lact - 112, lact, cLogits[k]));
+            int jid = cJointIds[k];
+            if (jid >= 112 && jid <= 118)
+                raw.Add((jid - 112, -1, false, jid, cLogits[k]));
+            else if (jid >= stride + 400 && jid <= stride + 409)
+                raw.Add((-1, jid - stride - 400, false, jid - stride, cLogits[k]));
+            else if (jid >= stride + 450 && jid <= stride + 459)
+                raw.Add((-1, jid - stride - 450, true, jid - stride, cLogits[k]));
         }
         if (raw.Count == 0) return false;
 
@@ -1161,7 +1263,7 @@ public static unsafe class CoopNativeCore
         for (int i = 0; i < raw.Count; i++) { exps[i] = Math.Exp(raw[i].lg - maxS); sumE += exps[i]; }
         float inv = sumE > 0.0 ? (float)(1.0 / sumE) : 1f / raw.Count;
         for (int i = 0; i < raw.Count; i++)
-            results.Add(new MapScoredItem(raw[i].col, raw[i].lact, raw[i].lg, (float)exps[i] * inv));
+            results.Add(new MapScoredItem(raw[i].col, raw[i].pSlot, raw[i].isDisc, raw[i].lact, raw[i].lg, (float)exps[i] * inv));
         return true;
     }
 
