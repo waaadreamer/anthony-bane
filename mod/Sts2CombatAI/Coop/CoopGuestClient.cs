@@ -28,9 +28,11 @@ public sealed class CoopGuestClient : IDisposable
     StreamWriter? _writer;
     CancellationTokenSource? _cts;
     long _seq;
+    long _lastCmdId;
     long _lastErrLogMs;
     long _lastSts2SentMs;
     string _lastSentJson = "";
+    bool _sentOnce;
     volatile bool _disposed;
 
     bool UseSts2Transport => !string.Equals((_cfg.Transport ?? "sts2").Trim(), "tcp", StringComparison.OrdinalIgnoreCase);
@@ -76,14 +78,26 @@ public sealed class CoopGuestClient : IDisposable
         {
             if (json.Contains("\"coop_hello\"", StringComparison.Ordinal))
             {
-                // Force immediate guest_info reply so Host marks Guest link active!
-                lock (_sendLock) { _lastSentJson = ""; }
-                _lastSts2SentMs = 0;
+                // Force immediate guest_info reply only on first contact (never spam on repeated hellos).
+                lock (_sendLock)
+                {
+                    if (!_sentOnce)
+                    {
+                        _lastSentJson = "";
+                        _lastSts2SentMs = 0;
+                    }
+                }
                 return;
             }
             var cmd = JsonSerializer.Deserialize<CoopActionCmdMsg>(json, CoopJson.Options);
             if (cmd != null)
             {
+                if (cmd.CommandId > 0)
+                {
+                    long prev = Interlocked.Read(ref _lastCmdId);
+                    if (cmd.CommandId < prev) return;
+                    Interlocked.Exchange(ref _lastCmdId, cmd.CommandId);
+                }
                 LatestHostCommand = cmd.ActionKind == "wait" ? null : cmd;
             }
         }
@@ -120,7 +134,9 @@ public sealed class CoopGuestClient : IDisposable
                     _client = cli;
                     _writer = writer;
                     _lastSentJson = "";
+                    _sentOnce = false;
                 }
+                Interlocked.Exchange(ref _lastCmdId, 0);
 
                 while (!ct.IsCancellationRequested)
                 {
@@ -130,6 +146,12 @@ public sealed class CoopGuestClient : IDisposable
                     var cmd = JsonSerializer.Deserialize<CoopActionCmdMsg>(line, CoopJson.Options);
                     if (cmd != null)
                     {
+                        if (cmd.CommandId > 0)
+                        {
+                            long prev = Interlocked.Read(ref _lastCmdId);
+                            if (cmd.CommandId < prev) continue;
+                            Interlocked.Exchange(ref _lastCmdId, cmd.CommandId);
+                        }
                         LatestHostCommand = cmd.ActionKind == "wait" ? null : cmd;
                     }
                 }
@@ -228,7 +250,7 @@ public sealed class CoopGuestClient : IDisposable
         if (msg.Offers != null)
         {
             foreach (var o in msg.Offers)
-                sb.Append(';').Append(o.Index).Append(':').Append(o.Kind).Append(':').Append(o.Id).Append(':').Append(o.Upgraded ? 1 : 0).Append(':').Append(o.Price);
+                sb.Append(';').Append(o.Index).Append(':').Append(o.Kind).Append(':').Append(o.EntryKey).Append(':').Append(o.Id).Append(':').Append(o.Upgraded ? 1 : 0).Append(':').Append(o.EnchantId).Append(':').Append(o.Price);
         }
         string dedupKey = sb.ToString();
         long now = System.Environment.TickCount64;
@@ -241,6 +263,7 @@ public sealed class CoopGuestClient : IDisposable
             if (shouldSend)
             {
                 _lastSentJson = dedupKey;
+                _sentOnce = true;
                 if (sts2Link) _lastSts2SentMs = now;
             }
         }

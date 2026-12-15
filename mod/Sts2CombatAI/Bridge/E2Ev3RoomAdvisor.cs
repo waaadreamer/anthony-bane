@@ -476,7 +476,7 @@ public static unsafe partial class E2Ev3ModAdvisor
     public static AdviceResult? EvaluateCurrent(
         RunState s, Player me, Control? topOverlay, NPlayerHand? hand, int mctsSims = 0)
     {
-        if (!IsReady) return null;
+        if (!(s.Players.Count == 2 ? IsReadyFor2P : IsReady)) return null;
 
         // 0. Ignore hidden/covered overlays (e.g. NRewardsScreen stays on NOverlayStack underneath NMapScreen!)
         if (topOverlay != null && (!GodotObject.IsInstanceValid(topOverlay) || !topOverlay.IsVisibleInTree() || IsOverlayStackCovered()))
@@ -946,7 +946,10 @@ public static unsafe partial class E2Ev3ModAdvisor
     public static AdviceResult EvaluateMap(RunState s, Player me)
     {
         // At the start of Act 2 / Act 3, STS2 opens the map with StartingMapPoint (row 0 Ancient) as the ONLY travelable node!
-        if (NMapScreen.Instance is { } mapInst &&
+        // Only inspect Host's NMapScreen._startingPointNode when evaluating the local player; for Guest use RunState directly.
+        bool isLocal = s.Players.Count <= 1 || MegaCrit.Sts2.Core.Context.LocalContext.IsMe(me);
+        if (isLocal &&
+            NMapScreen.Instance is { } mapInst &&
             FMapStartPointNodeAdv?.GetValue(mapInst) is NMapPoint startNode &&
             GodotObject.IsInstanceValid(startNode) &&
             startNode.State == MapPointState.Travelable &&
@@ -958,91 +961,20 @@ public static unsafe partial class E2Ev3ModAdvisor
                 E2Ev3Loc.T($"前往 {startName}", $"Go to {startName}"),
                 new List<RankedOption> { new(E2Ev3Loc.T($"前往 {startName}", $"Go to {startName}"), 100f, 1.0f, MapPoint: startNode.Point) });
         }
-
-        // 2-Player Co-op Shared Team Map Routing via native STSN-2P INT8!
-        // Both Host (EvaluateMap(s, host)) and Guest (EvaluateGuestMacroOnHost -> EvaluateMap(s, guest))
-        // call the EXACT SAME symmetric team evaluation on Host CPU -> 100% IDENTICAL route & WinProb!
-        int mapActorSlot = (s.Players.Count == 2 && s.Players[0].NetId == me.NetId) ? 0 : 1;
-        if (s.Players.Count == 2 && Coop.CoopNativeCore.IsLoaded &&
-            Coop.CoopNativeCore.EvalLiveMap(s, mapActorSlot, out float vWin2p, out var mapItems2p) &&
-            mapItems2p.Count > 0)
+        if (!isLocal && s.CurrentMapCoord == null && s.CurrentActIndex > 0 && s.Map?.StartingMapPoint != null)
         {
-            var curPt2 = s.CurrentMapPoint;
-            var childPts2 = (curPt2 != null
-                ? curPt2.Children.ToList()
-                : (s.Map.StartingMapPoint?.Children.ToList() ?? new List<MapPoint>()))
-                .OrderBy(p => p.coord.col)
-                .ToList();
-            int curRow2 = s.CurrentMapCoord?.row ?? 0;
-            int nextRow2 = curRow2 + 1;
-            var rowPts2 = (s.Map?.GetAllMapPoints()
-                .Where(p => p.coord.row == nextRow2)
-                .OrderBy(p => p.coord.col)
-                .ToList()) ?? childPts2;
-            if (rowPts2.Count == 0 && s.Map?.BossMapPoint != null && s.Map.BossMapPoint.coord.row == nextRow2)
-                rowPts2 = new List<MapPoint> { s.Map.BossMapPoint };
-            else if (rowPts2.Count == 0 && s.Map?.SecondBossMapPoint != null && s.Map.SecondBossMapPoint.coord.row == nextRow2)
-                rowPts2 = new List<MapPoint> { s.Map.SecondBossMapPoint };
-
-            static string FormatPosTag2(List<MapPoint> pts, MapPoint target)
-            {
-                int ord = pts.IndexOf(target);
-                if (ord < 0 || pts.Count <= 1) return "";
-                if (pts.Count == 2) return ord == 0 ? E2Ev3Loc.T("左", "Left") : E2Ev3Loc.T("右", "Right");
-                if (ord == 0) return E2Ev3Loc.T("最左", "Far Left");
-                if (ord == pts.Count - 1) return E2Ev3Loc.T("最右", "Far Right");
-                return E2Ev3Loc.T($"左{ord + 1}", $"#{ord + 1}");
-            }
-
-            var ranked2 = new List<RankedOption>(mapItems2p.Count);
-            foreach (var it in mapItems2p)
-            {
-                if (it.PotionSlot >= 0)
-                {
-                    string pn = E2Ev3Loc.PotionName(it.PotionSlot < me.PotionSlots.Count ? me.PotionSlots[it.PotionSlot] : null, it.PotionSlot);
-                    string pLbl = it.IsDiscard
-                        ? E2Ev3Loc.T($"丢弃药水: {pn}", $"Discard Potion: {pn}")
-                        : E2Ev3Loc.T($"局外喝药: {pn}", $"Use Potion: {pn}");
-                    ranked2.Add(new RankedOption(pLbl, it.Logit, it.Prob, EnvActId: it.LocalActId, PotionSlot: it.PotionSlot));
-                    continue;
-                }
-                int col = it.Col;
-                var mp = childPts2.FirstOrDefault(p => p.coord.col == col);
-                bool isWingJump = false;
-                if (mp == null)
-                {
-                    mp = rowPts2.FirstOrDefault(p => p.coord.col == col)
-                         ?? s.Map?.GetPoint(col, nextRow2)
-                         ?? (rowPts2.Count == 1 ? rowPts2[0] : null);
-                    if (mp != null && !childPts2.Contains(mp))
-                        isWingJump = true;
-                }
-                string tname;
-                if (mp != null)
-                {
-                    var refList = isWingJump ? rowPts2 : childPts2;
-                    string posTag = FormatPosTag2(refList, mp);
-                    string roomName = E2Ev3Loc.MapPointName(mp.PointType);
-                    string core = string.IsNullOrEmpty(posTag) ? roomName : $"{posTag} · {roomName}";
-                    tname = isWingJump
-                        ? E2Ev3Loc.T($"飞鞋 · {core}", $"Wing Boots · {core}")
-                        : core;
-                }
-                else
-                {
-                    tname = E2Ev3Loc.T($"列 {col + 1}", $"Col {col + 1}");
-                }
-                ranked2.Add(new RankedOption(E2Ev3Loc.T($"前往 {tname}", $"Go to {tname}"), it.Logit, it.Prob, EnvActId: it.LocalActId, MapPoint: mp));
-            }
-            ranked2.Sort((a, b) => b.Score.CompareTo(a.Score));
-            string topDesc2 = ranked2.Count > 0 ? $"{ranked2[0].Label} ({ranked2[0].Prob:P0})" : E2Ev3Loc.T("选路", "Path");
+            var sp = s.Map.StartingMapPoint;
+            string startName = E2Ev3Loc.MapPointName(sp.PointType);
             return new AdviceResult(
-                E2Ev3Loc.T("双人 · 共同选路", "2P · Shared Map"),
-                vWin2p,
-                $"{E2Ev3Loc.T("共同推荐", "Team Best")}: {topDesc2} | {E2Ev3Loc.T("胜率", "Win")}={vWin2p:P1}",
-                ranked2);
+                E2Ev3Loc.T("双人 · 共同选路", "2P · Shared Map"), -1f,
+                E2Ev3Loc.T($"前往 {startName}", $"Go to {startName}"),
+                new List<RankedOption> { new(E2Ev3Loc.T($"前往 {startName}", $"Go to {startName}"), 100f, 1.0f, MapPoint: sp) });
         }
 
+        // Route BOTH 1P and 2P Map through SyncLiveRun + EvalMacroRunState(phase=1)!
+        // In 2P, EvalMacroRunState syncs BOTH P0 & P1 with FULL LiveRunV31Extra (FurCoat, GoldenCompass, WingedBoots,
+        // BoneTea/EmberTea, PaelsWing, deck enchants) into native STSN-2P INT8 -> 100% symmetric team route + per-player OOC potions!
+        bool is2pMap = s.Players.Count == 2 && Coop.CoopNativeCore.IsLoaded;
         LiveRunSyncState r = default;
         FillRunBase(s, me, ref r, 1); // PHASE_MAP = 1
         SyncLiveRun(_rsPtr, s, me, ref r, IntPtr.Zero, IntPtr.Zero);
@@ -1051,7 +983,7 @@ public static unsafe partial class E2Ev3ModAdvisor
         var curPt = s.CurrentMapPoint;
         var childPts = (curPt != null
             ? curPt.Children.ToList()
-            : (s.Map.StartingMapPoint?.Children.ToList() ?? new List<MapPoint>()))
+            : (s.Map?.StartingMapPoint?.Children.ToList() ?? new List<MapPoint>()))
             .OrderBy(p => p.coord.col)
             .ToList();
         int nextRow = r.map_cur_row + 1;
@@ -1059,6 +991,10 @@ public static unsafe partial class E2Ev3ModAdvisor
             .Where(p => p.coord.row == nextRow)
             .OrderBy(p => p.coord.col)
             .ToList()) ?? childPts;
+        if (rowPts.Count == 0 && s.Map?.BossMapPoint != null && s.Map.BossMapPoint.coord.row == nextRow)
+            rowPts = new List<MapPoint> { s.Map.BossMapPoint };
+        else if (rowPts.Count == 0 && s.Map?.SecondBossMapPoint != null && s.Map.SecondBossMapPoint.coord.row == nextRow)
+            rowPts = new List<MapPoint> { s.Map.SecondBossMapPoint };
 
         static string FormatPosTag(List<MapPoint> pts, MapPoint target)
         {
@@ -1082,6 +1018,7 @@ public static unsafe partial class E2Ev3ModAdvisor
                 if (mp == null)
                 {
                     mp = rowPts.FirstOrDefault(p => p.coord.col == col)
+                         ?? s.Map?.GetPoint(col, nextRow)
                          ?? (rowPts.Count == 1 ? rowPts[0] : null);
                     if (mp != null && !childPts.Contains(mp))
                         isWingJump = true;
@@ -1119,7 +1056,9 @@ public static unsafe partial class E2Ev3ModAdvisor
         }
         ranked.Sort((a, b) => b.Score.CompareTo(a.Score));
         string topDesc = ranked.Count > 0 ? $"{ranked[0].Label} ({ranked[0].Prob:P0})" : E2Ev3Loc.T("选路", "Path");
-        return new AdviceResult(E2Ev3Loc.T("地图选路", "Map"), vWin, $"{E2Ev3Loc.T("推荐", "Best")}: {topDesc} | {E2Ev3Loc.T("胜率", "Win")}={vWin:P1}", ranked);
+        string mapPhase = is2pMap ? E2Ev3Loc.T("双人 · 共同选路", "2P · Shared Map") : E2Ev3Loc.T("地图选路", "Map");
+        string mapPref = is2pMap ? E2Ev3Loc.T("共同推荐", "Team Best") : E2Ev3Loc.T("推荐", "Best");
+        return new AdviceResult(mapPhase, vWin, $"{mapPref}: {topDesc} | {E2Ev3Loc.T("胜率", "Win")}={vWin:P1}", ranked);
     }
 
     // -------------------------------------------------------------------------

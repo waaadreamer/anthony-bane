@@ -228,7 +228,22 @@ public sealed class CoopHostServer : IDisposable
                     foreach (var p in rs.Players)
                         if (p.NetId == gInfo.PlayerNetId) { guestPlayer = p; break; }
                 }
-                string mKey = $"{gInfo.StateSeq}|{gKind}|{rs.TotalFloor}|{rs.CurrentRoom?.GetType().Name}|{guestPlayer.Creature?.CurrentHp}|{guestPlayer.Gold}|{guestPlayer.Deck?.Cards?.Count}";
+                var mk = new StringBuilder(160);
+                mk.Append(gKind).Append('|').Append(rs.TotalFloor).Append('|').Append(rs.CurrentRoom?.GetType().Name)
+                  .Append('|').Append(guestPlayer.Creature?.CurrentHp ?? 0).Append('|').Append(guestPlayer.Gold)
+                  .Append('|').Append(guestPlayer.Deck?.Cards?.Count ?? 0)
+                  .Append('|').Append(gInfo.HasProceed ? 1 : 0).Append('|').Append(gInfo.CanSkip ? 1 : 0)
+                  .Append('|').Append(gInfo.CanReroll ? 1 : 0).Append('|').Append(gInfo.RemainingPicks)
+                  .Append('|').Append(gInfo.DeckSelectPurpose).Append('|').Append(gInfo.DeckSelectEnchantId)
+                  .Append('|').Append(gInfo.ModalPromptKey);
+                if (gInfo.Offers != null)
+                {
+                    foreach (var o in gInfo.Offers)
+                        mk.Append(';').Append(o.Index).Append(':').Append(o.Kind).Append(':').Append(o.EntryKey)
+                          .Append(':').Append(o.Id).Append(':').Append(o.Upgraded ? 1 : 0)
+                          .Append(':').Append(o.EnchantId).Append(':').Append(o.Price);
+                }
+                string mKey = mk.ToString();
                 if (mKey != _lastGuestMacroKey)
                 {
                     long mSeq = Interlocked.Increment(ref _stateSeq);

@@ -71,11 +71,18 @@ public sealed class SceneHighlighter
     static readonly FieldInfo? FChooseRelicRow = typeof(NChooseARelicSelection).GetField("_relicRow", BF);
     static readonly FieldInfo? FSimpleConfirm = typeof(NSimpleCardSelectScreen).GetField("_confirmButton", BF);
     static readonly FieldInfo? FPileConfirm = typeof(NCombatPileCardSelectScreen).GetField("_confirmButton", BF);
+    static readonly FieldInfo? FDeckPreviewConfirm = typeof(NDeckCardSelectScreen).GetField("_previewConfirmButton", BF);
     static readonly FieldInfo? FDeckConfirm = typeof(NDeckCardSelectScreen).GetField("_confirmButton", BF);
     static readonly FieldInfo? FDeckClose = typeof(NDeckCardSelectScreen).GetField("_closeButton", BF);
+    static readonly FieldInfo? FDeckUpgSinglePreviewConfirm = typeof(NDeckUpgradeSelectScreen).GetField("_singlePreviewConfirmButton", BF);
+    static readonly FieldInfo? FDeckUpgMultiPreviewConfirm = typeof(NDeckUpgradeSelectScreen).GetField("_multiPreviewConfirmButton", BF);
+    static readonly FieldInfo? FDeckUpgConfirm = typeof(NDeckUpgradeSelectScreen).GetField("_confirmButton", BF);
     static readonly FieldInfo? FDeckUpgClose = typeof(NDeckUpgradeSelectScreen).GetField("_closeButton", BF);
+    static readonly FieldInfo? FDeckTrPreviewConfirm = typeof(NDeckTransformSelectScreen).GetField("_previewConfirmButton", BF);
     static readonly FieldInfo? FDeckTrConfirm = typeof(NDeckTransformSelectScreen).GetField("_confirmButton", BF);
     static readonly FieldInfo? FDeckTrClose = typeof(NDeckTransformSelectScreen).GetField("_closeButton", BF);
+    static readonly FieldInfo? FDeckEnchSinglePreviewConfirm = typeof(NDeckEnchantSelectScreen).GetField("_singlePreviewConfirmButton", BF);
+    static readonly FieldInfo? FDeckEnchMultiPreviewConfirm = typeof(NDeckEnchantSelectScreen).GetField("_multiPreviewConfirmButton", BF);
     static readonly FieldInfo? FDeckEnchConfirm = typeof(NDeckEnchantSelectScreen).GetField("_confirmButton", BF);
     static readonly FieldInfo? FDeckEnchClose = typeof(NDeckEnchantSelectScreen).GetField("_closeButton", BF);
     static readonly FieldInfo? FTreasureChestBtn = typeof(NTreasureRoom).GetField("_chestButton", BF);
@@ -370,9 +377,13 @@ public sealed class SceneHighlighter
         if (opt.IsReroll)
             return E2Ev3Loc.T($"★ 重随 ({opt.Prob:P0})", $"★ Reroll ({opt.Prob:P0})");
         if (opt.IsSkipOrDone)
+        {
+            if (opt.EnvActId == 310 || opt.Label.Contains("确认") || opt.Label.Contains("Confirm"))
+                return E2Ev3Loc.T("★ 确认提交", "★ Confirm");
             return opt.Prob > 0f && opt.Prob < 0.999f
                 ? E2Ev3Loc.T($"★ 跳过/离开 ({opt.Prob:P0})", $"★ Skip/Leave ({opt.Prob:P0})")
                 : E2Ev3Loc.T("★ 跳过/离开", "★ Skip/Leave");
+        }
         if (opt.Prob > 0f && opt.Prob < 0.999f)
             return E2Ev3Loc.T($"★ 推荐 {opt.Prob:P0}", $"★ Best {opt.Prob:P0}");
         return E2Ev3Loc.T("★ 推荐", "★ Best");
@@ -730,16 +741,25 @@ public sealed class SceneHighlighter
             // A7. Generic Skip / Confirm / Close button on any selection overlay
             if (opt.IsSkipOrDone)
             {
+                bool isConfirm = opt.EnvActId == 310 || opt.Label.Contains("确认") || opt.Label.Contains("Confirm");
                 Control? skipOrDone = topOverlay switch
                 {
                     NChooseACardSelectionScreen c => FChooseCardSkip?.GetValue(c) as Control,
                     NChooseABundleSelectionScreen b => FChooseBundleSkip?.GetValue(b) as Control,
                     NSimpleCardSelectScreen s => FSimpleConfirm?.GetValue(s) as Control,
                     NCombatPileCardSelectScreen p => FPileConfirm?.GetValue(p) as Control,
-                    NDeckCardSelectScreen d => PickVisibleBtn(FDeckConfirm?.GetValue(d) as Control, FDeckClose?.GetValue(d) as Control),
-                    NDeckTransformSelectScreen dt => PickVisibleBtn(FDeckTrConfirm?.GetValue(dt) as Control, FDeckTrClose?.GetValue(dt) as Control),
-                    NDeckEnchantSelectScreen de => PickVisibleBtn(FDeckEnchConfirm?.GetValue(de) as Control, FDeckEnchClose?.GetValue(de) as Control),
-                    NDeckUpgradeSelectScreen du => FDeckUpgClose?.GetValue(du) as Control,
+                    NDeckCardSelectScreen d => isConfirm
+                        ? PickVisibleBtn(FDeckPreviewConfirm?.GetValue(d) as Control, FDeckConfirm?.GetValue(d) as Control, FDeckClose?.GetValue(d) as Control)
+                        : PickVisibleBtn(FDeckClose?.GetValue(d) as Control, FDeckConfirm?.GetValue(d) as Control),
+                    NDeckTransformSelectScreen dt => isConfirm
+                        ? PickVisibleBtn(FDeckTrPreviewConfirm?.GetValue(dt) as Control, FDeckTrConfirm?.GetValue(dt) as Control, FDeckTrClose?.GetValue(dt) as Control)
+                        : PickVisibleBtn(FDeckTrClose?.GetValue(dt) as Control, FDeckTrConfirm?.GetValue(dt) as Control),
+                    NDeckEnchantSelectScreen de => isConfirm
+                        ? PickVisibleBtn(FDeckEnchSinglePreviewConfirm?.GetValue(de) as Control, FDeckEnchMultiPreviewConfirm?.GetValue(de) as Control, FDeckEnchConfirm?.GetValue(de) as Control, FDeckEnchClose?.GetValue(de) as Control)
+                        : PickVisibleBtn(FDeckEnchClose?.GetValue(de) as Control, FDeckEnchConfirm?.GetValue(de) as Control),
+                    NDeckUpgradeSelectScreen du => isConfirm
+                        ? PickVisibleBtn(FDeckUpgSinglePreviewConfirm?.GetValue(du) as Control, FDeckUpgMultiPreviewConfirm?.GetValue(du) as Control, FDeckUpgConfirm?.GetValue(du) as Control, FDeckUpgClose?.GetValue(du) as Control)
+                        : PickVisibleBtn(FDeckUpgClose?.GetValue(du) as Control, FDeckUpgConfirm?.GetValue(du) as Control),
                     _ => FindDescendant<NChoiceSelectionSkipButton>(topOverlay, x => x.IsVisibleInTree()) as Control
                          ?? FindDescendant<NConfirmButton>(topOverlay, x => x.IsVisibleInTree()) as Control
                          ?? FindDescendant<NProceedButton>(topOverlay, x => x.IsVisibleInTree()) as Control

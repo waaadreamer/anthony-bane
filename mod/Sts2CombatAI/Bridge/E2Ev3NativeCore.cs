@@ -1159,7 +1159,18 @@ public static unsafe partial class E2Ev3ModAdvisor
             if (s.CurrentRoom is EventRoom evRmTag)
             {
                 EventModel? localEv = null;
-                try { localEv = RunManager.Instance.EventSynchronizer?.GetLocalEvent(); } catch { localEv = evRmTag.LocalMutableEvent; }
+                try
+                {
+                    var evSync = RunManager.Instance?.EventSynchronizer;
+                    if (evSync != null) localEv = evSync.GetEventForPlayer(me);
+                    if (localEv == null && (s.Players.Count <= 1 || MegaCrit.Sts2.Core.Context.LocalContext.IsMe(me)))
+                        localEv = evSync?.GetLocalEvent() ?? evRmTag.LocalMutableEvent;
+                }
+                catch
+                {
+                    if (s.Players.Count <= 1 || MegaCrit.Sts2.Core.Context.LocalContext.IsMe(me))
+                        localEv = evRmTag.LocalMutableEvent;
+                }
                 if (localEv is MegaCrit.Sts2.Core.Models.Events.EndlessConveyor ec && EndlessConveyorGrabsField?.GetValue(ec) is int nGrabs)
                     vx.endless_conveyor_grabs = Math.Max(0, nGrabs);
                 else if (localEv is MegaCrit.Sts2.Core.Models.Events.SlipperyBridge sb && SlipperyBridgeHoldOnsField?.GetValue(sb) is int nHold)

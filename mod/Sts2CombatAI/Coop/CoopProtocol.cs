@@ -122,6 +122,7 @@ public sealed class CoopOptionSnap
     public bool IsChestOpen { get; set; }
     public int PotionSlot { get; set; } = -1;
     public float ActionProb { get; set; }
+    public string EntryKey { get; set; } = "";
     public string DisplayLabel { get; set; } = "";
 }
 
@@ -281,9 +282,18 @@ public sealed class CoopPlayerSnap
     public int NonInitialDrawsTurn { get; set; }
     public byte NecroTurnFlags { get; set; }
     public int WahStartedTurn { get; set; }
+    public int ChoStartedTurn { get; set; }
     public int KiStartedTurn { get; set; }
     public int EncorePlayedSince { get; set; }
     public int EnnuiSadnessAmt { get; set; }
+    public int AttacksStartedTurn { get; set; }
+    public int BlockCardsThisTurn { get; set; }
+    public int PaelsLegionCd { get; set; }
+    public int SlyTriggeredTurn { get; set; }
+    public int WuppyHp { get; set; }
+    public int WuppyMaxHp { get; set; }
+    public ushort HandCefUsedMask { get; set; }
+    public short[] HandEnchantExtra { get; set; } = Array.Empty<short>();
     public int[] RelicIds { get; set; } = Array.Empty<int>();
     public int[] PotionIds { get; set; } = Array.Empty<int>();
     public int[] PowerIds { get; set; } = Array.Empty<int>();
@@ -316,6 +326,7 @@ public sealed class CoopEnemySnap
     public byte OstyAtkHitsTurn { get; set; }
     public byte HitThisTurn { get; set; }
     public short HpLostThisTurn { get; set; }
+    public byte[] ImpaledHitCtrBySlot { get; set; } = new byte[] { 0, 0 };
 }
 
 public sealed class CoopLegalCandidateSnap

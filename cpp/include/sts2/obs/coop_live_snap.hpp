@@ -192,9 +192,11 @@ static inline void build_coop_run_state_from_live_snap(const LiveCoopCombatSnap&
     cs.potions_enabled = 1;
     cs.done = 0;
 
-    auto make_live_card = [](int16_t raw_id, bool upg) noexcept -> CardInstance {
+    uint16_t next_sort_key = 1;
+    auto make_live_card = [&next_sort_key](int16_t raw_id, bool upg) noexcept -> CardInstance {
         CardInstance ci{};
         ci.id = static_cast<CardId>(raw_id);
+        ci.sort_key = next_sort_key++;
         const CardMeta cm = get_card_meta(ci.id);
         uint8_t fl = 0;
         if ((cm.meta_flags & CMF_EXHAUST) && !(upg && (cm.meta_flags & CMF_UPG_NO_EXHAUST))) fl |= CF_EXHAUST;
@@ -501,6 +503,16 @@ struct LiveCoopPlayerExtra {
     uint8_t  discard_ench_amt[64];
     int16_t  draw_misc[64];
     int16_t  discard_misc[64];
+    uint8_t  cho_started_turn;            // Fool Melody Cho
+    uint8_t  attacks_started_turn;        // Necro LethalityPower first-attack check
+    uint8_t  block_cards_this_turn;       // UnmovablePower
+    uint8_t  paels_legion_cd;             // PaelsLegion cooldown (0..2)
+    uint8_t  sly_triggered_turn;          // Sly auto-played this turn
+    uint8_t  _pad_extra;                  // explicit alignment pad
+    int16_t  wuppy_hp;                    // Wuppy HP
+    int16_t  wuppy_max_hp;                // Wuppy Max HP
+    uint16_t hand_cef_used_mask;          // bit i = CEF_USED (Glam/Sown/Swift/Vigorous disabled)
+    int16_t  hand_enchant_extra[10];      // Momentum accumulated ExtraDamage per hand slot
 };
 
 struct LiveCoopEnemyExtra {
@@ -517,6 +529,7 @@ struct LiveCoopEnemyExtra {
     uint8_t osty_atk_hits_turn;
     uint8_t hit_this_turn;
     int16_t hp_lost_this_turn; // Hardened Shell remaining cap!
+    uint8_t impaled_hit_ctr_by_slot[2]; // Per-applier ImpaledPower HitCounter (Fool)
 };
 
 struct LiveCoopCombatExtra {
@@ -599,15 +612,24 @@ static inline void apply_live_coop_combat_extra(const LiveCoopCombatSnap& base_s
         cp.non_initial_draws_turn = pe.non_initial_draws_turn;
         cp.necro_turn_flags = pe.necro_turn_flags;
         cp.wah_started_turn = pe.wah_started_turn;
+        cp.cho_started_turn = pe.cho_started_turn;
         cp.ki_started_turn = pe.ki_started_turn;
         cp.encore_played_since = pe.encore_played_since;
         cp.ennui_sadness_amt = pe.ennui_sadness_amt;
+        cp.attacks_started_turn = pe.attacks_started_turn;
+        cp.block_cards_this_turn = pe.block_cards_this_turn;
+        cp.paels_legion_cd = std::min<uint8_t>(pe.paels_legion_cd, 2);
+        cp.sly_triggered_turn = pe.sly_triggered_turn;
+        cp.wuppy_hp = std::max<int16_t>(0, pe.wuppy_hp);
+        cp.wuppy_max_hp = std::max<int16_t>(0, pe.wuppy_max_hp);
 
         const int nh = std::min<int>(cp.hand.count, 10);
         for (int i = 0; i < nh; ++i) {
             CardInstance& ci = cp.hand.cards[i];
             ci.enchant_id = pe.hand_ench_id[i];
             ci.enchant_amt = pe.hand_ench_amt[i];
+            ci.enchant_extra = pe.hand_enchant_extra[i];
+            if (pe.hand_cef_used_mask & static_cast<uint16_t>(1u << i)) ci.enchant_flags |= CEF_USED;
             ci.afflictions = pe.hand_afflictions[i];
             ci.misc = pe.hand_misc[i];
             ci.cost_delta_until_played = pe.hand_cost_delta_until_played[i];
@@ -666,23 +688,28 @@ static inline void apply_live_coop_combat_extra(const LiveCoopCombatSnap& base_s
     for (int ei = 0; ei < ne; ++ei) {
         const LiveCoopEnemyExtra& ee = ext.enemies[ei];
         EnemyState& e = cs.enemies[ei];
-        if (ee.special_flags & 0x01u) e.flags |= EF_ABOUT_TO_BLOW;
+        if (ee.special_flags & 0x03u) e.flags |= EF_ABOUT_TO_BLOW;
         if (ee.special_flags & 0x0Cu) e.flags |= EF_REVIVING; // bit2=Decimillipede reviving, bit3=TestSubject reviving
         if (ee.special_flags & 0x10u) e.stunned = 1;
         e.move_state = ee.move_state;
         e.osty_atk_hits_turn = ee.osty_atk_hits_turn;
         e.hit_this_turn = ee.hit_this_turn;
         e.hp_lost_this_turn = std::max<int16_t>(0, ee.hp_lost_this_turn);
+        uint8_t total_imp = 0;
         for (int s = 0; s < 2; ++s) {
             e.knockdown_flanking_mult[s] = std::max<uint8_t>(1, ee.knockdown_flanking_mult[s]);
             e.tag_team_extra[s] = ee.tag_team_extra[s];
             e.atk_hits_taken_by_slot[s] = ee.atk_hits_taken_by_slot[s];
             e.impaled_arrows_by_slot[s] = ee.impaled_arrows_by_slot[s];
+            e.impaled_hit_ctr_by_slot[s] = ee.impaled_hit_ctr_by_slot[s];
+            total_imp = static_cast<uint8_t>(std::min<int>(255, static_cast<int>(total_imp) + ee.impaled_arrows_by_slot[s]));
             e.strangle_by_slot[s] = ee.strangle_by_slot[s];
             e.oblivion_by_slot[s] = ee.oblivion_by_slot[s];
             e.sic_em_by_slot[s] = ee.sic_em_by_slot[s];
             e.sandpit_by_slot[s] = ee.sandpit_by_slot[s];
         }
+        e.impaled_arrows = total_imp;
+        e.impaled_hit_ctr = std::max(ee.impaled_hit_ctr_by_slot[0], ee.impaled_hit_ctr_by_slot[1]);
     }
 }
 

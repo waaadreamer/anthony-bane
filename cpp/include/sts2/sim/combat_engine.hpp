@@ -4030,7 +4030,7 @@ inline void reset_player_turn_start_base_2p(CombatState& s) noexcept {
             eff_max_e += 1;
             if (p.seal_gold_charges > 0) {
                 p.seal_gold_charges--;
-                if (p.coop_seal_gold_spent < 255) p.coop_seal_gold_spent++;
+                if (s.seal_gold_spent < 255) s.seal_gold_spent++;
                 if (p.seal_gold_charges == 0) {
                     p.relic_flags &= static_cast<uint16_t>(~RRF_SEAL_HAS_GOLD);
                 }

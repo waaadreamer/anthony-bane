@@ -11,6 +11,7 @@ using MegaCrit.Sts2.Core.MonsterMoves.Intents;
 using MegaCrit.Sts2.Core.Nodes.Screens.Map;
 using MegaCrit.Sts2.Core.Rooms;
 using MegaCrit.Sts2.Core.Runs;
+using MegaCrit.Sts2.Core.ValueProps;
 
 namespace Sts2CombatAI.Coop;
 
@@ -20,6 +21,11 @@ namespace Sts2CombatAI.Coop;
 /// </summary>
 public static class CoopStateExtractor
 {
+    static readonly FieldInfo? MomentumExtraDamageField =
+        typeof(MegaCrit.Sts2.Core.Models.Enchantments.Momentum).GetField("_extraDamage", BindingFlags.Instance | BindingFlags.NonPublic);
+    static readonly FieldInfo? PaelsLegionCooldownField =
+        typeof(MegaCrit.Sts2.Core.Models.Relics.PaelsLegion).GetField("_cooldown", BindingFlags.Instance | BindingFlags.NonPublic);
+
     public static bool TryExtractSnapshot(
         long stateSeq,
         CoopGuestInfoMsg? guestUi,
@@ -77,26 +83,25 @@ public static class CoopStateExtractor
                     {
                         slowCardsSinceEnemy++;
                     }
-                    else if (h is MegaCrit.Sts2.Core.Combat.History.Entries.DamageReceivedEntry dr && dr.HappenedThisTurn(cs) && dr.Result.Receiver != null)
+                    else if (h is MegaCrit.Sts2.Core.Combat.History.Entries.DamageReceivedEntry dr && dr.HappenedThisTurn(cs) && dr.Result?.Receiver != null)
                     {
-                        if (dr.CardSource != null && dr.CardSource.Type == CardType.Attack)
+                        if (dr.Result.Props.IsPoweredAttack() && dr.CardSource != null && dr.CardSource.Type == CardType.Attack)
                         {
                             var rec = dr.Result.Receiver;
-                            if (!enemyAtkHits.TryGetValue(rec, out var arr))
-                            {
-                                arr = new int[2];
-                                enemyAtkHits[rec] = arr;
-                            }
-                            var owner = dr.CardSource.Owner;
-                            if (owner != null)
-                            {
-                                if (owner == rs.Players[0]) arr[0]++;
-                                else if (owner == rs.Players[1]) arr[1]++;
-                            }
                             if (dr.Dealer != null && (dr.Dealer == rs.Players[0].Osty || dr.Dealer == rs.Players[1].Osty))
                             {
                                 enemyOstyHits.TryGetValue(rec, out int oh);
                                 enemyOstyHits[rec] = oh + 1;
+                            }
+                            else if (dr.CardSource.Owner != null)
+                            {
+                                if (!enemyAtkHits.TryGetValue(rec, out var arr))
+                                {
+                                    arr = new int[2];
+                                    enemyAtkHits[rec] = arr;
+                                }
+                                if (dr.CardSource.Owner == rs.Players[0]) arr[0]++;
+                                else if (dr.CardSource.Owner == rs.Players[1]) arr[1]++;
                             }
                         }
                     }
@@ -333,7 +338,7 @@ public static class CoopStateExtractor
                 int firstSerT = 0, zeroAtkT = 0, orbsChan = 0, lightChan = 0, enSpentT = 0, statDrawT = 0;
                 int sGainT = 0, sSpendT = 0, cGenC = 0;
                 int ethC = 0, ostyAtkT = 0, nonInitDrawT = 0;
-                int wahT = 0, kiT = 0;
+                int wahT = 0, choT = 0, kiT = 0, blkT = 0, slyT = 0;
                 byte ntf = 0;
                 bool exhT = false, lostHpT = false;
                 bool anyBlkC = false, anyPowC = false, anyCardC = false, exhSklC = false;
@@ -346,13 +351,16 @@ public static class CoopStateExtractor
                         totalCardsPlayedCombat++;
                         anyCardC = true;
                         if (cc.Type == CardType.Power) anyPowC = true;
-                        if (cc.DynamicVars != null && cc.DynamicVars.ContainsKey("Block")) anyBlkC = true;
+                        bool hasBlkVar = cc.DynamicVars != null && cc.DynamicVars.ContainsKey("Block");
+                        if (hasBlkVar) anyBlkC = true;
                         if (cps.HappenedThisTurn(cs))
                         {
                             cp++;
                             playedThisTurn.Add(cc);
                             if (!cps.CardPlay.IsAutoPlay) manualCp++;
+                            if (cps.CardPlay.IsAutoPlay && cc.Keywords.Contains(CardKeyword.Sly)) slyT++;
                             if (cps.CardPlay.IsFirstInSeries) firstSerT++;
+                            if (hasBlkVar) blkT++;
                             if (cc.Type == CardType.Attack)
                             {
                                 ap++;
@@ -362,6 +370,7 @@ public static class CoopStateExtractor
                             if (cc.Id?.Entry == "SHIV") shivT++;
                             if (E2Ev3ModAdvisor.AfflictionFlagsOf(cc) == 1) boundP++;
                             if (cc.Tags.Contains(CardTag.Wah)) wahT++;
+                            if (cc.Tags.Contains(CardTag.Cho)) choT++;
                             if (cc.Tags.Contains(CardTag.Ki)) kiT++;
                         }
                     }
@@ -425,12 +434,15 @@ public static class CoopStateExtractor
                     else if (h.GetType().Name == "MelodiesLostEntry" && h.HappenedThisTurn(cs))
                     {
                         var actorProp = h.GetType().GetProperty("Actor", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
-                        if (actorProp != null && ReferenceEquals(actorProp.GetValue(h), c)) { wahT = 0; kiT = 0; }
+                        if (actorProp != null && ReferenceEquals(actorProp.GetValue(h), c)) { wahT = 0; choT = 0; kiT = 0; }
                     }
                 }
                 snap.CardsPlayedTurn = cp;
                 snap.AttacksPlayedTurn = ap;
+                snap.AttacksStartedTurn = ap;
                 snap.SkillsPlayedTurn = sp;
+                snap.BlockCardsThisTurn = blkT;
+                snap.SlyTriggeredTurn = slyT;
                 snap.ManualCardsPlayedTurn = manualCp;
                 snap.BoundPlayedTurn = boundP;
                 snap.DiscardsThisTurn = discT;
@@ -454,6 +466,7 @@ public static class CoopStateExtractor
                 snap.NonInitialDrawsTurn = nonInitDrawT;
                 snap.NecroTurnFlags = ntf;
                 snap.WahStartedTurn = wahT;
+                snap.ChoStartedTurn = choT;
                 snap.KiStartedTurn = kiT;
                 ushort rflags = 0;
                 if (lostHpT) rflags |= (1 << 1);
@@ -567,6 +580,8 @@ public static class CoopStateExtractor
                 snap.HandCostDeltaUntilPlayed = new sbyte[n];
                 snap.HandCostDeltaCombat = new sbyte[n];
                 snap.HandReplayCount = new byte[n];
+                snap.HandEnchantExtra = new short[n];
+                ushort cefUsedMask = 0;
                 int roundNum = cs?.RoundNumber ?? 1;
                 bool isConf = c?.Powers?.Any(pw => pw.Id?.Entry == "CONFUSED_POWER" && pw.Amount > 0) == true;
                 for (int i = 0; i < n; i++)
@@ -586,6 +601,16 @@ public static class CoopStateExtractor
                     snap.HandPlayable[i] = card.CanPlay();
                     snap.HandEnchIds[i] = E2Ev3ModAdvisor.EnchantIdOf(card);
                     snap.HandEnchAmts[i] = E2Ev3ModAdvisor.EnchantAmtOf(card);
+                    try
+                    {
+                        var en = card.Enchantment;
+                        if (en is MegaCrit.Sts2.Core.Models.Enchantments.Momentum mom &&
+                            MomentumExtraDamageField?.GetValue(mom) is int momEx)
+                            snap.HandEnchantExtra[i] = (short)Math.Clamp(momEx, -32000, 32000);
+                        else if (en is { Status: MegaCrit.Sts2.Core.Entities.Enchantments.EnchantmentStatus.Disabled })
+                            cefUsedMask |= (ushort)(1 << i);
+                    }
+                    catch { }
                     snap.HandAfflictions[i] = E2Ev3ModAdvisor.AfflictionFlagsOf(card);
                     snap.HandMisc[i] = E2Ev3ModAdvisor.CardMiscOf(card, totalCardsPlayedCombat, playedThisTurn, roundNum);
                     byte cfTmp = 0;
@@ -611,6 +636,7 @@ public static class CoopStateExtractor
                     catch { }
                     snap.HandExtraFlags[i] = xf;
                 }
+                snap.HandCefUsedMask = cefUsedMask;
             }
             int roundNumP = cs?.RoundNumber ?? 1;
             ExtractPileRich(pcs.DrawPile?.Cards, totalCardsPlayedCombat, playedThisTurn, roundNumP,
@@ -722,6 +748,13 @@ public static class CoopStateExtractor
             }
             else if (re == "PUMPKIN_CANDLE" && !rel.IsUsedUp && rel.Status != MegaCrit.Sts2.Core.Entities.Relics.RelicStatus.Disabled && rel.DisplayAmount > 0)
                 snap.RelicFlags |= (1 << 11);
+            else if (re == "PAELS_LEGION" && PaelsLegionCooldownField?.GetValue(rel) is int plCd)
+                snap.PaelsLegionCd = Math.Clamp(plCd, 0, 2);
+            else if (re == "WUPPY" && rel is MegaCrit.Sts2.Core.Models.Relics.Wuppy wRel)
+            {
+                snap.WuppyHp = Math.Clamp(wRel.CurrentHp, 0, 30000);
+                snap.WuppyMaxHp = Math.Clamp(wRel.MaxHp, 0, 30000);
+            }
         }
         try { snap.RemovalsUsed = Math.Clamp(p.ExtraFields.CardShopRemovalsUsed, 0, 255); } catch { }
         snap.RelicIds = relIds.ToArray();
@@ -775,8 +808,8 @@ public static class CoopStateExtractor
 
             if (cr.Monster is MegaCrit.Sts2.Core.Models.Monsters.WaterfallGiant)
             {
-                if (moveId == "EXPLODE_MOVE") specialFlags |= 2;
-                else if (moveId == "ABOUT_TO_BLOW_MOVE" || cr.HpDisplay == MegaCrit.Sts2.Core.Entities.Creatures.HpDisplay.InfiniteWithoutNumbers) specialFlags |= 1;
+                if (moveId == "EXPLODE_MOVE" || moveId == "ABOUT_TO_BLOW_MOVE" || cr.HpDisplay == MegaCrit.Sts2.Core.Entities.Creatures.HpDisplay.InfiniteWithoutNumbers)
+                    specialFlags |= 1;
             }
             else if (cr.Monster is MegaCrit.Sts2.Core.Models.Monsters.TestSubject && !cr.IsAlive)
             {
@@ -878,6 +911,7 @@ public static class CoopStateExtractor
         var kdMult = new byte[] { 1, 1 };
         var tagExtra = new byte[] { 0, 0 };
         var impBySlot = new byte[] { 0, 0 };
+        var impHitBySlot = new byte[] { 0, 0 };
         var strangleBySlot = new byte[] { 0, 0 };
         var oblivionBySlot = new byte[] { 0, 0 };
         var sicEmBySlot = new byte[] { 0, 0 };
@@ -930,6 +964,7 @@ public static class CoopStateExtractor
             TagTeamExtra = tagExtra,
             AtkHitsBySlot = atkHits,
             ImpaledArrowsBySlot = impBySlot,
+            ImpaledHitCtrBySlot = impHitBySlot,
             StrangleBySlot = strangleBySlot,
             OblivionBySlot = oblivionBySlot,
             SicEmBySlot = sicEmBySlot,
@@ -946,30 +981,46 @@ public static class CoopStateExtractor
             {
                 string pe = pw.Id?.Entry ?? "";
                 int applierSlot = (pw.Applier != null && pw.Applier == p1Cr) ? 1 : ((pw.Applier != null && pw.Applier == p0Cr) ? 0 : -1);
-                if (applierSlot >= 0 && pw.Amount > 0)
+                if (pe == "SANDPIT_POWER" && pw.Amount > 0)
+                {
+                    // In sts2.dll, SandpitPower.Applier is the Boss and pw.Target is the player!
+                    int tgtSlot = (pw.Target != null && pw.Target == p1Cr) ? 1 : ((pw.Target != null && pw.Target == p0Cr) ? 0 : -1);
+                    if (tgtSlot >= 0)
+                        sandpitBySlot[tgtSlot] = (byte)Math.Clamp(pw.Amount, 0, 255);
+                }
+                else if (applierSlot >= 0 && pw.Amount > 0)
                 {
                     int other = applierSlot ^ 1;
                     if (pe == "KNOCKDOWN_POWER" || pe == "FLANKING_POWER")
                         kdMult[other] = (byte)Math.Clamp(kdMult[other] * Math.Max(1, pw.Amount), 1, 64);
                     else if (pe == "TAG_TEAM_POWER")
                         tagExtra[other] = (byte)Math.Clamp(tagExtra[other] + pw.Amount, 0, 255);
+                    else if (pw is MegaCrit.Sts2.Core.Models.Powers.ImpaledPower ip)
+                    {
+                        impBySlot[applierSlot] = (byte)Math.Clamp(impBySlot[applierSlot] + ip.Arrows.Count, 0, 250);
+                        impHitBySlot[applierSlot] = (byte)Math.Clamp(ip.HitCounter, 0, 10);
+                    }
                     else if (pe == "IMPALED_POWER")
-                        impBySlot[applierSlot] = (byte)Math.Clamp(impBySlot[applierSlot] + pw.Amount, 0, 255);
+                        impBySlot[applierSlot] = (byte)Math.Clamp(impBySlot[applierSlot] + pw.Amount, 0, 250);
                     else if (pe == "STRANGLE_POWER")
                         strangleBySlot[applierSlot] = (byte)Math.Clamp(strangleBySlot[applierSlot] + pw.Amount, 0, 255);
                     else if (pe == "OBLIVION_POWER")
                         oblivionBySlot[applierSlot] = (byte)Math.Clamp(oblivionBySlot[applierSlot] + pw.Amount, 0, 255);
                     else if (pe == "SIC_EM_POWER")
                         sicEmBySlot[applierSlot] = (byte)Math.Clamp(sicEmBySlot[applierSlot] + pw.Amount, 0, 255);
-                    else if (pe == "SANDPIT_POWER")
-                        sandpitBySlot[applierSlot] = (byte)Math.Clamp(pw.Amount, 0, 255);
                 }
 
                 int pid = LookupPowerId(pe);
                 int amt = E2Ev3ModAdvisor.PowerSyncAmtOf(pw);
                 if (pid <= 0 || amt == 0) continue;
                 int existing = pids.IndexOf(pid);
-                if (existing >= 0) pamts[existing] = Math.Clamp(pamts[existing] + amt, -32000, 32000);
+                if (existing >= 0)
+                {
+                    // SandpitPower has one instance per player (e.g. 4 and 4) — use Min (nearest countdown), NOT sum (8)!
+                    pamts[existing] = (pe == "SANDPIT_POWER")
+                        ? Math.Min(pamts[existing], amt)
+                        : Math.Clamp(pamts[existing] + amt, -32000, 32000);
+                }
                 else { pids.Add(pid); pamts.Add(amt); }
             }
             snap.PowerIds = pids.ToArray();

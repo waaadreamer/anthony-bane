@@ -191,12 +191,9 @@ public static unsafe partial class E2Ev3ModAdvisor
     static bool SelectActiveNet(Player me, out string? missingReason)
     {
         missingReason = null;
-        if (RunManager.Instance?.DebugOnlyGetState()?.Players.Count == 2 && Coop.CoopNativeCore.IsLoaded)
-        {
-            EnsureRunStatePtr();
-            if (_netUnified != IntPtr.Zero) _net = _netUnified;
-            return true;
-        }
+        bool is2pNative = RunManager.Instance?.DebugOnlyGetState()?.Players.Count == 2 && Coop.CoopNativeCore.IsLoaded;
+        if (is2pNative) EnsureRunStatePtr();
+
         if (_netUnified != IntPtr.Zero && (IsDefect(me) || IsRegent(me) || IsNecrobinder(me) || IsFool(me) || IsSilent(me) || IsIronclad(me)))
         {
             _net = _netUnified;
@@ -205,39 +202,46 @@ public static unsafe partial class E2Ev3ModAdvisor
         if (IsDefect(me))
         {
             if (_netDefect != IntPtr.Zero) { _net = _netDefect; return true; }
+            if (is2pNative) return true;
             missingReason = E2Ev3Loc.T("未加载故障机器人权重 (请放入 defect_a10_e2e_v31_stsn25.bin)", "Defect weights not loaded (add defect_a10_e2e_v31_stsn25.bin)");
             return false;
         }
         if (IsRegent(me))
         {
             if (_netRegent != IntPtr.Zero) { _net = _netRegent; return true; }
+            if (is2pNative) return true;
             missingReason = E2Ev3Loc.T("未加载储君权重 (请放入 regent_a10_e2e_v31_stsn25.bin)", "Regent weights not loaded (add regent_a10_e2e_v31_stsn25.bin)");
             return false;
         }
         if (IsNecrobinder(me))
         {
             if (_netNecro != IntPtr.Zero) { _net = _netNecro; return true; }
+            if (is2pNative) return true;
             missingReason = E2Ev3Loc.T("未加载亡灵契约师权重 (请放入 necrobinder_a10_e2e_v31_stsn25.bin)", "Necrobinder weights not loaded (add necrobinder_a10_e2e_v31_stsn25.bin)");
             return false;
         }
         if (IsFool(me))
         {
             if (_netFool != IntPtr.Zero) { _net = _netFool; return true; }
+            if (is2pNative) return true;
             missingReason = E2Ev3Loc.T("未加载愚者权重 (请放入 fool_a10_e2e_v31_stsn25.bin)", "Fool weights not loaded (add fool_a10_e2e_v31_stsn25.bin)");
             return false;
         }
         if (IsSilent(me))
         {
             if (_netSilent != IntPtr.Zero) { _net = _netSilent; return true; }
+            if (is2pNative) return true;
             missingReason = E2Ev3Loc.T("未加载静默猎手权重 (请放入 silent_a10_e2e_v31_stsn25.bin)", "Silent weights not loaded (add silent_a10_e2e_v31_stsn25.bin)");
             return false;
         }
         if (IsIronclad(me))
         {
             if (_netIronclad != IntPtr.Zero) { _net = _netIronclad; return true; }
+            if (is2pNative) return true;
             missingReason = E2Ev3Loc.T("未加载铁甲战士权重 (请放入 ironclad_a10_e2e_v31_stsn25.bin)", "Ironclad weights not loaded (add ironclad_a10_e2e_v31_stsn25.bin)");
             return false;
         }
+        if (is2pNative) return true;
         missingReason = E2Ev3Loc.T($"当前模型暂不支持角色: {me.Character?.Id.Entry ?? "Unknown"} (仅支持铁甲战士 / 静默猎手 / 愚者 / 亡灵契约师 / 储君 / 故障机器人)", $"Unsupported character: {me.Character?.Id.Entry ?? "Unknown"} (Ironclad / Silent / Fool / Necrobinder / Regent / Defect only)");
         return false;
     }
@@ -433,7 +437,7 @@ public static unsafe partial class E2Ev3ModAdvisor
     /// </summary>
     public static AdviceResult? TryEvaluateActiveSelection(RunState s, Player me, Control? topOverlay, NPlayerHand? hand)
     {
-        if (!IsReady) return null;
+        if (!(s.Players.Count == 2 ? IsReadyFor2P : IsReady)) return null;
         var ctx = E2Ev3ScreenHooks.CurrentSelect;
         CombatState? activeCs = CombatManager.Instance.IsInProgress
             ? ((s.CurrentRoom as CombatRoom)?.CombatState ?? CombatManager.Instance.DebugOnlyGetState())
@@ -1402,7 +1406,9 @@ public static unsafe partial class E2Ev3ModAdvisor
             var ally = s.Players[allySlot];
             if (_rsPtrAlly == IntPtr.Zero) _rsPtrAlly = e2e_v2_run_state_create();
 
-            // Detect real ally completion masks for joint 2P RestSite / Treasure rooms!
+            // Detect real ally completion masks for joint 2P RestSite rooms!
+            // Keep effTreasDone = 0 during simultaneous 2P Treasure bidding (relics are awarded only AFTER both vote,
+            // so marking ally done with treasure_taken_mask == 0 would mislead C++ into thinking the ally skipped!).
             int effRestDone = restDoneMask;
             int effTreasDone = 0;
             if (phase == 5)
@@ -1418,15 +1424,6 @@ public static unsafe partial class E2Ev3ModAdvisor
                     }
                     catch { }
                 }
-            }
-            else if (phase == 7)
-            {
-                try
-                {
-                    var tv = RunManager.Instance?.TreasureRoomRelicSynchronizer?.GetPlayerVote(ally);
-                    if (tv?.voteReceived == true) effTreasDone |= (1 << allySlot);
-                }
-                catch { }
             }
 
             LiveRunSyncState rAlly = default;

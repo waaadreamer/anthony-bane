@@ -1628,7 +1628,7 @@ STS2_API void e2e_v3_set_v31_extra(RunState* r, const LiveRunV31Extra* x) {
     r->bone_tea_left             = static_cast<uint8_t>(std::clamp<int32_t>(x->bone_tea_left, 0, 10));
     r->ember_tea_left            = static_cast<uint8_t>(std::clamp<int32_t>(x->ember_tea_left, 0, 10));
     r->tea_discourtesy_left      = static_cast<uint8_t>(std::clamp<int32_t>(x->tea_discourtesy_left, 0, 10));
-    r->fur_coat_act              = (x->fur_coat_act >= 0 && x->fur_coat_act <= 2) ? static_cast<uint8_t>(x->fur_coat_act) : uint8_t(0xFF);
+    r->fur_coat_act              = (x->fur_coat_act >= 0 && x->fur_coat_act <= 2) ? static_cast<uint8_t>(x->fur_coat_act + 1) : uint8_t(0xFF);
     for (int i = 0; i < 19; ++i) r->fur_coat_marked[i] = x->fur_coat_marked[i];
     r->sword_of_stone_elites     = static_cast<uint8_t>(std::clamp<int32_t>(x->sword_of_stone_elites, 0, 10));
     r->paels_wing_sacrifices     = static_cast<uint8_t>(std::clamp<int32_t>(x->paels_wing_sacrifices, 0, 10));
@@ -1638,7 +1638,7 @@ STS2_API void e2e_v3_set_v31_extra(RunState* r, const LiveRunV31Extra* x) {
     r->toy_box_wax_count         = static_cast<uint8_t>(std::clamp<int32_t>(x->toy_box_wax_count, 0, 10));
     r->toy_box_wax_melted        = static_cast<uint8_t>(std::clamp<int32_t>(x->toy_box_wax_melted, 0, 10));
     r->toy_box_combats_seen      = static_cast<uint8_t>(std::clamp<int32_t>(x->toy_box_combats_seen, 0, 30));
-    r->golden_compass_act        = (x->golden_compass_act >= 0 && x->golden_compass_act <= 2) ? static_cast<uint8_t>(x->golden_compass_act) : uint8_t(0xFF);
+    r->golden_compass_act        = (x->golden_compass_act >= 0 && x->golden_compass_act <= 2) ? static_cast<uint8_t>(x->golden_compass_act + 1) : uint8_t(0xFF);
     r->event_page_step           = static_cast<uint8_t>(std::clamp<int32_t>(x->event_page_step, 0, 20));
     r->endless_conveyor_grabs    = static_cast<uint8_t>(std::clamp<int32_t>(x->endless_conveyor_grabs, 0, 20));
     r->event_combat_tag          = static_cast<uint8_t>(std::clamp<int32_t>(x->event_combat_tag, 0, 15));

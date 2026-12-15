@@ -68,6 +68,8 @@ public sealed class AdvisorOverlay
     bool _expanded = false;
     int _mctsSims = 3; // 0=Off, 1=Low (P2), 2=Medium (P1), 3=High (P0 v12.2 SOTA 12w 16->24 / Boss 24->48)
     long _lastFingerprint = long.MinValue;
+    long _last2pMacroFp = long.MinValue;
+    AdviceResult? _cached2pMacroRes;
     bool _forceRefresh = true;
 
     bool _dragging;
@@ -956,21 +958,53 @@ public sealed class AdvisorOverlay
             var rs2p = RunManager.Instance?.DebugOnlyGetState();
             var me2p = rs2p != null ? E2Ev3ModAdvisor.GetLocalPlayer(rs2p) : null;
             Control? topOv2p = GetVisibleTopOverlay();
+            if (topOv2p is MegaCrit.Sts2.Core.Nodes.Screens.GameOverScreen.NGameOverScreen)
+            {
+                if (_panel != null && GodotObject.IsInstanceValid(_panel)) _panel.Visible = false;
+                _winChart.HideTooltip();
+                _highlighter.Clear();
+                return;
+            }
             NPlayerHand? hand2p = (NCombatRoom.Instance ?? NEventRoom.Instance?.EmbeddedCombatRoom)?.Ui?.Hand;
             bool inCombat2p = CombatManager.Instance?.IsInProgress == true;
             CombatState? cs2p = inCombat2p
                 ? ((rs2p?.CurrentRoom as CombatRoom)?.CombatState ?? CombatManager.Instance?.DebugOnlyGetState())
                 : null;
             bool isPlay2p = rs2p != null && me2p != null && IsCombatPlayPhase(rs2p, me2p);
+            bool isEnemyTurn2p = inCombat2p && (CombatManager.Instance?.IsEnemyTurnStarted == true || (cs2p != null && cs2p.CurrentSide != CombatSide.Player));
+
+            // Suppress highlights after local player has already voted in a Shared Event or 2P Treasure Room!
+            bool alreadyVoted2p = false;
+            if (rs2p != null && me2p != null && topOv2p == null && !inCombat2p)
+            {
+                try
+                {
+                    if (rs2p.CurrentRoom is EventRoom &&
+                        RunManager.Instance?.EventSynchronizer is { IsShared: true } evSync2p &&
+                        evSync2p.GetPlayerVote(me2p).HasValue)
+                        alreadyVoted2p = true;
+                    else if (rs2p.CurrentRoom is TreasureRoom &&
+                        RunManager.Instance?.TreasureRoomRelicSynchronizer is { CurrentRelics.Count: > 0 } trSync2p &&
+                        trSync2p.GetPlayerVote(me2p)?.voteReceived == true)
+                        alreadyVoted2p = true;
+                }
+                catch { }
+            }
 
             var latestDec2p = Coop.CoopCoordinator.GetLatestDecision();
             bool isGuestMacro2p = !Coop.CoopCoordinator.IsHostRole &&
                 latestDec2p?.Phase != null &&
                 latestDec2p.Phase.StartsWith("guest_macro:", StringComparison.Ordinal);
 
-            AdviceResult? coopRes = (rs2p != null && me2p != null && (isGuestMacro2p || (inCombat2p && topOv2p == null && hand2p?.IsInCardSelection != true)))
-                ? Coop.CoopCoordinator.BuildLocalAdviceResult(rs2p, me2p, cs2p)
+            // Guest-local pure-math Crystal Sphere minigame (zero neural net, 0ms latency!)
+            AdviceResult? guestLocalCs = (!Coop.CoopCoordinator.IsHostRole && topOv2p != null)
+                ? E2Ev3ModAdvisor.TryEvaluateGuestLocalCrystalSphere(topOv2p)
                 : null;
+
+            AdviceResult? coopRes = guestLocalCs
+                ?? ((rs2p != null && me2p != null && (isGuestMacro2p || (inCombat2p && !isEnemyTurn2p && topOv2p == null && hand2p?.IsInCardSelection != true)))
+                    ? Coop.CoopCoordinator.BuildLocalAdviceResult(rs2p, me2p, cs2p)
+                    : null);
 
             if (coopRes != null && coopRes.Options.Count > 0)
             {
@@ -978,19 +1012,33 @@ public sealed class AdvisorOverlay
                     _winChart.RootControl.Visible = true;
                 if (rs2p != null && me2p != null) _winChart.Record(rs2p, me2p, coopRes);
                 RenderOptionRows(coopRes, isRewardsScreen: topOv2p is MegaCrit.Sts2.Core.Nodes.Screens.NRewardsScreen);
-                // Always highlight the local player's own best card/action (even when teammate acts first,
-                // SceneHighlighter skips the teammate banner at Options[0] and highlights your own #1 play with a clear wait-after-mate badge!)
-                _highlighter.UpdateTargets(coopRes, topOv2p, hand2p, isPlay2p);
+                if (alreadyVoted2p)
+                    _highlighter.Clear();
+                else
+                    _highlighter.UpdateTargets(coopRes, topOv2p, hand2p, isPlay2p);
             }
-            else if ((!inCombat2p || topOv2p != null || (hand2p?.IsInCardSelection == true)) &&
+            else if (Coop.CoopCoordinator.IsHostRole &&
+                     (!inCombat2p || topOv2p != null || (hand2p?.IsInCardSelection == true)) &&
                      rs2p != null && me2p != null && E2Ev3ModAdvisor.IsReadyFor2P)
             {
-                // Host (with 1P weights loaded): smoothly provide 1P/2P macro/modal advice outside 2P combat!
-                AdviceResult? macroRes = null;
-                try { macroRes = E2Ev3ModAdvisor.EvaluateCurrent(rs2p, me2p, topOv2p, hand2p, 0); }
-                catch (Exception ex2p)
+                // Host: evaluate macro/modal screens ONLY when fingerprint changes (eliminates idle 7 FPS CPU burn!)
+                long fp2p = ComputeStateFingerprint(rs2p, me2p, topOv2p, hand2p, 0, _expanded, isPlay2p);
+                if (rs2p.Players.Count == 2)
                 {
-                    GD.PrintErr($"[Sts2CombatAI] 2P macro eval error: {ex2p.Message}");
+                    var ally2p = rs2p.Players[0].NetId == me2p.NetId ? rs2p.Players[1] : rs2p.Players[0];
+                    fp2p = HashCode.Combine(fp2p, ally2p.Creature?.CurrentHp ?? 0, ally2p.Gold, ally2p.Deck?.Cards?.Count ?? 0, ally2p.Relics?.Count ?? 0);
+                }
+                AdviceResult? macroRes = _cached2pMacroRes;
+                if (fp2p != _last2pMacroFp || macroRes == null)
+                {
+                    _last2pMacroFp = fp2p;
+                    try { macroRes = E2Ev3ModAdvisor.EvaluateCurrent(rs2p, me2p, topOv2p, hand2p, 0); }
+                    catch (Exception ex2p)
+                    {
+                        GD.PrintErr($"[Sts2CombatAI] 2P macro eval error: {ex2p.Message}");
+                        macroRes = null;
+                    }
+                    _cached2pMacroRes = macroRes;
                 }
                 if (macroRes != null && macroRes.Options.Count > 0)
                 {
@@ -998,7 +1046,10 @@ public sealed class AdvisorOverlay
                         _winChart.RootControl.Visible = true;
                     _winChart.Record(rs2p, me2p, macroRes);
                     RenderOptionRows(macroRes, topOv2p is MegaCrit.Sts2.Core.Nodes.Screens.NRewardsScreen);
-                    _highlighter.UpdateTargets(macroRes, topOv2p, hand2p, isPlay2p);
+                    if (alreadyVoted2p)
+                        _highlighter.Clear();
+                    else
+                        _highlighter.UpdateTargets(macroRes, topOv2p, hand2p, isPlay2p);
                 }
                 else
                 {
@@ -1020,6 +1071,8 @@ public sealed class AdvisorOverlay
         {
             // A4 P1-1: Tear down HostServer / GuestClient immediately upon leaving a 2P run!
             Coop.CoopCoordinator.Shutdown();
+            _last2pMacroFp = long.MinValue;
+            _cached2pMacroRes = null;
         }
 
         ulong nowMs = Time.GetTicksMsec();

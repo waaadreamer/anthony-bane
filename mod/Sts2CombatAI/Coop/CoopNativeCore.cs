@@ -193,6 +193,16 @@ public static unsafe class CoopNativeCore
         public fixed byte discard_ench_amt[64];
         public fixed short draw_misc[64];
         public fixed short discard_misc[64];
+        public byte cho_started_turn;
+        public byte attacks_started_turn;
+        public byte block_cards_this_turn;
+        public byte paels_legion_cd;
+        public byte sly_triggered_turn;
+        public byte _pad_extra;
+        public short wuppy_hp;
+        public short wuppy_max_hp;
+        public ushort hand_cef_used_mask;
+        public fixed short hand_enchant_extra[10];
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -211,6 +221,7 @@ public static unsafe class CoopNativeCore
         public byte osty_atk_hits_turn;
         public byte hit_this_turn;
         public short hp_lost_this_turn;
+        public fixed byte impaled_hit_ctr_by_slot[2];
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -651,14 +662,23 @@ public static unsafe class CoopNativeCore
         dst.non_initial_draws_turn = (byte)Math.Clamp(src.NonInitialDrawsTurn, 0, 255);
         dst.necro_turn_flags = src.NecroTurnFlags;
         dst.wah_started_turn = (byte)Math.Clamp(src.WahStartedTurn, 0, 255);
+        dst.cho_started_turn = (byte)Math.Clamp(src.ChoStartedTurn, 0, 255);
         dst.ki_started_turn = (byte)Math.Clamp(src.KiStartedTurn, 0, 255);
         dst.encore_played_since = (byte)Math.Clamp(src.EncorePlayedSince, 0, 255);
         dst.ennui_sadness_amt = (byte)Math.Clamp(src.EnnuiSadnessAmt, 0, 255);
+        dst.attacks_started_turn = (byte)Math.Clamp(src.AttacksStartedTurn, 0, 255);
+        dst.block_cards_this_turn = (byte)Math.Clamp(src.BlockCardsThisTurn, 0, 255);
+        dst.paels_legion_cd = (byte)Math.Clamp(src.PaelsLegionCd, 0, 2);
+        dst.sly_triggered_turn = (byte)Math.Clamp(src.SlyTriggeredTurn, 0, 255);
+        dst.wuppy_hp = (short)Math.Clamp(src.WuppyHp, 0, 30000);
+        dst.wuppy_max_hp = (short)Math.Clamp(src.WuppyMaxHp, 0, 30000);
+        dst.hand_cef_used_mask = src.HandCefUsedMask;
         for (int i = 0; i < nh; i++)
         {
             if (src.HandCostDeltaUntilPlayed != null && i < src.HandCostDeltaUntilPlayed.Length) dst.hand_cost_delta_until_played[i] = src.HandCostDeltaUntilPlayed[i];
             if (src.HandCostDeltaCombat != null && i < src.HandCostDeltaCombat.Length) dst.hand_cost_delta_combat[i] = src.HandCostDeltaCombat[i];
             if (src.HandReplayCount != null && i < src.HandReplayCount.Length) dst.hand_replay_count[i] = src.HandReplayCount[i];
+            if (src.HandEnchantExtra != null && i < src.HandEnchantExtra.Length) dst.hand_enchant_extra[i] = src.HandEnchantExtra[i];
         }
         for (int i = 0; i < 64; i++) { dst.draw_cost[i] = -1; dst.discard_cost[i] = -1; }
         int ndr = src.DrawCardIds != null ? Math.Min(64, src.DrawCardIds.Length) : 0;
@@ -692,6 +712,7 @@ public static unsafe class CoopNativeCore
             dst.tag_team_extra[s] = (src.TagTeamExtra != null && s < src.TagTeamExtra.Length) ? src.TagTeamExtra[s] : (byte)0;
             dst.atk_hits_taken_by_slot[s] = (src.AtkHitsBySlot != null && s < src.AtkHitsBySlot.Length) ? src.AtkHitsBySlot[s] : (byte)0;
             dst.impaled_arrows_by_slot[s] = (src.ImpaledArrowsBySlot != null && s < src.ImpaledArrowsBySlot.Length) ? src.ImpaledArrowsBySlot[s] : (byte)0;
+            dst.impaled_hit_ctr_by_slot[s] = (src.ImpaledHitCtrBySlot != null && s < src.ImpaledHitCtrBySlot.Length) ? src.ImpaledHitCtrBySlot[s] : (byte)0;
             dst.strangle_by_slot[s] = (src.StrangleBySlot != null && s < src.StrangleBySlot.Length) ? src.StrangleBySlot[s] : (byte)0;
             dst.oblivion_by_slot[s] = (src.OblivionBySlot != null && s < src.OblivionBySlot.Length) ? src.OblivionBySlot[s] : (byte)0;
             dst.sic_em_by_slot[s] = (src.SicEmBySlot != null && s < src.SicEmBySlot.Length) ? src.SicEmBySlot[s] : (byte)0;
@@ -813,13 +834,21 @@ public static unsafe class CoopNativeCore
 
         var matched = new List<(CoopLegalCandidateSnap Cand, float Logit)>(liveCands.Length);
         int unmatchedNonDup = 0;
-        var seenCardGroup = new HashSet<(int slot, int cardId, int tgt)>();
+        var seenCardGroup = new HashSet<(int slot, int cardId, bool upg, int cost, int star, int tgt)>();
         foreach (var lc in liveCands)
         {
+            bool lcUpg = false;
+            if (snap.Players != null && lc.Slot >= 0 && lc.Slot < snap.Players.Length &&
+                lc.HandIndex >= 0 && snap.Players[lc.Slot].HandUpgraded != null &&
+                lc.HandIndex < snap.Players[lc.Slot].HandUpgraded.Length)
+            {
+                lcUpg = snap.Players[lc.Slot].HandUpgraded[lc.HandIndex];
+            }
+            var groupKey = (lc.Slot, lc.CardId, lcUpg, lc.EnergyCost, lc.StarCost, lc.TargetIndex);
             if (logitByJoint.TryGetValue(lc.JointActionId, out float lg))
             {
                 matched.Add((lc, lg));
-                if (lc.CardId > 0) seenCardGroup.Add((lc.Slot, lc.CardId, lc.TargetIndex));
+                if (lc.CardId > 0) seenCardGroup.Add(groupKey);
             }
             else if ((lc.ActionKind == "play_card" || lc.ActionKind == "play_card_ally") &&
                      lc.HandIndex > 0 && snap.Players != null && lc.Slot >= 0 && lc.Slot < snap.Players.Length)
@@ -830,35 +859,34 @@ public static unsafe class CoopNativeCore
                 bool foundDup = false;
                 if (ps.HandCardIds != null && lc.HandIndex < ps.HandCardIds.Length)
                 {
-                    bool upgI = ps.HandUpgraded != null && lc.HandIndex < ps.HandUpgraded.Length && ps.HandUpgraded[lc.HandIndex];
                     for (int j = 0; j < lc.HandIndex; j++)
                     {
                         if (ps.HandCardIds[j] != lc.CardId) continue;
                         bool upgJ = ps.HandUpgraded != null && j < ps.HandUpgraded.Length && ps.HandUpgraded[j];
                         int costJ = (ps.HandCosts != null && j < ps.HandCosts.Length) ? ps.HandCosts[j] : lc.EnergyCost;
                         int starJ = (ps.HandStarCosts != null && j < ps.HandStarCosts.Length) ? ps.HandStarCosts[j] : lc.StarCost;
-                        if (upgJ != upgI || costJ != lc.EnergyCost || starJ != lc.StarCost) continue;
+                        if (upgJ != lcUpg || costJ != lc.EnergyCost || starJ != lc.StarCost) continue;
                         int altTarget = (lc.TargetIndex >= 0 && lc.TargetIndex < 6) ? lc.TargetIndex : 0;
                         int altLocal = 1 + j * 6 + altTarget;
                         int altJoint = lc.Slot * 512 + altLocal;
                         if (logitByJoint.TryGetValue(altJoint, out float dupLg))
                         {
-                            if (!seenCardGroup.Contains((lc.Slot, lc.CardId, lc.TargetIndex)))
+                            if (!seenCardGroup.Contains(groupKey))
                             {
                                 matched.Add((lc, dupLg));
-                                seenCardGroup.Add((lc.Slot, lc.CardId, lc.TargetIndex));
+                                seenCardGroup.Add(groupKey);
                             }
                             foundDup = true;
                             break;
                         }
                     }
                 }
-                if (!foundDup && (lc.CardId == 0 || !seenCardGroup.Contains((lc.Slot, lc.CardId, lc.TargetIndex))))
+                if (!foundDup && (lc.CardId == 0 || !seenCardGroup.Contains(groupKey)))
                 {
                     unmatchedNonDup++;
                 }
             }
-            else if (lc.CardId == 0 || !seenCardGroup.Contains((lc.Slot, lc.CardId, lc.TargetIndex)))
+            else if (lc.CardId == 0 || !seenCardGroup.Contains(groupKey))
             {
                 unmatchedNonDup++;
             }
