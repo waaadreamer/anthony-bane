@@ -130,6 +130,12 @@ public sealed class SceneHighlighter
     ulong _lastRetryMs;
 
     public bool Enabled { get; set; } = true;
+
+    /// <summary>Subtle #2 runner-up highlight (settings panel toggle).</summary>
+    public bool ShowRunnerUp { get; set; } = true;
+
+    /// <summary>Minimum probability for the #2 highlight badge (settings panel threshold).</summary>
+    public float RunnerUpMinProb { get; set; } = 0.18f;
     public bool IsAttached => _layer != null && GodotObject.IsInstanceValid(_layer);
 
     public void Attach(Node host)
@@ -325,8 +331,8 @@ public sealed class SceneHighlighter
             }
         }
 
-        // Show subtle #2 runner-up highlight only when it's a genuinely close alternative (>= 18%) on a distinct node
-        if (_cachedRes.Options.Count >= 2 && _cachedRes.Options[1].Prob >= 0.18f)
+        // Show subtle #2 runner-up highlight only when it's a genuinely close alternative (threshold from settings) on a distinct node
+        if (ShowRunnerUp && _cachedRes.Options.Count >= 2 && _cachedRes.Options[1].Prob >= RunnerUpMinProb)
         {
             var opt2 = _cachedRes.Options[1];
             if (ResolveOptionNode(opt2, topOverlay, hand, combatRoom, out var sCtrl, out float sPad, out _))

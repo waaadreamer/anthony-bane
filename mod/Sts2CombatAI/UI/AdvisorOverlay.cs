@@ -17,10 +17,11 @@ namespace Sts2CombatAI;
 
 /// <summary>
 /// Upgraded Godot HUD + in-scene visual highlighter controller (zero Godot.NET.Sdk source-generator dependency).
-/// - Default concise Top-3 view filtering out <2% noise, with one-click expand to Top-6.
-/// - Draggable header bar (position saved across sessions) + clickable Highlight / MCTS / Expand pills.
+/// - Default concise Top-3 view filtering out noise, with one-click expand to Top-6.
+/// - Draggable header bar (position saved across sessions) + clickable Highlight / MCTS / Expand / Settings pills.
 /// - Real-time 60 FPS in-scene highlighting of cards, enemy targets + arrow, map nodes, events, rest, shop.
-/// - Hotkeys: F8 = toggle HUD, F7 = toggle scene highlights, F9 = toggle Think (MCTS On/Off), F10 = refresh.
+/// - F11 opens the full settings panel (toggles, pacing presets, HUD tuning, hotkey rebinding); all options persist in ai_config.json.
+/// - Hotkeys (rebindable): F8 = HUD, F7 = highlights, F9 = Think level, F10 = refresh, F11 = settings, F4/F5/F6 = auto-play.
 /// </summary>
 public sealed class AdvisorOverlay
 {
@@ -34,8 +35,7 @@ public sealed class AdvisorOverlay
     }
 
     const int MaxRows = 6;
-    const int CompactMaxRows = 3;
-    const float CompactMinProb = 0.02f;
+    const float PanelBaseMinWidth = 360f;
 
     CanvasLayer? _layer;
     Control? _root;
@@ -45,6 +45,7 @@ public sealed class AdvisorOverlay
     Button? _hlBtn;
     Button? _mctsBtn;
     Button? _expandBtn;
+    Button? _settingsBtn;
     HBoxContainer? _autoBar;
     Button? _autoOffBtn;
     Button? _autoCombatBtn;
@@ -57,6 +58,10 @@ public sealed class AdvisorOverlay
     readonly WinRateChart _winChart = new();
     readonly SceneHighlighter _highlighter = new();
     readonly CombatAutoPlayer _autoPlayer = new();
+    AiConfig _cfg = new();
+    SettingsPanel? _settings;
+    string _cfgFilePath = "";
+    string _lastUiLang = "";
     SceneTree? _tree;
     bool _subscribed;
 
@@ -76,14 +81,24 @@ public sealed class AdvisorOverlay
     bool _defaultRightPositioned;
     string _posFilePath = "";
 
-    bool _prevF4;
-    bool _prevF5;
-    bool _prevF6;
+    bool _prevCycleAuto;
+    bool _prevSingleStep;
+    bool _prevCombatAuto;
     bool _prevEsc;
-    bool _prevF7;
-    bool _prevF8;
-    bool _prevF9;
-    bool _prevF10;
+    bool _prevHighlight;
+    bool _prevHud;
+    bool _prevThink;
+    bool _prevRefresh;
+    bool _prevSettings;
+
+    Key _kCycleAuto;
+    Key _kSingleStep;
+    Key _kCombatAuto;
+    Key _kHighlight;
+    Key _kHud;
+    Key _kThink;
+    Key _kRefresh;
+    Key _kSettings;
 
     static readonly FieldInfo? FHandSelected = typeof(NPlayerHand).GetField("_selectedCards", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
 
@@ -97,9 +112,22 @@ public sealed class AdvisorOverlay
         {
             string modDir = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location) ?? ".";
             _posFilePath = Path.Combine(modDir, "hud_pos.txt");
+            _cfgFilePath = Path.Combine(modDir, "ai_config.json");
+            _cfg = AiConfig.Load(_cfgFilePath);
             LoadSavedPosition();
         }
         catch { }
+
+        _cfg.Clamp();
+        E2Ev3Loc.SetLanguageOverride(_cfg.Language == "auto" ? "" : _cfg.Language);
+        _visible = _cfg.HudVisible;
+        _expanded = _cfg.Expanded;
+        _mctsSims = Math.Clamp(_cfg.ThinkLevel, 0, 3);
+        _highlighter.Enabled = _cfg.HighlightEnabled;
+        _highlighter.ShowRunnerUp = _cfg.HighlightRunnerUp;
+        _highlighter.RunnerUpMinProb = _cfg.RunnerUpMinProb;
+        ApplyPacingToAutoPlayer();
+        RefreshKeyCache();
 
         _highlighter.Attach(host);
 
@@ -121,7 +149,7 @@ public sealed class AdvisorOverlay
         {
             MouseFilter = Control.MouseFilterEnum.Ignore,
             Position = _hasCustomPos ? _savedPos : new Vector2(1500, 92),
-            CustomMinimumSize = new Vector2(360, 0),
+            CustomMinimumSize = new Vector2(PanelBaseMinWidth, 0),
             Visible = false,
         };
         var panelStyle = new StyleBoxFlat
@@ -193,6 +221,10 @@ public sealed class AdvisorOverlay
 
         _expandBtn = CreatePillButton("+全部", OnToggleExpand);
         headerHbox.AddChild(_expandBtn);
+
+        _settingsBtn = CreatePillButton("⚙", OnToggleSettings);
+        _settingsBtn.TooltipText = E2Ev3Loc.T($"设置 ({_cfg.KeySettings})", $"Settings ({_cfg.KeySettings})");
+        headerHbox.AddChild(_settingsBtn);
 
         // --- Auto-Play Mode Selector (Off / Combat Only / Global Auto / Continuous Loop) ---
         _autoBar = new HBoxContainer
@@ -328,6 +360,20 @@ public sealed class AdvisorOverlay
 
         host.CallDeferred(Node.MethodName.AddChild, _layer);
 
+        try
+        {
+            _settings = new SettingsPanel(
+                host, _cfg, _cfgFilePath,
+                ApplyConfigFromSettings,
+                ResetHudPosition);
+        }
+        catch (Exception exSettings)
+        {
+            GD.PrintErr($"[Sts2CombatAI] SettingsPanel init failed: {exSettings}");
+            _settings = null;
+        }
+        ApplyHudScale();
+
         var tree = host.GetTree();
         if (tree != null && !_subscribed)
         {
@@ -383,9 +429,12 @@ public sealed class AdvisorOverlay
     {
         _highlighter.Enabled = !_highlighter.Enabled;
         if (!_highlighter.Enabled) _highlighter.Clear();
+        _cfg.HighlightEnabled = _highlighter.Enabled;
+        PersistConfig();
         _forceRefresh = true;
         _lastPollMs = 0;
         RefreshButtonLabels();
+        SyncSettingsUi();
     }
 
     void OnToggleMcts()
@@ -397,17 +446,135 @@ public sealed class AdvisorOverlay
             2 => 3,
             _ => 0,
         };
+        _cfg.ThinkLevel = _mctsSims;
+        PersistConfig();
         _forceRefresh = true;
         _lastPollMs = 0;
         RefreshButtonLabels();
+        SyncSettingsUi();
     }
 
     void OnToggleExpand()
     {
         _expanded = !_expanded;
+        _cfg.Expanded = _expanded;
+        PersistConfig();
         _forceRefresh = true;
         _lastPollMs = 0;
         RefreshButtonLabels();
+        SyncSettingsUi();
+    }
+
+    void OnToggleSettings()
+    {
+        _settings?.Toggle();
+    }
+
+    void PersistConfig()
+    {
+        _cfg.Clamp();
+        _cfg.Save(_cfgFilePath);
+    }
+
+    /// <summary>Caches parsed Godot keycodes so per-frame hotkey polling never hits native parsing.</summary>
+    void RefreshKeyCache()
+    {
+        _kCycleAuto = AiConfig.ParseKey(_cfg.KeyCycleAuto);
+        _kSingleStep = AiConfig.ParseKey(_cfg.KeySingleStep);
+        _kCombatAuto = AiConfig.ParseKey(_cfg.KeyCombatAuto);
+        _kHighlight = AiConfig.ParseKey(_cfg.KeyHighlight);
+        _kHud = AiConfig.ParseKey(_cfg.KeyToggleHud);
+        _kThink = AiConfig.ParseKey(_cfg.KeyThink);
+        _kRefresh = AiConfig.ParseKey(_cfg.KeyRefresh);
+        _kSettings = AiConfig.ParseKey(_cfg.KeySettings);
+    }
+
+    void SyncSettingsUi()
+    {
+        if (_settings != null && _settings.Visible) _settings.RefreshFromConfig();
+    }
+
+    /// <summary>Applies every live-editable option from ai_config.json to the running HUD (settings panel callback).</summary>
+    void ApplyConfigFromSettings()
+    {
+        _cfg.Clamp();
+        E2Ev3Loc.SetLanguageOverride(_cfg.Language == "auto" ? "" : _cfg.Language);
+
+        if (_visible != _cfg.HudVisible)
+        {
+            _visible = _cfg.HudVisible;
+            if (!_visible)
+            {
+                if (_panel != null && GodotObject.IsInstanceValid(_panel)) _panel.Visible = false;
+                _winChart.HideTooltip();
+                _highlighter.Clear();
+            }
+        }
+
+        _expanded = _cfg.Expanded;
+        _mctsSims = Math.Clamp(_cfg.ThinkLevel, 0, 3);
+        _highlighter.Enabled = _cfg.HighlightEnabled;
+        if (!_highlighter.Enabled) _highlighter.Clear();
+        _highlighter.ShowRunnerUp = _cfg.HighlightRunnerUp;
+        _highlighter.RunnerUpMinProb = _cfg.RunnerUpMinProb;
+        ApplyPacingToAutoPlayer();
+        RefreshKeyCache();
+        ApplyHudScale();
+
+        _forceRefresh = true;
+        _lastPollMs = 0;
+        RefreshButtonLabels();
+    }
+
+    /// <summary>Pushes the absolute action delays (ms) and loop preferences from config into the auto-player.</summary>
+    void ApplyPacingToAutoPlayer()
+    {
+        _autoPlayer.DelayCombatCardMs = _cfg.DelayCombatCardMs;
+        _autoPlayer.DelayCombatEndTurnMs = _cfg.DelayCombatEndTurnMs;
+        _autoPlayer.DelayCardSelectMs = _cfg.DelayCardSelectMs;
+        _autoPlayer.DelayMacroMs = _cfg.DelayMacroMs;
+        _autoPlayer.DelayProceedMs = _cfg.DelayProceedMs;
+        _autoPlayer.DelayMapMs = _cfg.DelayMapMs;
+        _autoPlayer.DelayMenuMs = _cfg.DelayMenuMs;
+        _autoPlayer.DelayMenuStartMs = _cfg.DelayMenuStartMs;
+        _autoPlayer.DelayGameOverMs = _cfg.DelayGameOverMs;
+        _autoPlayer.LoopCharacterPreference = _cfg.LoopCharacter;
+        _autoPlayer.LoopAscensionPreference = _cfg.LoopAscension;
+        _autoPlayer.SyncLoopTargetPreferences();
+    }
+
+    void ApplyHudScale()
+    {
+        if (_panel == null || !GodotObject.IsInstanceValid(_panel)) return;
+        float s = Math.Clamp(_cfg.HudScale, 0.75f, 1.5f);
+        _panel.Scale = new Vector2(s, s);
+        if (!_hasCustomPos)
+        {
+            _defaultRightPositioned = false;
+            EnsureDefaultRightPosition();
+        }
+    }
+
+    void ResetHudPosition()
+    {
+        try
+        {
+            if (!string.IsNullOrEmpty(_posFilePath) && File.Exists(_posFilePath)) File.Delete(_posFilePath);
+        }
+        catch { }
+        _hasCustomPos = false;
+        _defaultRightPositioned = false;
+        if (_panel != null && GodotObject.IsInstanceValid(_panel))
+        {
+            EnsureDefaultRightPosition();
+            if (!_defaultRightPositioned)
+            {
+                _savedPos = new Vector2(18f, 92f);
+                _panel.Position = _savedPos;
+            }
+        }
+        _forceRefresh = true;
+        _lastPollMs = 0;
     }
 
     void OnSelectAutoMode(AutoPlayMode mode)
@@ -539,7 +706,7 @@ public sealed class AdvisorOverlay
         else if (@event is InputEventMouseMotion && _dragging)
         {
             Vector2 vp = _root.GetViewportRect().Size;
-            Vector2 pSize = _panel.Size;
+            Vector2 pSize = _panel.Size * _panel.Scale;
             Vector2 next = _root.GetViewport().GetMousePosition() - _dragOffset;
             next.X = Math.Clamp(next.X, 4f, Math.Max(4f, vp.X - Math.Max(180f, pSize.X) - 4f));
             next.Y = Math.Clamp(next.Y, 4f, Math.Max(4f, vp.Y - 60f));
@@ -554,7 +721,8 @@ public sealed class AdvisorOverlay
         if (_hasCustomPos || _defaultRightPositioned || _panel == null || _root == null) return;
         Vector2 vp = _root.GetViewportRect().Size;
         if (vp.X < 400f) return;
-        float w = Math.Max(360f, _panel.Size.X);
+        float s = Math.Clamp(_cfg.HudScale, 0.75f, 1.5f);
+        float w = Math.Max(PanelBaseMinWidth, _panel.Size.X) * s;
         _savedPos = new Vector2(Math.Max(18f, vp.X - w - 18f), 92f);
         _panel.Position = _savedPos;
         _defaultRightPositioned = true;
@@ -584,64 +752,89 @@ public sealed class AdvisorOverlay
         catch { }
     }
 
+    static bool PressedEdge(Key key, ref bool prev)
+    {
+        bool down = key != Key.None && Input.IsKeyPressed(key);
+        bool edge = down && !prev;
+        prev = down;
+        return edge;
+    }
+
     void PollHotkeys()
     {
-        bool f4 = Input.IsKeyPressed(Key.F4);
-        bool f5 = Input.IsKeyPressed(Key.F5);
-        bool f6 = Input.IsKeyPressed(Key.F6);
-        bool esc = Input.IsKeyPressed(Key.Escape);
-        bool f7 = Input.IsKeyPressed(Key.F7);
-        bool f8 = Input.IsKeyPressed(Key.F8);
-        bool f9 = Input.IsKeyPressed(Key.F9);
-        bool f10 = Input.IsKeyPressed(Key.F10);
-
-        if (f4 && !_prevF4)
-            OnCycleAutoMode();
-        if (f5 && !_prevF5)
-            OnAutoSingleStep();
-        if (f6 && !_prevF6)
-            OnSelectAutoMode(_autoPlayer.Mode == AutoPlayMode.CombatAuto ? AutoPlayMode.Idle : AutoPlayMode.CombatAuto);
-        if (esc && !_prevEsc && _autoPlayer.Mode != AutoPlayMode.Idle)
+        // While the settings panel is capturing a new hotkey, swallow all HUD hotkeys.
+        if (_settings != null && _settings.IsCapturingKey)
         {
-            _autoPlayer.Stop(E2Ev3Loc.T("已按 Esc 切回不接管", "Auto-play OFF (Esc)"));
-            RefreshButtonLabels();
+            _prevCycleAuto = _prevSingleStep = _prevCombatAuto = _prevEsc = true;
+            _prevHighlight = _prevHud = _prevThink = _prevRefresh = _prevSettings = true;
+            return;
         }
 
-        if (f7 && !_prevF7)
+        bool escDown = Input.IsKeyPressed(Key.Escape);
+        bool edgeEsc = escDown && !_prevEsc;
+        _prevEsc = escDown;
+        bool edgeCycle = PressedEdge(_kCycleAuto, ref _prevCycleAuto);
+        bool edgeStep = PressedEdge(_kSingleStep, ref _prevSingleStep);
+        bool edgeCombat = PressedEdge(_kCombatAuto, ref _prevCombatAuto);
+        bool edgeHighlight = PressedEdge(_kHighlight, ref _prevHighlight);
+        bool edgeHud = PressedEdge(_kHud, ref _prevHud);
+        bool edgeThink = PressedEdge(_kThink, ref _prevThink);
+        bool edgeRefresh = PressedEdge(_kRefresh, ref _prevRefresh);
+        bool edgeSettings = PressedEdge(_kSettings, ref _prevSettings);
+
+        if (edgeSettings)
+            OnToggleSettings();
+
+        if (edgeCycle)
+            OnCycleAutoMode();
+        if (edgeStep)
+            OnAutoSingleStep();
+        if (edgeCombat)
+            OnSelectAutoMode(_autoPlayer.Mode == AutoPlayMode.CombatAuto ? AutoPlayMode.Idle : AutoPlayMode.CombatAuto);
+        if (edgeEsc)
+        {
+            if (_settings != null && _settings.Visible)
+                _settings.Hide();
+            else if (_autoPlayer.Mode != AutoPlayMode.Idle)
+            {
+                _autoPlayer.Stop(E2Ev3Loc.T("已按 Esc 切回不接管", "Auto-play OFF (Esc)"));
+                RefreshButtonLabels();
+            }
+        }
+
+        if (edgeHighlight)
             OnToggleHighlight();
 
-        if (f8 && !_prevF8)
-        {
-            _visible = !_visible;
-            if (!_visible)
-            {
-                if (_panel != null && GodotObject.IsInstanceValid(_panel)) _panel.Visible = false;
-                _winChart.HideTooltip();
-                _highlighter.Clear();
-            }
-            else
-            {
-                _forceRefresh = true;
-                _lastPollMs = 0;
-            }
-        }
-        if (f9 && !_prevF9)
+        if (edgeHud)
+            SetHudVisible(!_visible);
+
+        if (edgeThink)
             OnToggleMcts();
 
-        if (f10 && !_prevF10)
+        if (edgeRefresh)
         {
             _forceRefresh = true;
             _lastPollMs = 0;
         }
+    }
 
-        _prevF4 = f4;
-        _prevF5 = f5;
-        _prevF6 = f6;
-        _prevEsc = esc;
-        _prevF7 = f7;
-        _prevF8 = f8;
-        _prevF9 = f9;
-        _prevF10 = f10;
+    void SetHudVisible(bool on)
+    {
+        _visible = on;
+        _cfg.HudVisible = on;
+        PersistConfig();
+        if (!on)
+        {
+            if (_panel != null && GodotObject.IsInstanceValid(_panel)) _panel.Visible = false;
+            _winChart.HideTooltip();
+            _highlighter.Clear();
+        }
+        else
+        {
+            _forceRefresh = true;
+            _lastPollMs = 0;
+        }
+        SyncSettingsUi();
     }
 
     static bool IsCombatPlayPhase(RunState s, Player me)
@@ -662,6 +855,7 @@ public sealed class AdvisorOverlay
     {
         var hc = new HashCode();
         hc.Add(E2Ev3Loc.CurrentLanguage);
+        hc.Add(E2Ev3Loc.EffectiveLanguage);
         hc.Add(mctsSims);
         hc.Add(expanded);
         hc.Add(isPlayPhase);
@@ -892,6 +1086,20 @@ public sealed class AdvisorOverlay
         double dt = _lastFrameMs == 0 ? 0.016 : Math.Clamp((nowMs - _lastFrameMs) / 1000.0, 0.0, 0.25);
         _lastFrameMs = nowMs;
 
+        // Tick the settings panel (debounced save, hotkey capture, resize fitting)
+        try { _settings?.Tick(nowMs); }
+        catch (Exception exSettings) { GD.Print($"[Sts2CombatAI] Settings tick exception: {exSettings.Message}"); }
+
+        // Pick up game-language changes (LocManager may only become ready after mod init)
+        string uiLang = E2Ev3Loc.EffectiveLanguage;
+        if (uiLang != _lastUiLang)
+        {
+            _lastUiLang = uiLang;
+            _settings?.RefreshFromConfig();
+            _forceRefresh = true;
+            _lastPollMs = 0;
+        }
+
         // Tick global auto-player every frame (Combat + ALL Macro screens + Continuous Loop menu restart!)
         try
         {
@@ -947,7 +1155,7 @@ public sealed class AdvisorOverlay
             _lastPollMs = 0;
         }
 
-        if (_lastPollMs != 0 && nowMs - _lastPollMs < 180) return;
+        if (_lastPollMs != 0 && nowMs - _lastPollMs < (ulong)Math.Clamp(_cfg.RefreshIntervalMs, 60, 1000)) return;
         _lastPollMs = nowMs;
 
         try
@@ -990,7 +1198,8 @@ public sealed class AdvisorOverlay
             }
 
             _panel.Visible = true;
-            _winChart.RootControl.Visible = true;
+            _winChart.RootControl.Visible = _cfg.WinChartVisible;
+            if (!_cfg.WinChartVisible) _winChart.HideTooltip();
             EnsureDefaultRightPosition();
             var me = E2Ev3ModAdvisor.GetLocalPlayer(s);
             if (me == null) return;
@@ -1056,7 +1265,7 @@ public sealed class AdvisorOverlay
             _statusLbl.Visible = false;
             int totalOpts = Math.Min(MaxRows, res.Options.Count);
             bool isRewardsScreen = topOverlay is MegaCrit.Sts2.Core.Nodes.Screens.NRewardsScreen;
-            int limit = (_expanded || isRewardsScreen) ? totalOpts : Math.Min(CompactMaxRows, totalOpts);
+            int limit = (_expanded || isRewardsScreen) ? totalOpts : Math.Min(Math.Clamp(_cfg.CompactMaxRows, 1, MaxRows), totalOpts);
 
             for (int i = 0; i < MaxRows; i++)
             {
@@ -1064,8 +1273,8 @@ public sealed class AdvisorOverlay
                 if (i < limit)
                 {
                     var o = res.Options[i];
-                    // In compact mode, hide low-probability (<2%) noise for non-primary rows (never hide on Rewards screen)
-                    if (!_expanded && !isRewardsScreen && i > 0 && o.Prob > 0f && o.Prob < CompactMinProb)
+                    // In compact mode, hide low-probability noise below the configured cutoff for non-primary rows (never hide on Rewards screen)
+                    if (!_expanded && !isRewardsScreen && i > 0 && o.Prob > 0f && o.Prob < _cfg.CompactMinProb)
                     {
                         row.Box.Visible = false;
                         continue;

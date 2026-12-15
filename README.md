@@ -59,9 +59,10 @@ python mod\deploy\deploy_mod.py `
 ```
 
 ### In-Game Controls
-- **`思考:开` / `思考:关` (Hotkey `F9`)**: Toggle MCTS v12.2 (`12w × 16→24 / Boss 24→48`, default ON) vs Pure Policy (`0-ply`).
-- **`F7`**: Toggle in-scene visual card/target/map highlights · **`F8`**: Show/hide HUD · **`F10`**: Force refresh.
+- **`思考:开` / `思考:关` (Hotkey `F9`)**: Cycle MCTS v12.2 tiers (`Off` / `Low` / `Medium` / `High`, default High) vs Pure Policy (`0-ply`).
+- **`F7`**: Toggle in-scene visual card/target/map highlights · **`F8`**: Show/hide HUD · **`F10`**: Force refresh · **`F11`**: Settings panel.
 - **Auto-Play Bar**: `不接管 (Off)` / `仅接管战斗 (Combat)` / `全局接管 (Global)` / `连打 (Loop)`.
+- **`F11` Settings Panel** (SpireAdvisor-style, runtime-built Godot UI, persisted to `ai_config.json` next to the DLL; deliberately avoids duplicating the HUD pills): UI language (`auto` / `zh` / `en`), display toggles (HUD / win chart / runner-up highlight + threshold), advice list & HUD (compact rows, noise cutoff, refresh interval, HUD scale, position reset), per-scene absolute auto-play speed in milliseconds (combat card, end turn, picks, rooms, proceed, map, loop menu, embark wait, game over) with ms presets, loop target (character & ascension) and rebindable hotkeys. Auto-play is never persisted as enabled. See [mod/README.md](mod/README.md) for the full option table.
 
 ---
 

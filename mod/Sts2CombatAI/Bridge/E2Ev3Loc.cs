@@ -19,8 +19,27 @@ public static class E2Ev3Loc
 
     public static string CurrentLanguage => LocManager.Instance?.Language ?? "";
 
-    public static bool IsZh =>
-        CurrentLanguage.StartsWith("zh", StringComparison.OrdinalIgnoreCase);
+    // UI language override from the settings panel ("" = follow game language, "zh" / "en" = forced).
+    // Only affects the mod's own zh/en strings; localized game names keep using the game language.
+    static string _langOverride = "";
+
+    public static string LanguageOverride => _langOverride;
+
+    public static void SetLanguageOverride(string? lang)
+    {
+        string v = (lang ?? "").Trim().ToLowerInvariant();
+        _langOverride = v is "zh" or "en" ? v : "";
+    }
+
+    public static bool IsZh => _langOverride switch
+    {
+        "zh" => true,
+        "en" => false,
+        _ => CurrentLanguage.StartsWith("zh", StringComparison.OrdinalIgnoreCase),
+    };
+
+    /// <summary>Effective UI language tag (used in HUD state fingerprints so language switches refresh immediately).</summary>
+    public static string EffectiveLanguage => IsZh ? "zh" : "en";
 
     public static string T(string zh, string en) => IsZh ? zh : en;
 

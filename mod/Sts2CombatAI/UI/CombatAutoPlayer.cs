@@ -48,6 +48,20 @@ public enum AutoPlayMode
     GlobalAuto = 3,
 }
 
+/// <summary>Action category used by the absolute-ms auto-play pacing (settings panel speed section).</summary>
+public enum DelayKind
+{
+    Combat = 0,     // play a card / use a potion
+    EndTurn = 1,    // end the turn
+    Select = 2,     // card / reward / relic / deck picks
+    Macro = 3,      // shop / event / rest / chest actions
+    Proceed = 4,    // proceed / continue / leave buttons
+    Map = 5,        // map node travel
+    Menu = 6,       // loop menu: mode / character / back
+    MenuStart = 7,  // auto new-run wait (Embark)
+    GameOver = 8,   // game over summary & continue
+}
+
 /// <summary>
 /// Full-run auto-executor (Combat + ALL Macro screens) built directly on top of E2Ev3ModAdvisor (Ironclad &amp; The Silent).
 /// Executes combat actions (cards, potions, end turn, in-combat selections) AND all macro decisions
@@ -182,6 +196,46 @@ public sealed class CombatAutoPlayer
     public string LoopCharEntry { get; private set; } = "SILENT";
     public int LoopAscension { get; private set; } = -1;
     public string StatusText { get; private set; } = "";
+
+    // --- Absolute auto-play action delays (ms), SpireAdvisor style; defaults match the upstream timings ---
+    public int DelayCombatCardMs { get; set; } = 300;      // play a card / use a potion
+    public int DelayCombatEndTurnMs { get; set; } = 900;   // end the turn
+    public int DelayCardSelectMs { get; set; } = 350;      // card / reward / relic / deck picks
+    public int DelayMacroMs { get; set; } = 550;           // shop / event / rest / chest actions
+    public int DelayProceedMs { get; set; } = 650;         // proceed / continue / leave buttons
+    public int DelayMapMs { get; set; } = 1050;            // map node travel
+    public int DelayMenuMs { get; set; } = 700;            // loop menu: mode / character / back
+    public int DelayMenuStartMs { get; set; } = 2200;      // auto new-run wait (Embark)
+    public int DelayGameOverMs { get; set; } = 1200;       // game over summary & continue
+
+    /// <summary>Configured delay for an action category, in seconds.</summary>
+    public double KindSeconds(DelayKind kind) => Math.Max(0, kind switch
+    {
+        DelayKind.EndTurn => DelayCombatEndTurnMs,
+        DelayKind.Select => DelayCardSelectMs,
+        DelayKind.Macro => DelayMacroMs,
+        DelayKind.Proceed => DelayProceedMs,
+        DelayKind.Map => DelayMapMs,
+        DelayKind.Menu => DelayMenuMs,
+        DelayKind.MenuStart => DelayMenuStartMs,
+        DelayKind.GameOver => DelayGameOverMs,
+        _ => DelayCombatCardMs,
+    }) / 1000.0;
+
+    /// <summary>"AUTO" = follow the current run's character; otherwise an explicit character Id from the settings panel.</summary>
+    public string LoopCharacterPreference { get; set; } = "AUTO";
+
+    /// <summary>-1 = follow the current run's ascension; 0..10 = explicit ascension from the settings panel.</summary>
+    public int LoopAscensionPreference { get; set; } = -1;
+
+    /// <summary>Reflects explicit settings-panel loop choices so the HUD loop summary shows the real target.</summary>
+    public void SyncLoopTargetPreferences()
+    {
+        if (!IsAutoLoopCharacter())
+            LoopCharEntry = LoopCharacterPreference.Trim().ToUpperInvariant();
+        if (LoopAscensionPreference >= 0)
+            LoopAscension = LoopAscensionPreference;
+    }
 
     double _cooldown;
     int _consecutiveFailures;
@@ -320,10 +374,13 @@ public sealed class CombatAutoPlayer
     public bool Update(double delta, RunState s, Player me, Control? topOverlay, NPlayerHand? hand, int mctsSims)
     {
         // Remember active run's character & ascension so ContinuousLoop restarts the exact same character & A-level
+        // (unless the settings panel pinned an explicit loop character / ascension).
         string curChar = me.Character?.Id.Entry ?? "";
         if (!string.IsNullOrEmpty(curChar))
-            LoopCharEntry = curChar.ToUpperInvariant();
-        if (s.AscensionLevel >= 0)
+            LoopCharEntry = IsAutoLoopCharacter() ? curChar.ToUpperInvariant() : LoopCharacterPreference.Trim().ToUpperInvariant();
+        if (LoopAscensionPreference >= 0)
+            LoopAscension = LoopAscensionPreference;
+        else if (s.AscensionLevel >= 0)
             LoopAscension = s.AscensionLevel;
 
         if (Mode == AutoPlayMode.Idle) return false;
@@ -496,7 +553,7 @@ public sealed class CombatAutoPlayer
                     if (Mode == AutoPlayMode.SingleStep)
                         Mode = AutoPlayMode.Idle;
 
-                    _cooldown = endedTurn ? 0.90 : 0.30;
+                    _cooldown = KindSeconds(endedTurn ? DelayKind.EndTurn : DelayKind.Combat);
                     return true;
                 }
             }
@@ -589,7 +646,7 @@ public sealed class CombatAutoPlayer
             if (MHandConfirm != null && FHandConfirmBtn?.GetValue(hand) is NButton cBtn && cBtn.IsEnabled)
             {
                 MHandConfirm.Invoke(hand, new object[] { cBtn });
-                FinishStep(E2Ev3Loc.T("确认提交", "Confirm"), 0.30);
+                FinishStep(E2Ev3Loc.T("确认提交", "Confirm"), DelayKind.Select);
                 return true;
             }
             _cooldown = 0.15;
@@ -606,7 +663,7 @@ public sealed class CombatAutoPlayer
                 if (MHandConfirm != null && FHandConfirmBtn?.GetValue(hand) is NButton btn && btn.IsEnabled)
                 {
                     MHandConfirm.Invoke(hand, new object[] { btn });
-                    FinishStep(opt.Label, 0.30);
+                    FinishStep(opt.Label, DelayKind.Select);
                     return true;
                 }
             }
@@ -616,7 +673,7 @@ public sealed class CombatAutoPlayer
                 if (holder != null)
                 {
                     MHandHolderPressed.Invoke(hand, new object[] { holder });
-                    FinishStep(opt.Label, 0.28);
+                    FinishStep(opt.Label, DelayKind.Select);
                     return true;
                 }
             }
@@ -639,7 +696,7 @@ public sealed class CombatAutoPlayer
                 MPileComplete != null)
             {
                 MPileComplete.Invoke(pileCheck, null);
-                FinishStep(E2Ev3Loc.T("确认牌堆选择", "Confirm Pile"), 0.32);
+                FinishStep(E2Ev3Loc.T("确认牌堆选择", "Confirm Pile"), DelayKind.Select);
                 return true;
             }
         }
@@ -650,7 +707,7 @@ public sealed class CombatAutoPlayer
                 MSimpleComplete != null)
             {
                 MSimpleComplete.Invoke(simpleCheck, null);
-                FinishStep(E2Ev3Loc.T("确认选牌", "Confirm"), 0.32);
+                FinishStep(E2Ev3Loc.T("确认选牌", "Confirm"), DelayKind.Select);
                 return true;
             }
         }
@@ -685,7 +742,7 @@ public sealed class CombatAutoPlayer
         if (topOverlay is NCrystalSphereScreen csCheck && E2Ev3ModAdvisor.IsCrystalSphereFinished(csCheck))
         {
             if (NMapScreen.Instance?.IsOpen != true &&
-                TryClickButton(FCrystalProceed?.GetValue(csCheck) as NClickableControl, E2Ev3Loc.T("离开水晶球", "Leave Crystal Sphere"), 0.60))
+                TryClickButton(FCrystalProceed?.GetValue(csCheck) as NClickableControl, E2Ev3Loc.T("离开水晶球", "Leave Crystal Sphere"), DelayKind.Proceed))
                 return true;
         }
 
@@ -721,7 +778,7 @@ public sealed class CombatAutoPlayer
                         if (holder != null)
                         {
                             MCardRewSelectCard.Invoke(rewCardScr, new object[] { holder });
-                            FinishStep(opt.Label, 0.45);
+                            FinishStep(opt.Label, DelayKind.Select);
                             return true;
                         }
                         if (!topWantsAlt) break; // Never fall through to Skip while card holders are still animating in!
@@ -740,7 +797,7 @@ public sealed class CombatAutoPlayer
                             if (opt.IsReroll && isRerollBtn) { picked = ab; break; }
                             if (!opt.IsReroll && !isRerollBtn) { picked = ab; break; }
                         }
-                        if (TryClickButton(picked, opt.Label, 0.45))
+                        if (TryClickButton(picked, opt.Label, DelayKind.Select))
                             return true;
                     }
                 }
@@ -774,7 +831,7 @@ public sealed class CombatAutoPlayer
                 {
                     if (opt.IsSkipOrDone)
                     {
-                        if (TryClickButton(FBundleSkip?.GetValue(bundleScr) as NClickableControl, opt.Label, 0.45))
+                        if (TryClickButton(FBundleSkip?.GetValue(bundleScr) as NClickableControl, opt.Label, DelayKind.Select))
                             return true;
                     }
                     else if (opt.BundleIndex >= 0 && MBundleClicked != null)
@@ -785,7 +842,7 @@ public sealed class CombatAutoPlayer
                         if (opt.BundleIndex < bundles.Count)
                         {
                             MBundleClicked.Invoke(bundleScr, new object[] { bundles[opt.BundleIndex] });
-                            FinishStep(opt.Label, 0.38);
+                            FinishStep(opt.Label, DelayKind.Select);
                             return true;
                         }
                     }
@@ -844,19 +901,19 @@ public sealed class CombatAutoPlayer
                     }
                     else if (opt.IsSkipOrDone && opt.Reward == null)
                     {
-                        if (TryClickButton(FRewProceed?.GetValue(rewScr) as NClickableControl, opt.Label, 0.48))
+                        if (TryClickButton(FRewProceed?.GetValue(rewScr) as NClickableControl, opt.Label, DelayKind.Proceed))
                             return true;
                     }
                     else if (opt.Reward != null && !opt.IsSkipOrDone)
                     {
                         var match = rBtns.FirstOrDefault(b => b.IsVisibleInTree() && b.IsEnabled && !skippedSet.Contains(b) && ReferenceEquals(b.Reward, opt.Reward))
                             ?? rBtns.FirstOrDefault(b => b.IsVisibleInTree() && b.IsEnabled && !skippedSet.Contains(b) && b.Reward?.GetType() == opt.Reward.GetType());
-                        if (TryClickButton(match, opt.Label, 0.45))
+                        if (TryClickButton(match, opt.Label, DelayKind.Select))
                             return true;
                     }
                 }
                 // All remaining rewards are recommended to skip -> click Proceed
-                if (TryClickButton(FRewProceed?.GetValue(rewScr) as NClickableControl, E2Ev3Loc.T("跳过剩余奖励", "Proceed Rewards"), 0.48))
+                if (TryClickButton(FRewProceed?.GetValue(rewScr) as NClickableControl, E2Ev3Loc.T("跳过剩余奖励", "Proceed Rewards"), DelayKind.Proceed))
                     return true;
                 LogWaitDiag($"NRewardsScreen unable to click (btns={rBtns.Count}, top={res.Options[0].Label})");
                 _cooldown = 0.30;
@@ -871,7 +928,7 @@ public sealed class CombatAutoPlayer
                 {
                     if (opt.IsSkipOrDone)
                     {
-                        if (TryClickButton(FChooseRelicSkip?.GetValue(relScr) as NClickableControl, opt.Label, 0.45))
+                        if (TryClickButton(FChooseRelicSkip?.GetValue(relScr) as NClickableControl, opt.Label, DelayKind.Select))
                             return true;
                     }
                     else if (opt.Relic != null && MChooseRelicSelect != null)
@@ -882,7 +939,7 @@ public sealed class CombatAutoPlayer
                         if (holder != null)
                         {
                             MChooseRelicSelect.Invoke(relScr, new object[] { holder });
-                            FinishStep(opt.Label, 0.45);
+                            FinishStep(opt.Label, DelayKind.Select);
                             return true;
                         }
                     }
@@ -899,7 +956,7 @@ public sealed class CombatAutoPlayer
                 {
                     if (opt.IsSkipOrDone)
                     {
-                        if (TryClickButton(FCrystalProceed?.GetValue(csScr) as NClickableControl, opt.Label, 0.60))
+                        if (TryClickButton(FCrystalProceed?.GetValue(csScr) as NClickableControl, opt.Label, DelayKind.Proceed))
                             return true;
                     }
                     else if (!csFinished && opt.GridX >= 0 && opt.GridY >= 0)
@@ -907,7 +964,7 @@ public sealed class CombatAutoPlayer
                         Node cellRoot = (FCrystalCells?.GetValue(csScr) as Node) ?? csScr;
                         var cell = FindDescendant<NCrystalSphereCell>(cellRoot, c =>
                             c.IsVisibleInTree() && c.Entity != null && c.Entity.X == opt.GridX && c.Entity.Y == opt.GridY);
-                        if (TryClickButton(cell, opt.Label, 0.55))
+                        if (TryClickButton(cell, opt.Label, DelayKind.Select))
                             return true;
                     }
                 }
@@ -947,7 +1004,7 @@ public sealed class CombatAutoPlayer
                         mpNode.IsVisibleInTree() && mpNode.State == MapPointState.Travelable && mpNode.IsEnabled)
                     {
                         mpNode.ForceClick();
-                        FinishStep(opt.Label, 1.05);
+                        FinishStep(opt.Label, DelayKind.Map);
                         return true;
                     }
                 }
@@ -971,10 +1028,10 @@ public sealed class CombatAutoPlayer
             {
                 if (invOpen && inv != null)
                 {
-                    if (TryClickButton(FInvBackBtn?.GetValue(inv) as NClickableControl, E2Ev3Loc.T("关闭货架", "Close Shop"), 0.45))
+                    if (TryClickButton(FInvBackBtn?.GetValue(inv) as NClickableControl, E2Ev3Loc.T("关闭货架", "Close Shop"), DelayKind.Macro))
                         return true;
                 }
-                else if (TryClickButton(shopRoom.ProceedButton, topShopOpt.Label, 0.55))
+                else if (TryClickButton(shopRoom.ProceedButton, topShopOpt.Label, DelayKind.Proceed))
                     return true;
                 _cooldown = 0.25;
                 return false;
@@ -996,7 +1053,7 @@ public sealed class CombatAutoPlayer
                 {
                     if (!invOpen)
                     {
-                        if (TryClickButton(shopRoom.MerchantButton, E2Ev3Loc.T("打开商店", "Open Shop"), 0.55))
+                        if (TryClickButton(shopRoom.MerchantButton, E2Ev3Loc.T("打开商店", "Open Shop"), DelayKind.Macro))
                             return true;
                         break; // MerchantButton still animating in -> wait next tick!
                     }
@@ -1008,7 +1065,7 @@ public sealed class CombatAutoPlayer
                         if (slot != null)
                         {
                             MMerchantSlotSelected.Invoke(slot, null);
-                            FinishStep(opt.Label, 0.48);
+                            FinishStep(opt.Label, DelayKind.Macro);
                             return true;
                         }
                     }
@@ -1031,10 +1088,10 @@ public sealed class CombatAutoPlayer
             {
                 if (invOpen && inv != null)
                 {
-                    if (TryClickButton(FInvBackBtn?.GetValue(inv) as NClickableControl, E2Ev3Loc.T("关闭假商店", "Close Fake Shop"), 0.45))
+                    if (TryClickButton(FInvBackBtn?.GetValue(inv) as NClickableControl, E2Ev3Loc.T("关闭假商店", "Close Fake Shop"), DelayKind.Macro))
                         return true;
                 }
-                else if (TryClickButton(FFakeMerchProceed?.GetValue(fmRoom) as NClickableControl, topFakeOpt.Label, 0.55))
+                else if (TryClickButton(FFakeMerchProceed?.GetValue(fmRoom) as NClickableControl, topFakeOpt.Label, DelayKind.Proceed))
                     return true;
                 _cooldown = 0.25;
                 return false;
@@ -1052,7 +1109,7 @@ public sealed class CombatAutoPlayer
                 {
                     if (!invOpen)
                     {
-                        if (TryClickButton(fmRoom.MerchantButton, E2Ev3Loc.T("打开假商店", "Open Fake Shop"), 0.55))
+                        if (TryClickButton(fmRoom.MerchantButton, E2Ev3Loc.T("打开假商店", "Open Fake Shop"), DelayKind.Macro))
                             return true;
                         break;
                     }
@@ -1064,7 +1121,7 @@ public sealed class CombatAutoPlayer
                         if (slot != null)
                         {
                             MMerchantSlotSelected.Invoke(slot, null);
-                            FinishStep(opt.Label, 0.48);
+                            FinishStep(opt.Label, DelayKind.Macro);
                             return true;
                         }
                     }
@@ -1082,7 +1139,7 @@ public sealed class CombatAutoPlayer
             bool topWantsLeave = topRestOpt.EnvActId == 124 || topRestOpt.IsSkipOrDone;
             if (topWantsLeave)
             {
-                if (TryClickButton(restRoom.ProceedButton, topRestOpt.Label, 0.55))
+                if (TryClickButton(restRoom.ProceedButton, topRestOpt.Label, DelayKind.Proceed))
                     return true;
                 _cooldown = 0.25;
                 return false;
@@ -1097,7 +1154,7 @@ public sealed class CombatAutoPlayer
                     var btn = FindDescendant<NRestSiteButton>(restRoom, b =>
                         b.IsVisibleInTree() && b.IsEnabled &&
                         (ReferenceEquals(b.Option, opt.RestOption) || b.Option?.GetType() == opt.RestOption.GetType()));
-                    if (TryClickButton(btn, opt.Label, 0.55))
+                    if (TryClickButton(btn, opt.Label, DelayKind.Macro))
                         return true;
                 }
             }
@@ -1127,7 +1184,7 @@ public sealed class CombatAutoPlayer
                 FAncientDialogueHitbox?.GetValue(ancLayout) is NClickableControl dlgBox &&
                 GodotObject.IsInstanceValid(dlgBox) && dlgBox.IsVisibleInTree() && dlgBox.IsEnabled)
             {
-                if (TryClickButton(dlgBox, E2Ev3Loc.T("继续先古对话", "Advance Ancient Dialogue"), 0.45))
+                if (TryClickButton(dlgBox, E2Ev3Loc.T("继续先古对话", "Advance Ancient Dialogue"), DelayKind.Macro))
                     return true;
             }
 
@@ -1146,7 +1203,7 @@ public sealed class CombatAutoPlayer
                     matched = btns.FirstOrDefault(b => PEventBtnIndex?.GetValue(b) is int bi && bi == idx)
                         ?? (idx >= 0 && idx < btns.Count ? btns[idx] : null);
                 }
-                if (TryClickButton(matched, opt.Label, 0.55))
+                if (TryClickButton(matched, opt.Label, DelayKind.Macro))
                     return true;
             }
             _cooldown = 0.30;
@@ -1185,13 +1242,13 @@ public sealed class CombatAutoPlayer
                             // If ForceClick's Released signal wasn't enough to trigger OnChestButtonReleased, invoke directly
                             if (chestBtn.IsEnabled && MTreasureChestReleased != null)
                                 MTreasureChestReleased.Invoke(trRoom, new object[] { chestBtn });
-                            FinishStep(opt.Label, 0.85);
+                            FinishStep(opt.Label, DelayKind.Macro);
                             return true;
                         }
                     }
                     else if (opt.IsSkipOrDone)
                     {
-                        if (TryClickButton(trRoom.ProceedButton, opt.Label, 0.65))
+                        if (TryClickButton(trRoom.ProceedButton, opt.Label, DelayKind.Proceed))
                             return true;
                     }
                     else if (opt.Relic != null)
@@ -1200,12 +1257,12 @@ public sealed class CombatAutoPlayer
                         var holder = relCol?.HoldersInUse?.FirstOrDefault(h =>
                             GodotObject.IsInstanceValid(h) && h.IsVisibleInTree() && h.IsEnabled &&
                             (ReferenceEquals(h.Relic?.Model, opt.Relic) || h.Relic?.Model?.Id.Entry == opt.Relic.Id.Entry));
-                        if (TryClickButton(holder, opt.Label, 0.65))
+                        if (TryClickButton(holder, opt.Label, DelayKind.Select))
                             return true;
                     }
                 }
                 // Fallback: if chest is already opened and Proceed is enabled, leave Treasure Room
-                if (TryClickButton(trRoom.ProceedButton, E2Ev3Loc.T("离开宝箱房", "Leave Treasure Room"), 0.65))
+                if (TryClickButton(trRoom.ProceedButton, E2Ev3Loc.T("离开宝箱房", "Leave Treasure Room"), DelayKind.Proceed))
                     return true;
                 LogWaitDiag($"TreasureRoom waiting (top={res.Options[0].Label}, procEn={trRoom.ProceedButton?.IsEnabled})");
             }
@@ -1216,7 +1273,7 @@ public sealed class CombatAutoPlayer
         // H. Finished Combat Room (Proceed button visible after Rewards screen closes)
         if (s.CurrentRoom is CombatRoom && CombatManager.Instance?.IsInProgress != true)
         {
-            if (TryClickButton(NCombatRoom.Instance?.ProceedButton, E2Ev3Loc.T("继续 / 打开地图", "Proceed / Open Map"), 0.65))
+            if (TryClickButton(NCombatRoom.Instance?.ProceedButton, E2Ev3Loc.T("继续 / 打开地图", "Proceed / Open Map"), DelayKind.Proceed))
                 return true;
         }
 
@@ -1246,7 +1303,7 @@ public sealed class CombatAutoPlayer
             StatusText = FormatLoopStatus(won
                 ? E2Ev3Loc.T("本局胜利! 准备自动重开...", "Victory! Restarting...")
                 : E2Ev3Loc.T("本局结束，准备自动重开...", "Run over, restarting..."));
-            _cooldown = 1.20;
+            _cooldown = KindSeconds(DelayKind.GameOver);
             return true;
         }
 
@@ -1257,11 +1314,11 @@ public sealed class CombatAutoPlayer
         }
 
         // Step 1: Click Continue button (transitions from death/victory banner to score summary)
-        if (TryClickButton(FGameOverContinue?.GetValue(goScr) as NClickableControl, E2Ev3Loc.T("结算继续", "GameOver Continue"), 1.0))
+        if (TryClickButton(FGameOverContinue?.GetValue(goScr) as NClickableControl, E2Ev3Loc.T("结算继续", "GameOver Continue"), DelayKind.GameOver))
             return true;
 
         // Step 2: Click Return to Main Menu button
-        if (TryClickButton(FGameOverMainMenu?.GetValue(goScr) as NClickableControl, E2Ev3Loc.T("返回主菜单重开", "Return to Main Menu"), 1.5))
+        if (TryClickButton(FGameOverMainMenu?.GetValue(goScr) as NClickableControl, E2Ev3Loc.T("返回主菜单重开", "Return to Main Menu"), DelayKind.GameOver))
             return true;
 
         _cooldown = 0.35;
@@ -1272,6 +1329,10 @@ public sealed class CombatAutoPlayer
     /// Called every frame from AdvisorOverlay.OnProcessFrame when NOT inside an active run and ContinuousLoop is ON.
     /// Drives Timeline (if unlocked) -> MainMenu -> Singleplayer -> Standard -> Character Select (Silent/last char + same Ascension) -> Embark!
     /// </summary>
+    bool IsAutoLoopCharacter() =>
+        string.IsNullOrWhiteSpace(LoopCharacterPreference) ||
+        string.Equals(LoopCharacterPreference.Trim(), "AUTO", StringComparison.OrdinalIgnoreCase);
+
     public bool UpdateMenuLoop(double delta)
     {
         if (!ContinuousLoop || Mode != AutoPlayMode.GlobalAuto)
@@ -1286,7 +1347,7 @@ public sealed class CombatAutoPlayer
         // Handle post-run Timeline unlock screen if STS2 opened it automatically
         if (NTimelineScreen.Instance is { } tl && GodotObject.IsInstanceValid(tl) && tl.IsVisibleInTree())
         {
-            if (TryClickButton(FTimelineBack?.GetValue(tl) as NClickableControl, E2Ev3Loc.T("跳过时间线返回主菜单", "Leave Timeline"), 1.0))
+            if (TryClickButton(FTimelineBack?.GetValue(tl) as NClickableControl, E2Ev3Loc.T("跳过时间线返回主菜单", "Leave Timeline"), DelayKind.Menu))
                 return true;
             _cooldown = 0.35;
             return false;
@@ -1305,14 +1366,14 @@ public sealed class CombatAutoPlayer
         if (topSub == null)
         {
             mm.OpenSingleplayerSubmenu();
-            FinishStep(E2Ev3Loc.T("进入单人模式", "Open Singleplayer"), 0.70);
+            FinishStep(E2Ev3Loc.T("进入单人模式", "Open Singleplayer"), DelayKind.Menu);
             return true;
         }
 
         // 2. Timeline submenu inside Main Menu -> Back
         if (topSub is NTimelineScreen tlSub)
         {
-            if (TryClickButton(FTimelineBack?.GetValue(tlSub) as NClickableControl, E2Ev3Loc.T("退出时间线", "Back from Timeline"), 0.85))
+            if (TryClickButton(FTimelineBack?.GetValue(tlSub) as NClickableControl, E2Ev3Loc.T("退出时间线", "Back from Timeline"), DelayKind.Menu))
                 return true;
             _cooldown = 0.35;
             return false;
@@ -1321,7 +1382,7 @@ public sealed class CombatAutoPlayer
         // 3. Singleplayer submenu -> click Standard mode
         if (topSub is NSingleplayerSubmenu spMenu)
         {
-            if (TryClickButton(FSingleplayerStdBtn?.GetValue(spMenu) as NClickableControl, E2Ev3Loc.T("选择标准模式", "Open Standard Run"), 0.75))
+            if (TryClickButton(FSingleplayerStdBtn?.GetValue(spMenu) as NClickableControl, E2Ev3Loc.T("选择标准模式", "Open Standard Run"), DelayKind.Menu))
                 return true;
             _cooldown = 0.35;
             return false;
@@ -1333,7 +1394,9 @@ public sealed class CombatAutoPlayer
             Node btnRoot = (FCharBtnContainer?.GetValue(charScr) as Node) ?? charScr;
             var charBtns = new List<NCharacterSelectButton>();
             CollectDescendants(btnRoot, charBtns);
-            string targetChar = string.IsNullOrEmpty(LoopCharEntry) ? "SILENT" : LoopCharEntry;
+            string targetChar = IsAutoLoopCharacter()
+                ? (string.IsNullOrEmpty(LoopCharEntry) ? "SILENT" : LoopCharEntry)
+                : LoopCharacterPreference.Trim().ToUpperInvariant();
             var targetBtn = charBtns.FirstOrDefault(b =>
                 GodotObject.IsInstanceValid(b) && !b.IsLocked &&
                 string.Equals(b.Character?.Id.Entry, targetChar, StringComparison.OrdinalIgnoreCase))
@@ -1344,19 +1407,20 @@ public sealed class CombatAutoPlayer
             if (targetBtn != null && !targetBtn.IsSelected && targetBtn.IsEnabled)
             {
                 targetBtn.ForceClick();
-                FinishStep(E2Ev3Loc.T($"选择角色: {targetChar}", $"Select {targetChar}"), 0.50);
+                FinishStep(E2Ev3Loc.T($"选择角色: {targetChar}", $"Select {targetChar}"), DelayKind.Menu);
                 return true;
             }
 
-            if (LoopAscension >= 0 && FCharAscPanel?.GetValue(charScr) is NAscensionPanel ascPanel &&
-                GodotObject.IsInstanceValid(ascPanel) && ascPanel.Ascension != LoopAscension)
+            int targetAsc = LoopAscensionPreference >= 0 ? LoopAscensionPreference : LoopAscension;
+            if (targetAsc >= 0 && FCharAscPanel?.GetValue(charScr) is NAscensionPanel ascPanel &&
+                GodotObject.IsInstanceValid(ascPanel) && ascPanel.Ascension != targetAsc)
             {
-                ascPanel.SetAscensionLevel(LoopAscension);
-                FinishStep(E2Ev3Loc.T($"设置进阶: A{LoopAscension}", $"Set Ascension A{LoopAscension}"), 0.45);
+                ascPanel.SetAscensionLevel(targetAsc);
+                FinishStep(E2Ev3Loc.T($"设置进阶: A{targetAsc}", $"Set Ascension A{targetAsc}"), DelayKind.Menu);
                 return true;
             }
 
-            if (TryClickButton(FCharEmbarkBtn?.GetValue(charScr) as NClickableControl, E2Ev3Loc.T("自动出发新对局!", "Embark New Run!"), 2.20))
+            if (TryClickButton(FCharEmbarkBtn?.GetValue(charScr) as NClickableControl, E2Ev3Loc.T("自动出发新对局!", "Embark New Run!"), DelayKind.MenuStart))
                 return true;
 
             _cooldown = 0.35;
@@ -1389,42 +1453,42 @@ public sealed class CombatAutoPlayer
     {
         if (topOverlay is NChooseABundleSelectionScreen bScr && FBundleSelected?.GetValue(bScr) != null)
         {
-            if (TryClickButton(FBundlePreviewConfirm?.GetValue(bScr) as NClickableControl, E2Ev3Loc.T("确认卡包", "Confirm Bundle"), 0.45))
+            if (TryClickButton(FBundlePreviewConfirm?.GetValue(bScr) as NClickableControl, E2Ev3Loc.T("确认卡包", "Confirm Bundle"), DelayKind.Select))
                 return true;
         }
         else if (topOverlay is NDeckUpgradeSelectScreen du)
         {
             int sel = CountSelected(FDeckUpgSelected?.GetValue(du));
             if (sel > 0 && IsContainerVisible(FDeckUpgSingleCont?.GetValue(du)) &&
-                TryClickButton(FDeckUpgSingleConfirm?.GetValue(du) as NClickableControl, E2Ev3Loc.T("确认升级", "Confirm Upgrade"), 0.45)) return true;
+                TryClickButton(FDeckUpgSingleConfirm?.GetValue(du) as NClickableControl, E2Ev3Loc.T("确认升级", "Confirm Upgrade"), DelayKind.Select)) return true;
             if (sel > 0 && IsContainerVisible(FDeckUpgMultiCont?.GetValue(du)) &&
-                TryClickButton(FDeckUpgMultiConfirm?.GetValue(du) as NClickableControl, E2Ev3Loc.T("确认升级", "Confirm Upgrade"), 0.45)) return true;
+                TryClickButton(FDeckUpgMultiConfirm?.GetValue(du) as NClickableControl, E2Ev3Loc.T("确认升级", "Confirm Upgrade"), DelayKind.Select)) return true;
         }
         else if (topOverlay is NDeckTransformSelectScreen dt)
         {
             var selObj = FDeckTrSelected?.GetValue(dt);
             if (CountSelected(selObj) > 0 && IsContainerVisible(FDeckTrPreviewCont?.GetValue(dt)) &&
-                TryClickButton(FDeckTrPreviewConfirm?.GetValue(dt) as NClickableControl, E2Ev3Loc.T("确认变化", "Confirm Transform"), 0.45)) return true;
+                TryClickButton(FDeckTrPreviewConfirm?.GetValue(dt) as NClickableControl, E2Ev3Loc.T("确认变化", "Confirm Transform"), DelayKind.Select)) return true;
             if (HasSelectedEnough(selObj, FDeckTrPrefs?.GetValue(dt)) &&
-                TryClickButton(FDeckTrConfirm?.GetValue(dt) as NClickableControl, E2Ev3Loc.T("确认变化", "Confirm Transform"), 0.45)) return true;
+                TryClickButton(FDeckTrConfirm?.GetValue(dt) as NClickableControl, E2Ev3Loc.T("确认变化", "Confirm Transform"), DelayKind.Select)) return true;
         }
         else if (topOverlay is NDeckEnchantSelectScreen de)
         {
             var selObj = FDeckEnchSelected?.GetValue(de);
             if (CountSelected(selObj) > 0 && IsContainerVisible(FDeckEnchSingleCont?.GetValue(de)) &&
-                TryClickButton(FDeckEnchSingleConfirm?.GetValue(de) as NClickableControl, E2Ev3Loc.T("确认附魔", "Confirm Enchant"), 0.45)) return true;
+                TryClickButton(FDeckEnchSingleConfirm?.GetValue(de) as NClickableControl, E2Ev3Loc.T("确认附魔", "Confirm Enchant"), DelayKind.Select)) return true;
             if (CountSelected(selObj) > 0 && IsContainerVisible(FDeckEnchMultiCont?.GetValue(de)) &&
-                TryClickButton(FDeckEnchMultiConfirm?.GetValue(de) as NClickableControl, E2Ev3Loc.T("确认附魔", "Confirm Enchant"), 0.45)) return true;
+                TryClickButton(FDeckEnchMultiConfirm?.GetValue(de) as NClickableControl, E2Ev3Loc.T("确认附魔", "Confirm Enchant"), DelayKind.Select)) return true;
             if (HasSelectedEnough(selObj, FDeckEnchPrefs?.GetValue(de)) &&
-                TryClickButton(FDeckEnchConfirm?.GetValue(de) as NClickableControl, E2Ev3Loc.T("确认附魔", "Confirm Enchant"), 0.45)) return true;
+                TryClickButton(FDeckEnchConfirm?.GetValue(de) as NClickableControl, E2Ev3Loc.T("确认附魔", "Confirm Enchant"), DelayKind.Select)) return true;
         }
         else if (topOverlay is NDeckCardSelectScreen dc)
         {
             var selObj = FDeckSelected?.GetValue(dc);
             if (CountSelected(selObj) > 0 && IsContainerVisible(FDeckPreviewCont?.GetValue(dc)) &&
-                TryClickButton(FDeckPreviewConfirm?.GetValue(dc) as NClickableControl, E2Ev3Loc.T("确认选择", "Confirm"), 0.45)) return true;
+                TryClickButton(FDeckPreviewConfirm?.GetValue(dc) as NClickableControl, E2Ev3Loc.T("确认选择", "Confirm"), DelayKind.Select)) return true;
             if (HasSelectedEnough(selObj, FDeckPrefs?.GetValue(dc)) &&
-                TryClickButton(FDeckConfirm?.GetValue(dc) as NClickableControl, E2Ev3Loc.T("确认选择", "Confirm"), 0.45)) return true;
+                TryClickButton(FDeckConfirm?.GetValue(dc) as NClickableControl, E2Ev3Loc.T("确认选择", "Confirm"), DelayKind.Select)) return true;
         }
         return false;
     }
@@ -1438,7 +1502,7 @@ public sealed class CombatAutoPlayer
                 if (MChooseSkip != null && FChooseSkipBtn?.GetValue(choose) is NButton skipBtn && skipBtn.IsEnabled)
                 {
                     MChooseSkip.Invoke(choose, new object[] { skipBtn });
-                    FinishStep(opt.Label, 0.35);
+                    FinishStep(opt.Label, DelayKind.Select);
                     return true;
                 }
             }
@@ -1449,7 +1513,7 @@ public sealed class CombatAutoPlayer
                     if (child is NCardHolder holder && ReferenceEquals(holder.CardModel, opt.Card))
                     {
                         MChooseSelectHolder.Invoke(choose, new object[] { holder });
-                        FinishStep(opt.Label, 0.35);
+                        FinishStep(opt.Label, DelayKind.Select);
                         return true;
                     }
                 }
@@ -1460,13 +1524,13 @@ public sealed class CombatAutoPlayer
             if (opt.IsSkipOrDone && MPileComplete != null)
             {
                 MPileComplete.Invoke(pileScr, null);
-                FinishStep(opt.Label, 0.35);
+                FinishStep(opt.Label, DelayKind.Select);
                 return true;
             }
             if (opt.Card != null && MPileCardClicked != null)
             {
                 MPileCardClicked.Invoke(pileScr, new object[] { opt.Card });
-                FinishStep(opt.Label, 0.30);
+                FinishStep(opt.Label, DelayKind.Select);
                 return true;
             }
         }
@@ -1475,13 +1539,13 @@ public sealed class CombatAutoPlayer
             if (opt.IsSkipOrDone && MSimpleComplete != null)
             {
                 MSimpleComplete.Invoke(simpleScr, null);
-                FinishStep(opt.Label, 0.35);
+                FinishStep(opt.Label, DelayKind.Select);
                 return true;
             }
             if (opt.Card != null && MSimpleCardClicked != null)
             {
                 MSimpleCardClicked.Invoke(simpleScr, new object[] { opt.Card });
-                FinishStep(opt.Label, 0.30);
+                FinishStep(opt.Label, DelayKind.Select);
                 return true;
             }
         }
@@ -1506,7 +1570,7 @@ public sealed class CombatAutoPlayer
                 NDeckUpgradeSelectScreen du => FDeckUpgClose?.GetValue(du) as NClickableControl,
                 _ => null,
             };
-            return TryClickButton(btn, opt.Label, 0.45);
+            return TryClickButton(btn, opt.Label, DelayKind.Select);
         }
 
         if (opt.Card == null) return false;
@@ -1521,7 +1585,7 @@ public sealed class CombatAutoPlayer
         };
         if (clickMethod == null) return false;
         clickMethod.Invoke(topOverlay, new object[] { opt.Card });
-        FinishStep(opt.Label, 0.35);
+        FinishStep(opt.Label, DelayKind.Select);
         return true;
     }
 
@@ -1542,7 +1606,7 @@ public sealed class CombatAutoPlayer
             else return false;
         }
         pot.EnqueueManualUse(tgt);
-        FinishStep(label, 0.45);
+        FinishStep(label, DelayKind.Macro);
         return true;
     }
 
@@ -1552,7 +1616,7 @@ public sealed class CombatAutoPlayer
         var sync = RunManager.Instance?.ActionQueueSynchronizer;
         if (sync == null) return false;
         sync.RequestEnqueue(new DiscardPotionGameAction(me, (uint)slot, false));
-        FinishStep(label, 0.40);
+        FinishStep(label, DelayKind.Macro);
         return true;
     }
 
@@ -1616,16 +1680,16 @@ public sealed class CombatAutoPlayer
             return TryClickSingleEventProceed();
 
         if (s.CurrentRoom is CombatRoom && CombatManager.Instance?.IsInProgress != true)
-            return TryClickButton(NCombatRoom.Instance?.ProceedButton, E2Ev3Loc.T("继续 / 打开地图", "Proceed / Open Map"), 0.65);
+            return TryClickButton(NCombatRoom.Instance?.ProceedButton, E2Ev3Loc.T("继续 / 打开地图", "Proceed / Open Map"), DelayKind.Proceed);
 
         if (s.CurrentRoom is RestSiteRoom && NRestSiteRoom.Instance is { } restRoom &&
             GodotObject.IsInstanceValid(restRoom) && restRoom.IsVisibleInTree())
-            return TryClickButton(restRoom.ProceedButton, E2Ev3Loc.T("离开篝火", "Leave Rest Site"), 0.60);
+            return TryClickButton(restRoom.ProceedButton, E2Ev3Loc.T("离开篝火", "Leave Rest Site"), DelayKind.Proceed);
 
         if (s.CurrentRoom is MerchantRoom && NMerchantRoom.Instance is { } merchRoom &&
             GodotObject.IsInstanceValid(merchRoom) && merchRoom.IsVisibleInTree() &&
             merchRoom.Inventory?.IsOpen != true)
-            return TryClickButton(merchRoom.ProceedButton, E2Ev3Loc.T("离开商店", "Leave Shop"), 0.60);
+            return TryClickButton(merchRoom.ProceedButton, E2Ev3Loc.T("离开商店", "Leave Shop"), DelayKind.Proceed);
 
         if (s.CurrentRoom is TreasureRoom)
         {
@@ -1633,7 +1697,7 @@ public sealed class CombatAutoPlayer
             if (trRoom == null || !GodotObject.IsInstanceValid(trRoom) || !trRoom.IsVisibleInTree())
                 trRoom = NGame.Instance != null ? FindDescendant<NTreasureRoom>(NGame.Instance, t => t.IsVisibleInTree()) : null;
             if (trRoom != null)
-                return TryClickButton(trRoom.ProceedButton, E2Ev3Loc.T("离开宝箱房", "Leave Treasure Room"), 0.60);
+                return TryClickButton(trRoom.ProceedButton, E2Ev3Loc.T("离开宝箱房", "Leave Treasure Room"), DelayKind.Proceed);
         }
 
         return false;
@@ -1646,30 +1710,30 @@ public sealed class CombatAutoPlayer
         if (evRoom.Layout is NAncientEventLayout ancLayout &&
             FAncientDialogueHitbox?.GetValue(ancLayout) is NClickableControl dlgBox &&
             GodotObject.IsInstanceValid(dlgBox) && dlgBox.IsVisibleInTree() && dlgBox.IsEnabled)
-            return TryClickButton(dlgBox, E2Ev3Loc.T("继续先古对话", "Advance Ancient Dialogue"), 0.45);
+            return TryClickButton(dlgBox, E2Ev3Loc.T("继续先古对话", "Advance Ancient Dialogue"), DelayKind.Proceed);
         var btns = GetVisibleEventButtons(evRoom);
         if (btns.Count == 1 && btns[0].Option?.IsProceed == true)
-            return TryClickButton(btns[0], E2Ev3Loc.T("继续事件", "Proceed Event"), 0.55);
+            return TryClickButton(btns[0], E2Ev3Loc.T("继续事件", "Proceed Event"), DelayKind.Proceed);
         return false;
     }
 
-    bool TryClickButton(NClickableControl? btn, string label, double cooldownSec)
+    bool TryClickButton(NClickableControl? btn, string label, DelayKind kind)
     {
         if (btn == null || !GodotObject.IsInstanceValid(btn) || !btn.IsVisibleInTree() || !btn.IsEnabled)
             return false;
         btn.ForceClick();
-        FinishStep(label, cooldownSec);
+        FinishStep(label, kind);
         return true;
     }
 
-    void FinishStep(string label, double cooldownSec)
+    void FinishStep(string label, DelayKind kind)
     {
         _consecutiveFailures = 0;
         StatusText = E2Ev3Loc.T($"执行: {label}", $"Auto: {label}");
         GD.Print($"[Sts2CombatAI] AutoStep: {label}");
         if (Mode == AutoPlayMode.SingleStep)
             Mode = AutoPlayMode.Idle;
-        _cooldown = cooldownSec;
+        _cooldown = KindSeconds(kind);
     }
 
     static bool IsChooseCardReady(NChooseACardSelectionScreen scr)
