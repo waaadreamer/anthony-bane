@@ -451,7 +451,10 @@ inline CardConseq1Ply compute_card_conseq_1ply(
         if (ei < 0 || ei >= s.num_enemies) return;
         const EnemyState& e = s.enemies[ei];
         if (!e.alive || (e.flags & EF_REVIVING)) return;
-        if (c.id == CardId::NAIL && e.impaled_arrows == 0) return;
+        if (c.id == CardId::NAIL) {
+            const uint8_t imp_cnt = (s.num_players > 1) ? e.impaled_arrows_by_slot[s.actor_slot & 1u] : e.impaled_arrows;
+            if (imp_cnt == 0) return;
+        }
         if (c.id == CardId::JUDGEMENT) {
             const int32_t j_thresh = upg ? m.upg_magic : m.base_magic;
             if (e.hp <= j_thresh) {
@@ -495,35 +498,63 @@ inline CardConseq1Ply compute_card_conseq_1ply(
             int32_t e_doom = std::max<int32_t>(0, e.powers.get(PowerId::DOOM_POWER));
             target_enc_first = calc_enchant_attack_base(e_doom, c) + atk_relic_bonus;
             target_enc_later = target_enc_first;
+        } else if (is_atk && c.id == CardId::GANG_UP) {
+            const int32_t ally_h = (s.num_players > 1)
+                ? (static_cast<int32_t>(e.atk_hits_taken_by_slot[(s.actor_slot & 1u) ^ 1u]) + static_cast<int32_t>(e.osty_atk_hits_turn))
+                : static_cast<int32_t>(e.osty_atk_hits_turn);
+            const int32_t gu_base = base_dmg + (upg ? m.upg_magic : m.base_magic) * ally_h;
+            target_enc_first = calc_enchant_attack_base(gu_base, c) + atk_relic_bonus;
+            target_enc_later = target_enc_first;
+        } else if (is_atk && c.id == CardId::BEAT_INTO_SHAPE) {
+            const int32_t own_h = (s.num_players > 1)
+                ? static_cast<int32_t>(e.atk_hits_taken_by_slot[s.actor_slot & 1u])
+                : static_cast<int32_t>(e.atk_hits_taken_turn);
+            const int32_t bis_base = base_dmg + (upg ? m.upg_magic : m.base_magic) * own_h;
+            target_enc_first = calc_enchant_attack_base(bis_base, c) + atk_relic_bonus;
+            target_enc_later = target_enc_first;
         }
         if (is_atk && effective_total_hits > 0) {
-            const bool tgt_imp = (e.impaled_arrows > 0);
+            const uint8_t cur_slot = s.actor_slot & 1u;
+            const bool tgt_imp = (s.num_players > 1) ? (e.impaled_arrows_by_slot[cur_slot] > 0) : (e.impaled_arrows > 0);
+            const uint16_t slow_cards = (s.num_players > 1) ? s.slow_cards_played_since_enemy : p.cards_played_turn;
+            const int32_t kd_fl_mult = (s.num_players > 1)
+                ? (is_osty_atk
+                    ? std::min<int32_t>(64, std::max<int32_t>(1, static_cast<int32_t>(e.knockdown_flanking_mult[0])) *
+                                            std::max<int32_t>(1, static_cast<int32_t>(e.knockdown_flanking_mult[1])))
+                    : std::max<int32_t>(1, static_cast<int32_t>(e.knockdown_flanking_mult[cur_slot])))
+                : 1;
+            const int32_t tag_extra_hits = (s.num_players > 1 && !is_osty_atk && est_hits > 0)
+                ? (est_hits * static_cast<int32_t>(e.tag_team_extra[cur_slot]))
+                : 0;
+            const int32_t eff_hits_enemy = effective_total_hits + tag_extra_hits;
             int32_t per_hit = calc_attack_damage_f(
                 target_enc_first, p.powers, e.powers,
-                true, false, p.cards_played_turn, false,
+                true, false, slow_cards, false,
                 has_phrog, pen_nib_now, p_gigant, false,
                 is_shoot, heavy_aim_ov, tgt_imp, is_wah_hammer, false,
                 is_osty_atk, is_lethality_first, is_hang_card, false,
                 is_sov_blade, is_vit_minion);
+            if (kd_fl_mult > 1) per_hit = std::min<int32_t>(99999, per_hit * kd_fl_mult);
             if (e.powers.get(PowerId::INTANGIBLE_POWER) > 0 && per_hit > 1) per_hit = 1;
             int32_t later_hit = per_hit;
             const bool shoot_has_oneshot = is_shoot && (heavy_aim_ov > 0 || p.powers.get(PowerId::QUIETUS_POWER) > 0);
-            if ((pen_nib_now || shiv_phantom_bonus > 0 || shoot_has_oneshot || is_lethality_first) && ench_play_mult > 1 && est_hits > 0) {
+            if ((pen_nib_now || shiv_phantom_bonus > 0 || shoot_has_oneshot || is_lethality_first) && (ench_play_mult > 1 || tag_extra_hits > 0) && est_hits > 0) {
                 later_hit = calc_attack_damage_f(
                     target_enc_later, p.powers, e.powers,
-                    true, false, p.cards_played_turn, false,
+                    true, false, slow_cards, false,
                     has_phrog, false, p_gigant, false,
                     is_shoot, /*aim_add_override=*/0, tgt_imp, is_wah_hammer, /*ignore_quietus=*/true,
                     is_osty_atk, false, is_hang_card, false,
                     is_sov_blade, is_vit_minion);
+                if (kd_fl_mult > 1) later_hit = std::min<int32_t>(99999, later_hit * kd_fl_mult);
                 if (e.powers.get(PowerId::INTANGIBLE_POWER) > 0 && later_hit > 1) later_hit = 1;
             }
             // Exact hit-by-hit Block + TheBoot (1..4 unblocked -> 5) + HandDrill (block break -> 2 Vuln)
             int32_t cur_blk = e.block;
             int32_t raw_hp = 0;
             int32_t tot_d = 0;
-            for (int h = 0; h < effective_total_hits; ++h) {
-                int32_t hdmg = (ench_play_mult > 1 && h >= est_hits) ? later_hit : per_hit;
+            for (int h = 0; h < eff_hits_enemy; ++h) {
+                int32_t hdmg = ((ench_play_mult > 1 || tag_extra_hits > 0) && h >= est_hits) ? later_hit : per_hit;
                 tot_d += hdmg;
                 int32_t absorbed = std::min(cur_blk, hdmg);
                 int32_t rem = hdmg - absorbed;

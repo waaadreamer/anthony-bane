@@ -1,9 +1,73 @@
 """Core neural network layers, TwoHot distributional loss, and EMA helper."""
 from __future__ import annotations
 
+import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+
+def build_rel_owner_k_tail(
+    k_owners: torch.Tensor,   # (B, K) int64 in {0, 1, 2}
+    key_valid: torch.Tensor,  # (B, K) bool
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    """
+    Precompute (B, 1, K, 8) key augmentation tail for FlashAttention-native relative-owner SDPA:
+      ch[0..2]: one-hot k_owner masked by key_valid
+      ch[3]   : +32.0 on invalid keys, 0.0 on valid keys (pairs w/ -32*sqrt(D) on Q -> -1024 score!)
+      ch[4..7]: 0.0 padding (keeps D+8 a multiple of 8 for Tensor-Core FlashAttention-2 / cuDNN SDPA)
+    """
+    B, K = k_owners.shape
+    kv_f = key_valid.to(dtype)[:, None, :, None]
+    psi_k = F.one_hot(k_owners, 3).to(dtype)[:, None, :, :] * kv_f
+    k_mask_ch = (~key_valid).to(dtype)[:, None, :, None] * 32.0
+    pad4 = torch.zeros((B, 1, K, 4), dtype=dtype, device=k_owners.device)
+    return torch.cat([psi_k, k_mask_ch, pad4], dim=-1)
+
+
+def sdpa_with_rel_owner_bias(
+    q: torch.Tensor,            # (B, H, Q, D)
+    k: torch.Tensor,            # (B, H, K, D)
+    v: torch.Tensor,            # (B, H, K, D)
+    q_owners: torch.Tensor,     # (B, Q) int64 in {0, 1, 2}
+    k_aug_tail: torch.Tensor,   # (B, 1, K, 8) from build_rel_owner_k_tail
+    rel_bias_h3: torch.Tensor,  # (H, 3) float
+    dropout_p: float = 0.0,
+) -> torch.Tensor:
+    """
+    Exact relative-owner attention bias + key validity masking via rank-4 Q/K head-dim augmentation
+    (D -> D + 8, attn_mask=None). Mathematically identical to float additive attn_mask while
+    dispatching directly to fused FlashAttention-2 / cuDNN / Efficient SDPA (ZERO MATH fallback!).
+    """
+    B, H, Q, D = q.shape
+    K = k.shape[2]
+    dtype = q.dtype
+    dev = q.device
+    sqrt_d = math.sqrt(D)
+    scale = 1.0 / sqrt_d
+
+    rb = rel_bias_h3.to(dtype)
+    b0, b1, b2 = rb[:, 0], rb[:, 1], rb[:, 2]
+    B_tbl = torch.stack(
+        [
+            torch.stack([b0, b1, b2], dim=-1),
+            torch.stack([b1, b0, b2], dim=-1),
+            torch.stack([b2, b2, b2], dim=-1),
+        ],
+        dim=0,
+    )  # (3, H, 3)
+    phi_q = B_tbl[q_owners].permute(0, 2, 1, 3) * sqrt_d  # (B, H, Q, 3)
+    q_mask_ch = torch.full((B, H, Q, 1), -32.0 * sqrt_d, dtype=dtype, device=dev)
+    pad4_q = torch.zeros((B, H, Q, 4), dtype=dtype, device=dev)
+
+    q_aug = torch.cat([q, phi_q, q_mask_ch, pad4_q], dim=-1)
+    k_aug = torch.cat([k, k_aug_tail.expand(B, H, K, 8)], dim=-1)
+    v_aug = F.pad(v, (0, 8))
+    y_aug = F.scaled_dot_product_attention(
+        q_aug, k_aug, v_aug, attn_mask=None, dropout_p=dropout_p, scale=scale
+    )
+    return y_aug[..., :D]
 
 
 def twohot_encode(targets: torch.Tensor, v_min: float, v_max: float, num_bins: int) -> torch.Tensor:
@@ -53,7 +117,12 @@ class RMSNormPreLNBlock(nn.Module):
         self.ffn = SwiGLU(d_model, d_ff)
         self.dropout = dropout
 
-    def forward(self, x: torch.Tensor, attn_mask: torch.Tensor | None = None) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        attn_mask: torch.Tensor | None = None,
+        rel_owner_ctx: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
         B, T, C = x.shape
         h = self.norm1(x)
         qkv = self.qkv(h).view(B, T, 3, self.n_heads, self.head_dim)
@@ -64,11 +133,12 @@ class RMSNormPreLNBlock(nn.Module):
         if self.q_norm is not None and self.k_norm is not None:
             q = self.q_norm(q)
             k = self.k_norm(k)
-        y = F.scaled_dot_product_attention(
-            q, k, v,
-            attn_mask=attn_mask,
-            dropout_p=self.dropout if self.training else 0.0,
-        )
+        dp = self.dropout if self.training else 0.0
+        if rel_owner_ctx is not None:
+            q_owners, k_aug_tail, rel_bias_h3 = rel_owner_ctx
+            y = sdpa_with_rel_owner_bias(q, k, v, q_owners, k_aug_tail, rel_bias_h3, dropout_p=dp)
+        else:
+            y = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, dropout_p=dp)
         y = y.transpose(1, 2).contiguous().view(B, T, C)
         x = x + self.proj(y)
         x = x + self.ffn(self.norm2(x))
@@ -113,9 +183,11 @@ class CandidateJointDecoderBlock(nn.Module):
         self,
         c: torch.Tensor,              # (B, M, d)
         board: torch.Tensor,          # (B, S, d)
-        cand_key_mask: torch.Tensor,  # (B, 1, 1, M) bool (guaranteed >=1 True per row)
-        board_key_mask: torch.Tensor, # (B, 1, 1, S) bool
+        cand_key_mask: torch.Tensor | None,  # (B, 1, 1, M) bool (guaranteed >=1 True per row)
+        board_key_mask: torch.Tensor | None, # (B, 1, 1, S) bool
         cand_valid_f: torch.Tensor,   # (B, M, 1) dtype
+        sa_rel_ctx: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+        ca_rel_ctx: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         B, M, C = c.shape
         S = board.shape[1]
@@ -128,7 +200,10 @@ class CandidateJointDecoderBlock(nn.Module):
         q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
         if self.sa_q_norm is not None and self.sa_k_norm is not None:
             q, k = self.sa_q_norm(q), self.sa_k_norm(k)
-        y_sa = F.scaled_dot_product_attention(q, k, v, attn_mask=cand_key_mask, dropout_p=dp)
+        if sa_rel_ctx is not None:
+            y_sa = sdpa_with_rel_owner_bias(q, k, v, sa_rel_ctx[0], sa_rel_ctx[1], sa_rel_ctx[2], dropout_p=dp)
+        else:
+            y_sa = F.scaled_dot_product_attention(q, k, v, attn_mask=cand_key_mask, dropout_p=dp)
         c = c + self.sa_proj(y_sa.transpose(1, 2).contiguous().view(B, M, C))
 
         # 2. Candidate -> Board Cross-Attention
@@ -139,7 +214,10 @@ class CandidateJointDecoderBlock(nn.Module):
         kb, vb = kb.transpose(1, 2), vb.transpose(1, 2)
         if self.ca_q_norm is not None and self.ca_k_norm is not None:
             qc, kb = self.ca_q_norm(qc), self.ca_k_norm(kb)
-        y_ca = F.scaled_dot_product_attention(qc, kb, vb, attn_mask=board_key_mask, dropout_p=dp)
+        if ca_rel_ctx is not None:
+            y_ca = sdpa_with_rel_owner_bias(qc, kb, vb, ca_rel_ctx[0], ca_rel_ctx[1], ca_rel_ctx[2], dropout_p=dp)
+        else:
+            y_ca = F.scaled_dot_product_attention(qc, kb, vb, attn_mask=board_key_mask, dropout_p=dp)
         c = c + self.ca_proj(y_ca.transpose(1, 2).contiguous().view(B, M, C))
 
         # 3. SwiGLU FFN + zero invalid candidate slots cleanly

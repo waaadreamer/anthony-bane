@@ -8,6 +8,7 @@
 #include "sts2/sim/cards_necrobinder.hpp"
 #include "sts2/sim/cards_regent.hpp"
 #include "sts2/sim/cards_defect.hpp"
+#include "sts2/sim/cards_mp.hpp"
 
 namespace sts2 {
 
@@ -937,6 +938,60 @@ inline CardMeta get_card_meta(CardId id) noexcept {
         case CardId::THUNDER:            return {1, CT_POWER,  TT_SELF,      CMF_NONE,                                 0, 0,   0, 0,   8,11};
         case CardId::TRASH_TO_TREASURE:  return {1, CT_POWER,  TT_SELF,      CMF_UPG_COST1,                            0, 0,   0, 0,   1, 1};
 
+        // ====================================================================
+        // All 43 STS2 v0.115.0 MultiplayerOnly Cards (Exact CIL Metadata!)
+        // ====================================================================
+        // Colorless MP (12)
+        case CardId::BEACON_OF_HOPE:     return {2, CT_POWER,  TT_SELF,       CMF_UPG_INNATE,                          0, 0,   0, 0,   1, 1};
+        case CardId::BELIEVE_IN_YOU:     return {0, CT_SKILL,  TT_ANY_ALLY,   CMF_NONE,                                0, 0,   0, 0,   2, 3};
+        case CardId::COORDINATE:         return {1, CT_SKILL,  TT_ANY_ALLY,   CMF_NONE,                                0, 0,   0, 0,   5, 8};
+        case CardId::GANG_UP:            return {1, CT_ATTACK, TT_ANY_ENEMY,  CMF_NONE,                                5, 5,   0, 0,   5, 7};
+        case CardId::HUDDLE_UP:          return {1, CT_SKILL,  TT_ALL_ALLIES, CMF_EXHAUST,                             0, 0,   0, 0,   2, 3};
+        case CardId::INTERCEPT:          return {1, CT_SKILL,  TT_ANY_ALLY,   CMF_NONE,                                0, 0,   9,13,   1, 1};
+        case CardId::KNOCKDOWN:          return {3, CT_ATTACK, TT_ANY_ENEMY,  CMF_NONE,                               10,14,   0, 0,   2, 3};
+        case CardId::LIFT:               return {1, CT_SKILL,  TT_ANY_ALLY,   CMF_NONE,                                0, 0,  11,16,   0, 0};
+        case CardId::MIMIC:              return {1, CT_SKILL,  TT_ANY_ALLY,   CMF_EXHAUST | CMF_UPG_NO_EXHAUST,        0, 0,   0, 0,   0, 0};
+        case CardId::RALLY:              return {2, CT_SKILL,  TT_ALL_ALLIES, CMF_NONE,                                0, 0,  12,17,   0, 0};
+        case CardId::TAG_TEAM:           return {2, CT_ATTACK, TT_ANY_ENEMY,  CMF_NONE,                               11,15,   0, 0,   1, 1};
+        case CardId::THE_BALL:           return {1, CT_ATTACK, TT_ANY_ENEMY,  CMF_NONE,                               10,10,   0, 0,  10,15};
+        // Ironclad MP (5)
+        case CardId::BLAZE:              return {2, CT_SKILL,  TT_ANY_ALLY,   CMF_NONE,                                0, 0,   0, 0,   5, 7};
+        case CardId::DEMONIC_SHIELD:     return {0, CT_SKILL,  TT_ANY_ALLY,   CMF_EXHAUST | CMF_UPG_NO_EXHAUST,        0, 0,   0, 0,   1, 1};
+        case CardId::MIDNIGHT:           return {12,CT_ATTACK, TT_ANY_ENEMY,  CMF_NONE,                               60,72,   0, 0,   0, 0};
+        case CardId::OUTRAGE:            return {0, CT_ATTACK, TT_ANY_ENEMY,  CMF_NONE,                                9,13,   0, 0,   0, 0};
+        case CardId::TANK:               return {1, CT_POWER,  TT_SELF,       CMF_UPG_COST1,                           0, 0,   0, 0,   1, 1};
+        // Silent MP (5)
+        case CardId::BLADE_SYMPHONY:     return {2, CT_SKILL,  TT_ALL_ALLIES, CMF_UPG_COST1,                           0, 0,   0, 0,   2, 2};
+        case CardId::CONCOCT:            return {0, CT_SKILL,  TT_ANY_ALLY,   CMF_NONE,                                0, 0,   0, 0,   3, 4};
+        case CardId::FADE:               return {0, CT_SKILL,  TT_ANY_ALLY,   CMF_RETAIN,                              0, 0,   0, 0,   6, 9};
+        case CardId::FLANKING:           return {2, CT_SKILL,  TT_ANY_ENEMY,  CMF_UPG_COST1,                           0, 0,   0, 0,   2, 2};
+        case CardId::SNEAKY:             return {2, CT_POWER,  TT_SELF,       CMF_SLY,                                 0, 0,   0, 0,   1, 2};
+        // Defect MP (5)
+        case CardId::ENERGY_SURGE:       return {1, CT_SKILL,  TT_ALL_ALLIES, CMF_EXHAUST,                             0, 0,   0, 0,   2, 3};
+        case CardId::HIBERNATE:          return {2, CT_SKILL,  TT_SELF,       CMF_NONE,                                0, 0,   0, 0,   2, 3};
+        case CardId::IGNITION:           return {1, CT_SKILL,  TT_ANY_ALLY,   CMF_EXHAUST | CMF_UPG_NO_EXHAUST,        0, 0,   0, 0,   1, 1};
+        case CardId::IMITATION_LEARNING: return {1, CT_SKILL,  TT_ANY_ALLY,   CMF_EXHAUST,                             0, 0,   0, 0,   2, 3};
+        case CardId::ONE_FOR_ALL:        return {1, CT_POWER,  TT_ALL_ALLIES, CMF_NONE,                                0, 0,   0, 0,   3, 4};
+        // Necrobinder MP (5)
+        case CardId::CACOPHONY:          return {2, CT_POWER,  TT_SELF,       CMF_NONE,                               66,99,   0, 0,  33,33};
+        case CardId::GLIMPSE_BEYOND:     return {1, CT_SKILL,  TT_ALL_ALLIES, CMF_EXHAUST,                             0, 0,   0, 0,   3, 4};
+        case CardId::LEGION_OF_BONE:     return {2, CT_SKILL,  TT_ALL_ALLIES, CMF_NONE,                                0, 0,   0, 0,   6, 8};
+        case CardId::SOULBOUND:          return {1, CT_POWER,  TT_ANY_ALLY,   CMF_UPG_INNATE,                          0, 0,   0, 0,   1, 1};
+        case CardId::UNDERWORLD:         return {2, CT_SKILL,  TT_SELF,       CMF_EXHAUST | CMF_UPG_NO_EXHAUST,        0, 0,   0, 0,   1, 1};
+        // Regent MP (5)
+        case CardId::CONSTELLATION:      return {0, CT_SKILL,  TT_ANY_ALLY,   CMF_NONE,                                0, 0,   9,12,   1, 1, /*star_cost=*/2};
+        case CardId::HAMMER_TIME:        return {2, CT_POWER,  TT_SELF,       CMF_UPG_COST1,                           0, 0,   0, 0,   1, 1};
+        case CardId::LARGESSE:           return {0, CT_SKILL,  TT_ANY_ALLY,   CMF_NONE,                                0, 0,   0, 0,   1, 1};
+        case CardId::PLOT:               return {1, CT_SKILL,  TT_ALL_ALLIES, CMF_NONE,                                0, 0,   0, 0,   2, 3};
+        case CardId::TUTOR:              return {1, CT_SKILL,  TT_ANY_ALLY,   CMF_UPG_COST1,                           0, 0,   0, 0,   1, 1};
+        // Fool MP (6)
+        case CardId::COMPOST:            return {0, CT_POWER,  TT_SELF,       CMF_NONE,                                0, 0,   0, 0,   1, 2};
+        case CardId::COVERING_FIRE:      return {1, CT_POWER,  TT_SELF,       CMF_NONE,                                0, 0,   0, 0,   8,11};
+        case CardId::ENRAPTURE:          return {1, CT_SKILL,  TT_ANY_ALLY,   CMF_NONE,                                0, 0,   0, 0,   6, 9};
+        case CardId::ENSEMBLE:           return {3, CT_SKILL,  TT_SELF,       CMF_EXHAUST,                             0, 0,   0, 0,   4, 5};
+        case CardId::SELF_DEPRECATE:     return {1, CT_SKILL,  TT_ALL_ALLIES, CMF_NONE,                                0, 0,   0, 0,   1, 2};
+        case CardId::YOGA:               return {1, CT_SKILL,  TT_ALL_ALLIES, CMF_NONE,                                0, 0,   0, 0,   6, 8};
+
         default:                       return {1, CT_SKILL,  TT_SELF,      CMF_NONE,   0, 0,   0, 0,   0, 0};
             }
         };
@@ -1045,7 +1100,7 @@ inline bool card_gains_block_for_stretch(const CardInstance& c, const CardMeta& 
     }
     return c.id == CardId::ENTRENCH || c.id == CardId::FISTICUFFS ||
            c.id == CardId::STACK || c.id == CardId::MIRAGE || c.id == CardId::ESCAPE_PLAN ||
-           c.id == CardId::SACRIFICE;
+           c.id == CardId::SACRIFICE || c.id == CardId::MIMIC || c.id == CardId::DEMONIC_SHIELD;
 }
 
 inline bool is_fool_supported_card(CardId id) noexcept {
@@ -1178,6 +1233,7 @@ inline bool is_defect_supported_card(CardId id) noexcept {
 }
 
 inline bool is_rare_card(CardId id) noexcept {
+    if (is_mp_rare_card(id)) return true;
     switch (id) {
         // 25 Ironclad Rares
         case CardId::AGGRESSION: case CardId::BARRICADE: case CardId::BRAND: case CardId::CASCADE:
@@ -1202,6 +1258,7 @@ inline bool is_rare_card(CardId id) noexcept {
 }
 
 inline bool is_card_playable_type(CardId id, CardType t) noexcept {
+    if (id == CardId::NONE) return false;
     if (id == CardId::SLIMED || id == CardId::BECKON || id == CardId::FRANTIC_ESCAPE ||
         id == CardId::TOXIC || id == CardId::DEBRIS ||
         id == CardId::ENTHRALLED || id == CardId::SPORE_MIND) return true;
@@ -1333,6 +1390,8 @@ inline int8_t get_card_cost_fast(
             int16_t vf = s.player.powers.get(PowerId::VOID_FORM_POWER);
             if (vf > 0 && static_cast<int>(s.player.void_form_played_turn) < static_cast<int>(vf)) return 0;
         }
+        // EnsemblePower (2P): next Amount cards played from Hand by allies cost 0 (non-X; X already returned above!)
+        if (s.num_players > 1 && !s.ally.is_downed && s.ally.powers.get(PowerId::ENSEMBLE_POWER) > 0) return 0;
     }
     return static_cast<int8_t>(cost);
 }
@@ -1349,6 +1408,10 @@ inline int16_t get_card_star_cost_in_combat(
     if (m.meta_flags & CMF_XSTAR) return static_cast<int16_t>(s.player.stars);
     if (m.star_cost <= 0) return 0;
     if ((c.flags & (CF_FREE_TURN | CF_FREE_COMBAT)) || (c.star_free_flags & (SFF_FREE_TURN | SFF_FREE_COMBAT))) return 0;
+    // P1-11 FIX: Support non-zero live star-cost overrides encoded in upper 6 bits of star_free_flags (zero sim overhead!)
+    if ((c.star_free_flags & 0xFCu) != 0) {
+        return static_cast<int16_t>((c.star_free_flags >> 2) - 1);
+    }
     if (apply_hand_overrides) {
         if ((s.player.relic_mask2 & RF2_BRILLIANT_SCARF) && s.player.manual_cards_played_turn == 5) return 0;
         if (s.player.powers.count > 0) {

@@ -53,6 +53,7 @@ public static class ModEntry
 
             _harmony = new Harmony("com.sts2rl.combat_ai_v31");
             E2Ev3ScreenHooks.Install(_harmony);
+            Coop.CoopCoordinator.Initialize(modDir);
 
             var post = typeof(ModEntry).GetMethod(nameof(OnNodeReady), BindingFlags.Static | BindingFlags.NonPublic)!;
             var bf = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
@@ -65,7 +66,12 @@ public static class ModEntry
             if (onRunReady != null)
                 _harmony.Patch(onRunReady, postfix: new HarmonyMethod(post));
 
-            if (unifiedBin != null)
+            if (Coop.CoopCoordinator.ConfiguredRole == "guest")
+            {
+                // A4 P1-6: Thin Guest mode never loads 1P native neural weights locally!
+                GD.Print("[Sts2CombatAI] Configured as 2P Guest -> skipped loading local 1P neural models.");
+            }
+            else if (unifiedBin != null)
             {
                 // v4.0 Unified 6-Character Foundation Model (STSN v26 INT8, ~5ms/eval on CPU, zero GPU required)
                 E2Ev3ModAdvisor.InitUnified(unifiedBin, useInt8: 1);

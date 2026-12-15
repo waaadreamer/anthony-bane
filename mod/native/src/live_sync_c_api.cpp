@@ -1394,7 +1394,8 @@ STS2_API void e2e_v2_sync_live_run(
 
     r->map = ActMapState{};
     r->map.biome = r->biome;
-    r->map.num_rooms = static_cast<uint8_t>(d->map_num_rooms > 0 ? d->map_num_rooms : kActMapSpecs[r->biome].base_rooms);
+    const int def_rooms = std::max<int>(1, static_cast<int>(kActMapSpecs[r->biome].base_rooms) - (r->is_multiplayer ? 1 : 0));
+    r->map.num_rooms = static_cast<uint8_t>(d->map_num_rooms > 0 ? d->map_num_rooms : def_rooms);
     r->map.map_length = static_cast<uint8_t>(d->map_length > 0 ? d->map_length : (r->map.num_rooms + 1));
     r->map.has_second_boss = d->map_has_second_boss ? 1 : 0;
     r->map.cur_row = static_cast<int8_t>(std::clamp<int32_t>(d->map_cur_row, 0, MAX_MAP_ROWS - 1));

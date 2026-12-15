@@ -1,0 +1,9 @@
+{
+  "enabled": true,
+  "role": "auto",
+  "host_address": "127.0.0.1",
+  "port": 28765,
+  "inference_host": "127.0.0.1",
+  "inference_port": 28766,
+  "poll_interval_ms": 120
+}

@@ -44,6 +44,7 @@ public sealed class AdvisorOverlay
     Label? _titleLbl;
     Button? _hlBtn;
     Button? _mctsBtn;
+    Button? _coopRoleBtn;
     Button? _expandBtn;
     HBoxContainer? _autoBar;
     Button? _autoOffBtn;
@@ -190,6 +191,10 @@ public sealed class AdvisorOverlay
 
         _mctsBtn = CreatePillButton(E2Ev3Loc.T("思考:High", "Think:High"), OnToggleMcts);
         headerHbox.AddChild(_mctsBtn);
+
+        _coopRoleBtn = CreatePillButton(E2Ev3Loc.T("自动:房主", "Auto:Host"), OnCycleCoopRole);
+        _coopRoleBtn.Visible = false;
+        headerHbox.AddChild(_coopRoleBtn);
 
         _expandBtn = CreatePillButton("+全部", OnToggleExpand);
         headerHbox.AddChild(_expandBtn);
@@ -402,6 +407,14 @@ public sealed class AdvisorOverlay
         RefreshButtonLabels();
     }
 
+    void OnCycleCoopRole()
+    {
+        Coop.CoopCoordinator.CycleRole();
+        _forceRefresh = true;
+        _lastPollMs = 0;
+        RefreshButtonLabels();
+    }
+
     void OnToggleExpand()
     {
         _expanded = !_expanded;
@@ -473,6 +486,8 @@ public sealed class AdvisorOverlay
                 >= 3 => E2Ev3Loc.T("思考:High", "Think:High"),
                 _ => E2Ev3Loc.T("思考:关", "Think:Off"),
             };
+        if (_coopRoleBtn != null && GodotObject.IsInstanceValid(_coopRoleBtn))
+            _coopRoleBtn.Text = Coop.CoopCoordinator.GetRoleBadgeText();
         if (_expandBtn != null)
             _expandBtn.Text = _expanded ? E2Ev3Loc.T("-精简", "-Top3") : E2Ev3Loc.T("+全部", "+All");
 
@@ -595,16 +610,20 @@ public sealed class AdvisorOverlay
         bool f9 = Input.IsKeyPressed(Key.F9);
         bool f10 = Input.IsKeyPressed(Key.F10);
 
-        if (f4 && !_prevF4)
-            OnCycleAutoMode();
-        if (f5 && !_prevF5)
-            OnAutoSingleStep();
-        if (f6 && !_prevF6)
-            OnSelectAutoMode(_autoPlayer.Mode == AutoPlayMode.CombatAuto ? AutoPlayMode.Idle : AutoPlayMode.CombatAuto);
-        if (esc && !_prevEsc && _autoPlayer.Mode != AutoPlayMode.Idle)
+        bool is2P = Coop.CoopCoordinator.IsActive2P;
+        if (!is2P)
         {
-            _autoPlayer.Stop(E2Ev3Loc.T("已按 Esc 切回不接管", "Auto-play OFF (Esc)"));
-            RefreshButtonLabels();
+            if (f4 && !_prevF4)
+                OnCycleAutoMode();
+            if (f5 && !_prevF5)
+                OnAutoSingleStep();
+            if (f6 && !_prevF6)
+                OnSelectAutoMode(_autoPlayer.Mode == AutoPlayMode.CombatAuto ? AutoPlayMode.Idle : AutoPlayMode.CombatAuto);
+            if (esc && !_prevEsc && _autoPlayer.Mode != AutoPlayMode.Idle)
+            {
+                _autoPlayer.Stop(E2Ev3Loc.T("已按 Esc 切回不接管", "Auto-play OFF (Esc)"));
+                RefreshButtonLabels();
+            }
         }
 
         if (f7 && !_prevF7)
@@ -887,6 +906,110 @@ public sealed class AdvisorOverlay
         }
 
         PollHotkeys();
+        if (Coop.CoopCoordinator.IsActive2P)
+        {
+            if (_autoPlayer.Mode != AutoPlayMode.Idle)
+            {
+                _autoPlayer.Stop("");
+                RefreshButtonLabels();
+            }
+            Coop.CoopCoordinator.Tick();
+            if (!_visible)
+            {
+                if (_panel != null && GodotObject.IsInstanceValid(_panel)) _panel.Visible = false;
+                _winChart.HideTooltip();
+                _highlighter.Clear();
+                return;
+            }
+
+            _highlighter.UpdateFrame();
+            EnsureDefaultRightPosition();
+            if (_autoBar != null && GodotObject.IsInstanceValid(_autoBar)) _autoBar.Visible = false;
+            if (_autoStatusLbl != null && GodotObject.IsInstanceValid(_autoStatusLbl)) _autoStatusLbl.Visible = false;
+            if (_hlBtn != null && GodotObject.IsInstanceValid(_hlBtn)) _hlBtn.Visible = true;
+            if (_mctsBtn != null && GodotObject.IsInstanceValid(_mctsBtn)) _mctsBtn.Visible = false;
+            if (_coopRoleBtn != null && GodotObject.IsInstanceValid(_coopRoleBtn)) _coopRoleBtn.Visible = true;
+            if (_expandBtn != null && GodotObject.IsInstanceValid(_expandBtn)) _expandBtn.Visible = true;
+            if (_panel != null && GodotObject.IsInstanceValid(_panel)) _panel.Visible = true;
+
+            ulong now2p = Time.GetTicksMsec();
+            if (_lastPollMs != 0 && now2p - _lastPollMs < 140) return;
+            _lastPollMs = now2p;
+            RefreshButtonLabels();
+
+            if (_titleLbl != null && GodotObject.IsInstanceValid(_titleLbl))
+            {
+                _titleLbl.Text = Coop.CoopCoordinator.IsHostRole
+                    ? E2Ev3Loc.T($"双人AI · 房主(P{Coop.CoopCoordinator.LocalSlot})", $"2P AI · Host(P{Coop.CoopCoordinator.LocalSlot})")
+                    : E2Ev3Loc.T($"双人AI · 房客(P{Coop.CoopCoordinator.LocalSlot})", $"2P AI · Guest(P{Coop.CoopCoordinator.LocalSlot})");
+            }
+
+            string coopSummary = Coop.CoopCoordinator.GetStatusSummary();
+            if (_statusLbl != null && GodotObject.IsInstanceValid(_statusLbl))
+            {
+                _statusLbl.Visible = true;
+                if (!string.IsNullOrEmpty(coopSummary)) _statusLbl.Text = coopSummary;
+            }
+
+            var rs2p = RunManager.Instance?.DebugOnlyGetState();
+            var me2p = rs2p != null ? E2Ev3ModAdvisor.GetLocalPlayer(rs2p) : null;
+            Control? topOv2p = GetVisibleTopOverlay();
+            NPlayerHand? hand2p = (NCombatRoom.Instance ?? NEventRoom.Instance?.EmbeddedCombatRoom)?.Ui?.Hand;
+            bool inCombat2p = CombatManager.Instance?.IsInProgress == true;
+            CombatState? cs2p = inCombat2p
+                ? ((rs2p?.CurrentRoom as CombatRoom)?.CombatState ?? CombatManager.Instance?.DebugOnlyGetState())
+                : null;
+            bool isPlay2p = rs2p != null && me2p != null && IsCombatPlayPhase(rs2p, me2p);
+
+            AdviceResult? coopRes = (rs2p != null && me2p != null && inCombat2p && topOv2p == null)
+                ? Coop.CoopCoordinator.BuildLocalAdviceResult(rs2p, me2p, cs2p)
+                : null;
+
+            if (coopRes != null && coopRes.Options.Count > 0)
+            {
+                if (_winChart.RootControl != null && GodotObject.IsInstanceValid(_winChart.RootControl))
+                    _winChart.RootControl.Visible = true;
+                if (rs2p != null && me2p != null) _winChart.Record(rs2p, me2p, coopRes);
+                RenderOptionRows(coopRes, isRewardsScreen: false);
+                var dec = Coop.CoopCoordinator.GetLatestDecision();
+                if (dec != null && dec.TargetSlot == Coop.CoopCoordinator.LocalSlot)
+                    _highlighter.UpdateTargets(coopRes, topOv2p, hand2p, isPlay2p);
+                else
+                    _highlighter.Clear();
+            }
+            else if ((!inCombat2p || topOv2p != null || (hand2p?.IsInCardSelection == true)) &&
+                     rs2p != null && me2p != null && E2Ev3ModAdvisor.IsReady)
+            {
+                // Host (with 1P weights loaded): smoothly provide 1P macro/modal advice outside 2P combat!
+                var macroRes = E2Ev3ModAdvisor.EvaluateCurrent(rs2p, me2p, topOv2p, hand2p, 0);
+                if (macroRes != null && macroRes.Options.Count > 0)
+                {
+                    if (_winChart.RootControl != null && GodotObject.IsInstanceValid(_winChart.RootControl))
+                        _winChart.RootControl.Visible = true;
+                    _winChart.Record(rs2p, me2p, macroRes);
+                    RenderOptionRows(macroRes, topOv2p is MegaCrit.Sts2.Core.Nodes.Screens.NRewardsScreen);
+                    _highlighter.UpdateTargets(macroRes, topOv2p, hand2p, isPlay2p);
+                }
+                else
+                {
+                    HideAllRows();
+                    _highlighter.Clear();
+                }
+            }
+            else
+            {
+                if (_winChart.RootControl != null && GodotObject.IsInstanceValid(_winChart.RootControl))
+                    _winChart.RootControl.Visible = false;
+                HideAllRows();
+                _highlighter.Clear();
+            }
+            return;
+        }
+        else if (Coop.CoopCoordinator.HasRunningSession)
+        {
+            // A4 P1-1: Tear down HostServer / GuestClient immediately upon leaving a 2P run!
+            Coop.CoopCoordinator.Shutdown();
+        }
 
         ulong nowMs = Time.GetTicksMsec();
         double dt = _lastFrameMs == 0 ? 0.016 : Math.Clamp((nowMs - _lastFrameMs) / 1000.0, 0.0, 0.25);
@@ -952,10 +1075,24 @@ public sealed class AdvisorOverlay
 
         try
         {
+            // Restore 1P header buttons if returning from a 2P run
+            if (_hlBtn != null && GodotObject.IsInstanceValid(_hlBtn)) _hlBtn.Visible = true;
+            if (_mctsBtn != null && GodotObject.IsInstanceValid(_mctsBtn)) _mctsBtn.Visible = true;
+            if (_coopRoleBtn != null && GodotObject.IsInstanceValid(_coopRoleBtn)) _coopRoleBtn.Visible = false;
+            if (_expandBtn != null && GodotObject.IsInstanceValid(_expandBtn)) _expandBtn.Visible = true;
             RefreshButtonLabels();
 
             if (!E2Ev3ModAdvisor.IsReady)
             {
+                // R2 L4 P2-1: Thin 2P Guest intentionally skips local 1P weights; stay hidden outside 2P runs!
+                if (Coop.CoopCoordinator.ConfiguredRole == "guest")
+                {
+                    _panel.Visible = false;
+                    _winChart.HideTooltip();
+                    _highlighter.Clear();
+                    return;
+                }
+                EnsureDefaultRightPosition();
                 _panel.Visible = true;
                 _winChart.RootControl.Visible = false;
                 _winChart.HideTooltip();
@@ -1054,42 +1191,8 @@ public sealed class AdvisorOverlay
             }
 
             _statusLbl.Visible = false;
-            int totalOpts = Math.Min(MaxRows, res.Options.Count);
             bool isRewardsScreen = topOverlay is MegaCrit.Sts2.Core.Nodes.Screens.NRewardsScreen;
-            int limit = (_expanded || isRewardsScreen) ? totalOpts : Math.Min(CompactMaxRows, totalOpts);
-
-            for (int i = 0; i < MaxRows; i++)
-            {
-                var row = _rows[i];
-                if (i < limit)
-                {
-                    var o = res.Options[i];
-                    // In compact mode, hide low-probability (<2%) noise for non-primary rows (never hide on Rewards screen)
-                    if (!_expanded && !isRewardsScreen && i > 0 && o.Prob > 0f && o.Prob < CompactMinProb)
-                    {
-                        row.Box.Visible = false;
-                        continue;
-                    }
-                    row.Box.Visible = true;
-                    string prefix = i == 0 ? "★ " : $"{i + 1}. ";
-                    row.TextLbl.Text = prefix + o.Label;
-                    row.ProbLbl.Text = o.Prob > 0f ? $"{o.Prob:P0}" : "";
-                    row.BarFill.AnchorRight = Math.Clamp(o.Prob, 0f, 1f);
-
-                    if (i > 0)
-                    {
-                        bool isLow = o.Prob > 0f && o.Prob < 0.08f;
-                        row.TextLbl.AddThemeColorOverride("font_color",
-                            isLow ? new Color(0.62f, 0.67f, 0.74f) : new Color(0.88f, 0.93f, 0.98f));
-                        row.ProbLbl.AddThemeColorOverride("font_color",
-                            isLow ? new Color(0.54f, 0.60f, 0.68f) : new Color(0.60f, 0.85f, 0.98f));
-                    }
-                }
-                else
-                {
-                    row.Box.Visible = false;
-                }
-            }
+            RenderOptionRows(res, isRewardsScreen);
         }
         catch (Exception ex)
         {
@@ -1097,6 +1200,45 @@ public sealed class AdvisorOverlay
             _statusLbl.Visible = true;
             _statusLbl.Text = E2Ev3Loc.T($"[AI 桥接异常] {ex.Message}", $"[AI Bridge Error] {ex.Message}");
             _highlighter.Clear();
+        }
+    }
+
+    void RenderOptionRows(AdviceResult res, bool isRewardsScreen)
+    {
+        int totalOpts = Math.Min(MaxRows, res.Options.Count);
+        int limit = (_expanded || isRewardsScreen) ? totalOpts : Math.Min(CompactMaxRows, totalOpts);
+
+        for (int i = 0; i < MaxRows; i++)
+        {
+            var row = _rows[i];
+            if (i < limit)
+            {
+                var o = res.Options[i];
+                // In compact mode, hide low-probability (<2%) noise for non-primary rows (never hide on Rewards screen)
+                if (!_expanded && !isRewardsScreen && i > 0 && o.Prob > 0f && o.Prob < CompactMinProb)
+                {
+                    row.Box.Visible = false;
+                    continue;
+                }
+                row.Box.Visible = true;
+                string prefix = i == 0 ? "★ " : $"{i + 1}. ";
+                row.TextLbl.Text = prefix + o.Label;
+                row.ProbLbl.Text = o.Prob > 0f ? $"{o.Prob:P0}" : "";
+                row.BarFill.AnchorRight = Math.Clamp(o.Prob, 0f, 1f);
+
+                if (i > 0)
+                {
+                    bool isLow = o.Prob > 0f && o.Prob < 0.08f;
+                    row.TextLbl.AddThemeColorOverride("font_color",
+                        isLow ? new Color(0.62f, 0.67f, 0.74f) : new Color(0.88f, 0.93f, 0.98f));
+                    row.ProbLbl.AddThemeColorOverride("font_color",
+                        isLow ? new Color(0.54f, 0.60f, 0.68f) : new Color(0.60f, 0.85f, 0.98f));
+                }
+            }
+            else
+            {
+                row.Box.Visible = false;
+            }
         }
     }
 }
