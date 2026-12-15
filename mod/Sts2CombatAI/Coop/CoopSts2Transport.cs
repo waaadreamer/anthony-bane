@@ -25,14 +25,17 @@ namespace Sts2CombatAI.Coop;
 /// </summary>
 public static class CoopSts2Transport
 {
-    static readonly byte[] Magic = { 0xFF, (byte)'S', (byte)'2', (byte)'A', (byte)'I', (byte)'2', (byte)'P', 0x01 };
+    // MagicV2 frames packets as [8B MagicV2][4B big-endian uint32 payloadLen][UTF-8 JSON],
+    // making decoding 100% immune to trailing bytes appended by other mods (e.g. RitsuLib's 36-byte trailer!).
+    static readonly byte[] MagicV2 = { 0xFF, (byte)'S', (byte)'2', (byte)'A', (byte)'I', (byte)'2', (byte)'P', 0x02 };
+    static readonly byte[] MagicV1 = { 0xFF, (byte)'S', (byte)'2', (byte)'A', (byte)'I', (byte)'2', (byte)'P', 0x01 };
     const string HelloPayload = "{\"type\":\"coop_hello\"}";
 
     static bool _hooksInstalled;
     static readonly ConcurrentQueue<string> _hostOutQueue = new();
     static readonly ConcurrentQueue<string> _guestOutQueue = new();
-    static readonly HashSet<ulong> _confirmedGuestPeers = new();
-    static readonly HashSet<ulong> _loggedPeers = new();
+    static readonly ConcurrentDictionary<ulong, byte> _confirmedGuestPeers = new();
+    static readonly ConcurrentDictionary<ulong, byte> _loggedPeers = new();
 
     static Action<ulong, string>? _onHostRecv;
     static Action<ulong, string>? _onGuestRecv;
@@ -142,21 +145,21 @@ public static class CoopSts2Transport
 
     static bool PeerHasCoopMod(NetHostGameService hostSvc, ulong peerId)
     {
-        if (_confirmedGuestPeers.Contains(peerId)) return true;
+        if (_confirmedGuestPeers.ContainsKey(peerId)) return true;
         try
         {
             var vi = hostSvc.GetVersionInfoForPeer(peerId);
             if (vi.HasValue)
             {
                 bool found = HasModInList(vi.Value.otherMods) || HasModInList(vi.Value.gameplayAffectingMods);
-                if (_loggedPeers.Add(peerId))
+                if (_loggedPeers.TryAdd(peerId, 1))
                 {
                     string mods = string.Join(", ", vi.Value.otherMods ?? new List<string>());
                     GD.Print($"[Sts2CombatAI.Coop] STS2 peer {peerId} mods=[{mods}] -> hasCoopMod={found}");
                 }
                 if (found)
                 {
-                    _confirmedGuestPeers.Add(peerId);
+                    _confirmedGuestPeers.TryAdd(peerId, 1);
                     _hostVerifiedGuestMod = true;
                     return true;
                 }
@@ -243,9 +246,14 @@ public static class CoopSts2Transport
     static byte[] EncodePacket(string json)
     {
         int jsonLen = Encoding.UTF8.GetByteCount(json);
-        var buf = new byte[Magic.Length + jsonLen];
-        Buffer.BlockCopy(Magic, 0, buf, 0, Magic.Length);
-        Encoding.UTF8.GetBytes(json, 0, json.Length, buf, Magic.Length);
+        var buf = new byte[MagicV2.Length + 4 + jsonLen];
+        Buffer.BlockCopy(MagicV2, 0, buf, 0, MagicV2.Length);
+        uint ulen = (uint)jsonLen;
+        buf[8] = (byte)(ulen >> 24);
+        buf[9] = (byte)(ulen >> 16);
+        buf[10] = (byte)(ulen >> 8);
+        buf[11] = (byte)(ulen & 0xFF);
+        Encoding.UTF8.GetBytes(json, 0, json.Length, buf, MagicV2.Length + 4);
         return buf;
     }
 
@@ -275,21 +283,55 @@ public static class CoopSts2Transport
         }
     }
 
-    static bool HasMagicPrefix(byte[]? bytes)
+    static int MatchMagicVersion(byte[]? bytes)
     {
-        if (bytes == null || bytes.Length <= Magic.Length) return false;
-        for (int i = 0; i < Magic.Length; i++)
-            if (bytes[i] != Magic[i]) return false;
-        return true;
+        if (bytes == null || bytes.Length <= 8) return 0;
+        for (int i = 0; i < 7; i++)
+            if (bytes[i] != MagicV2[i]) return 0;
+        if (bytes[7] == MagicV2[7]) return 2;
+        if (bytes[7] == MagicV1[7]) return 1;
+        return 0;
+    }
+
+    static bool TryDecodePacket(byte[] bytes, int ver, out string json)
+    {
+        json = "";
+        if (ver == 2)
+        {
+            if (bytes.Length < 12) return false;
+            int len = (bytes[8] << 24) | (bytes[9] << 16) | (bytes[10] << 8) | bytes[11];
+            if (len <= 0 || 12 + len > bytes.Length) return false;
+            json = Encoding.UTF8.GetString(bytes, 12, len);
+            return true;
+        }
+        if (ver == 1)
+        {
+            // Backwards compatibility with V1 peers even when RitsuLib appends a 36-byte binary trailer:
+            // slice cleanly at the last JSON closing brace '}'!
+            int endIdx = -1;
+            for (int i = bytes.Length - 1; i >= 8; i--)
+            {
+                if (bytes[i] == (byte)'}') { endIdx = i; break; }
+            }
+            if (endIdx < 8) return false;
+            json = Encoding.UTF8.GetString(bytes, 8, endIdx - 8 + 1);
+            return true;
+        }
+        return false;
     }
 
     static bool HostOnPacketReceivedPrefix(ulong senderId, byte[] packetBytes)
     {
-        if (!HasMagicPrefix(packetBytes)) return true;
+        int ver = MatchMagicVersion(packetBytes);
+        if (ver == 0) return true;
         try
         {
-            string json = Encoding.UTF8.GetString(packetBytes, Magic.Length, packetBytes.Length - Magic.Length);
-            _confirmedGuestPeers.Add(senderId);
+            if (!TryDecodePacket(packetBytes, ver, out string json))
+            {
+                GD.PrintErr($"[Sts2CombatAI.Coop] STS2 Host recv truncated/corrupt v{ver} packet (len={packetBytes?.Length ?? 0})");
+                return false;
+            }
+            _confirmedGuestPeers.TryAdd(senderId, 1);
             _hostVerifiedGuestMod = true;
             _lastGuestActivityMs = System.Environment.TickCount64;
             _onHostRecv?.Invoke(senderId, json);
@@ -303,15 +345,20 @@ public static class CoopSts2Transport
 
     static bool ClientOnPacketReceivedPrefix(ulong senderId, byte[] packetBytes)
     {
-        if (!HasMagicPrefix(packetBytes)) return true;
+        int ver = MatchMagicVersion(packetBytes);
+        if (ver == 0) return true;
         try
         {
-            string json = Encoding.UTF8.GetString(packetBytes, Magic.Length, packetBytes.Length - Magic.Length);
+            if (!TryDecodePacket(packetBytes, ver, out string json))
+            {
+                GD.PrintErr($"[Sts2CombatAI.Coop] STS2 Client recv truncated/corrupt v{ver} packet (len={packetBytes?.Length ?? 0})");
+                return false;
+            }
             bool firstContact = !_guestReceivedFromHost;
             _guestReceivedFromHost = true;
             _lastHostActivityMs = System.Environment.TickCount64;
             if (firstContact)
-                GD.Print($"[Sts2CombatAI.Coop] Guest linked to Host {senderId} via native STS2 P2P channel!");
+                GD.Print($"[Sts2CombatAI.Coop] Guest linked to Host {senderId} via native STS2 P2P channel (v{ver})!");
             _onGuestRecv?.Invoke(senderId, json);
         }
         catch (Exception ex)

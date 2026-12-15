@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
 using Godot;
+using MegaCrit.Sts2.Core.Runs;
 
 namespace Sts2CombatAI.Coop;
 
@@ -103,8 +104,147 @@ public static unsafe class CoopNativeCore
         public LiveCoopEnemySnap enemy5;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    struct LiveCoopMapSnap
+    {
+        public byte cur_row;
+        public byte cur_col;
+        public byte map_length;
+        public byte num_rooms;
+        public byte has_second_boss;
+        public byte boss_stage;
+        public byte valid;
+        public byte _pad0;
+        public fixed byte exists[133];
+        public fixed byte point_type[133];
+        public fixed byte child_mask[133];
+        public byte _pad1;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct LiveCoopPlayerExtra
+    {
+        public fixed byte hand_ench_id[10];
+        public fixed byte hand_ench_amt[10];
+        public fixed byte hand_afflictions[10];
+        public fixed byte hand_extra_flags[10];
+        public fixed short hand_misc[10];
+        public fixed byte deck_ench_id[80];
+        public fixed byte deck_ench_amt[80];
+        public byte cards_played_turn;
+        public byte attacks_played_turn;
+        public byte skills_played_turn;
+        public byte manual_cards_played_turn;
+        public byte bound_played_turn;
+        public byte discards_this_turn;
+        public byte shivs_played_turn;
+        public byte exhausted_this_turn;
+        public byte lost_hp_this_turn;
+        public byte pen_nib_ctr;
+        public byte nunchaku_ctr;
+        public byte happy_flower_ctr;
+        public byte pendulum_ctr;
+        public byte tuning_fork_ctr;
+        public byte iron_club_ctr;
+        public byte kusarigama_ctr;
+        public byte relic_flags2;
+        public byte removals_used;
+        public byte elites_killed;
+        public byte winged_boots_charges;
+        public ushort relic_flags;
+        public ushort cards_drawn_combat;
+        public ushort times_damaged_combat;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct LiveCoopEnemyExtra
+    {
+        public byte special_flags;
+        public byte move_state;
+        public fixed byte knockdown_flanking_mult[2];
+        public fixed byte tag_team_extra[2];
+        public fixed byte atk_hits_taken_by_slot[2];
+        public fixed byte impaled_arrows_by_slot[2];
+        public fixed byte strangle_by_slot[2];
+        public fixed byte oblivion_by_slot[2];
+        public fixed byte sic_em_by_slot[2];
+        public fixed byte sandpit_by_slot[2];
+        public byte osty_atk_hits_turn;
+        public byte _pad0;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct LiveCoopCombatExtra
+    {
+        public ushort total_cards_exhausted_combat;
+        public ushort slow_cards_played_since_enemy;
+        public LiveCoopMapSnap map;
+        public LiveCoopPlayerExtra player0;
+        public LiveCoopPlayerExtra player1;
+        public LiveCoopEnemyExtra enemy0;
+        public LiveCoopEnemyExtra enemy1;
+        public LiveCoopEnemyExtra enemy2;
+        public LiveCoopEnemyExtra enemy3;
+        public LiveCoopEnemyExtra enemy4;
+        public LiveCoopEnemyExtra enemy5;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct LiveCoopCardRewardSnap
+    {
+        public byte ascension;
+        public byte act;
+        public byte floor;
+        public byte biome;
+        public byte actor_slot;
+        public byte num_offers;
+        public byte can_reroll;
+        public byte is_select;
+        public byte picks_left;
+        public fixed byte act_boss_idx[2];
+        public byte elites_killed;
+        public fixed byte removals_used[2];
+        public fixed byte winged_boots_charges[2];
+        public fixed short offer_ids[8];
+        public fixed byte offer_upg[8];
+        public fixed byte offer_ench_id[8];
+        public fixed byte offer_ench_amt[8];
+        public fixed byte offer_rarity[8];
+        public LiveCoopMapSnap map;
+        public LiveCoopPlayerSnap player0;
+        public LiveCoopPlayerSnap player1;
+        public fixed byte deck_ench_id_0[80];
+        public fixed byte deck_ench_id_1[80];
+        public fixed byte deck_ench_amt_0[80];
+        public fixed byte deck_ench_amt_1[80];
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct LiveCoopMapEvalSnap
+    {
+        public byte ascension;
+        public byte act;
+        public byte floor;
+        public byte biome;
+        public fixed byte act_boss_idx[2];
+        public byte elites_killed;
+        public byte _pad0;
+        public fixed byte removals_used[2];
+        public fixed byte winged_boots_charges[2];
+        public LiveCoopMapSnap map;
+        public LiveCoopPlayerSnap player0;
+        public LiveCoopPlayerSnap player1;
+        public fixed byte deck_ench_id_0[80];
+        public fixed byte deck_ench_id_1[80];
+        public fixed byte deck_ench_amt_0[80];
+        public fixed byte deck_ench_amt_1[80];
+    }
+
     [DllImport(LibPath, CallingConvention = CallingConvention.Cdecl)]
     static extern void coop_live_snap_sizes(out int playerSz, out int enemySz, out int combatSz);
+
+    [DllImport(LibPath, CallingConvention = CallingConvention.Cdecl)]
+    static extern void coop_live_ext_sizes(out int playerExtSz, out int enemyExtSz, out int combatExtSz, out int cardRewSz, out int mapEvalSz);
 
     [DllImport(LibPath, CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi)]
     static extern IntPtr coop_net_load([MarshalAs(UnmanagedType.LPUTF8Str)] string binPath, int useInt8);
@@ -116,9 +256,10 @@ public static unsafe class CoopNativeCore
     static extern int coop_net_version(IntPtr handle);
 
     [DllImport(LibPath, CallingConvention = CallingConvention.Cdecl)]
-    static extern int coop_net_eval_live_combat(
+    static extern int coop_net_eval_live_combat_ext(
         IntPtr handle,
         LiveCoopCombatSnap* snap,
+        LiveCoopCombatExtra* ext,
         out int outNumCands,
         int* outCandJointIds,
         float* outCandLogits,
@@ -129,9 +270,38 @@ public static unsafe class CoopNativeCore
         out float outAuxHp1,
         int useMt);
 
+    [DllImport(LibPath, CallingConvention = CallingConvention.Cdecl)]
+    static extern int coop_net_eval_live_card_reward(
+        IntPtr handle,
+        LiveCoopCardRewardSnap* snap,
+        out int outNumCands,
+        int* outCandJointIds,
+        float* outCandLogits,
+        out float outVWin,
+        out float outVMile,
+        out float outVCombat,
+        int useMt);
+
+    [DllImport(LibPath, CallingConvention = CallingConvention.Cdecl)]
+    static extern int coop_net_eval_live_map(
+        IntPtr handle,
+        LiveCoopMapEvalSnap* snap,
+        out int outNumCands,
+        int* outCandJointIds,
+        float* outCandLogits,
+        out float outVWin,
+        out float outVMile,
+        out float outVCombat,
+        int useMt);
+
     static readonly object _lock = new();
     static IntPtr _netHandle = IntPtr.Zero;
     static string _loadedPath = "";
+    static long _lastMismatchLogMs;
+
+    public readonly record struct CardRewardOfferInput(int CardId, bool Upgraded, byte EnchId, byte EnchAmt, byte Rarity);
+    public readonly record struct CardRewardScoredItem(int OfferIdx, bool IsSkip, bool IsReroll, int LocalActId, float Logit, float Prob);
+    public readonly record struct MapScoredItem(int Col, int LocalActId, float Logit, float Prob);
 
     public static bool IsLoaded => _netHandle != IntPtr.Zero;
     public static string LoadedPath => _loadedPath;
@@ -152,6 +322,17 @@ public static unsafe class CoopNativeCore
                 if (pSz != csP || eSz != csE || cSz != csC)
                 {
                     GD.PrintErr($"[Sts2CombatAI.Coop] Native ABI mismatch! C++=({pSz},{eSz},{cSz}) vs C#=({csP},{csE},{csC})");
+                    return false;
+                }
+                coop_live_ext_sizes(out int pExtSz, out int eExtSz, out int cExtSz, out int crSz, out int mapEvalSz);
+                int csPExt = sizeof(LiveCoopPlayerExtra);
+                int csEExt = sizeof(LiveCoopEnemyExtra);
+                int csCExt = sizeof(LiveCoopCombatExtra);
+                int csCr = sizeof(LiveCoopCardRewardSnap);
+                int csMapEval = sizeof(LiveCoopMapEvalSnap);
+                if (pExtSz != csPExt || eExtSz != csEExt || cExtSz != csCExt || crSz != csCr || mapEvalSz != csMapEval)
+                {
+                    GD.PrintErr($"[Sts2CombatAI.Coop] Native Ext ABI mismatch! C++=({pExtSz},{eExtSz},{cExtSz},{crSz},{mapEvalSz}) vs C#=({csPExt},{csEExt},{csCExt},{csCr},{csMapEval})");
                     return false;
                 }
 
@@ -316,6 +497,93 @@ public static unsafe class CoopNativeCore
         }
     }
 
+    static void FillMapSnap(ref LiveCoopMapSnap dst, CoopMapSnap? src)
+    {
+        if (src == null || !src.Valid) return;
+        dst.cur_row = src.CurRow;
+        dst.cur_col = src.CurCol;
+        dst.map_length = src.MapLength;
+        dst.num_rooms = src.NumRooms;
+        dst.has_second_boss = (byte)(src.HasSecondBoss ? 1 : 0);
+        dst.boss_stage = src.BossStage;
+        dst.valid = 1;
+        if (src.Exists != null)
+        {
+            int n = Math.Min(133, src.Exists.Length);
+            for (int i = 0; i < n; i++) dst.exists[i] = src.Exists[i];
+        }
+        if (src.PointType != null)
+        {
+            int n = Math.Min(133, src.PointType.Length);
+            for (int i = 0; i < n; i++) dst.point_type[i] = src.PointType[i];
+        }
+        if (src.ChildMask != null)
+        {
+            int n = Math.Min(133, src.ChildMask.Length);
+            for (int i = 0; i < n; i++) dst.child_mask[i] = src.ChildMask[i];
+        }
+    }
+
+    static void FillPlayerExtra(ref LiveCoopPlayerExtra dst, CoopPlayerSnap src, int elitesKilled)
+    {
+        int nh = src.HandCardIds != null ? Math.Min(10, src.HandCardIds.Length) : 0;
+        for (int i = 0; i < nh; i++)
+        {
+            if (src.HandEnchIds != null && i < src.HandEnchIds.Length) dst.hand_ench_id[i] = src.HandEnchIds[i];
+            if (src.HandEnchAmts != null && i < src.HandEnchAmts.Length) dst.hand_ench_amt[i] = src.HandEnchAmts[i];
+            if (src.HandAfflictions != null && i < src.HandAfflictions.Length) dst.hand_afflictions[i] = src.HandAfflictions[i];
+            if (src.HandExtraFlags != null && i < src.HandExtraFlags.Length) dst.hand_extra_flags[i] = src.HandExtraFlags[i];
+            if (src.HandMisc != null && i < src.HandMisc.Length) dst.hand_misc[i] = src.HandMisc[i];
+        }
+        int ndk = src.DeckCardIds != null ? Math.Min(80, src.DeckCardIds.Length) : 0;
+        for (int i = 0; i < ndk; i++)
+        {
+            if (src.DeckEnchIds != null && i < src.DeckEnchIds.Length) dst.deck_ench_id[i] = src.DeckEnchIds[i];
+            if (src.DeckEnchAmts != null && i < src.DeckEnchAmts.Length) dst.deck_ench_amt[i] = src.DeckEnchAmts[i];
+        }
+        dst.cards_played_turn = (byte)Math.Clamp(src.CardsPlayedTurn, 0, 255);
+        dst.attacks_played_turn = (byte)Math.Clamp(src.AttacksPlayedTurn, 0, 255);
+        dst.skills_played_turn = (byte)Math.Clamp(src.SkillsPlayedTurn, 0, 255);
+        dst.manual_cards_played_turn = (byte)Math.Clamp(src.ManualCardsPlayedTurn, 0, 255);
+        dst.bound_played_turn = (byte)Math.Clamp(src.BoundPlayedTurn, 0, 255);
+        dst.discards_this_turn = (byte)Math.Clamp(src.DiscardsThisTurn, 0, 255);
+        dst.shivs_played_turn = (byte)Math.Clamp(src.ShivsPlayedTurn, 0, 255);
+        dst.exhausted_this_turn = (byte)(src.ExhaustedThisTurn ? 1 : 0);
+        dst.lost_hp_this_turn = (byte)(src.LostHpThisTurn ? 1 : 0);
+        dst.pen_nib_ctr = (byte)Math.Clamp(src.PenNibCtr, 0, 10);
+        dst.nunchaku_ctr = (byte)Math.Clamp(src.NunchakuCtr, 0, 10);
+        dst.happy_flower_ctr = (byte)Math.Clamp(src.HappyFlowerCtr, 0, 3);
+        dst.pendulum_ctr = (byte)Math.Clamp(src.PendulumCtr, 0, 3);
+        dst.tuning_fork_ctr = (byte)Math.Clamp(src.TuningForkCtr, 0, 10);
+        dst.iron_club_ctr = (byte)Math.Clamp(src.IronClubCtr, 0, 4);
+        dst.kusarigama_ctr = (byte)Math.Clamp(src.KusarigamaCtr, 0, 3);
+        dst.relic_flags = src.RelicFlags;
+        dst.relic_flags2 = src.RelicFlags2;
+        dst.removals_used = (byte)Math.Clamp(src.RemovalsUsed, 0, 255);
+        dst.elites_killed = (byte)Math.Clamp(elitesKilled, 0, 255);
+        dst.winged_boots_charges = (byte)Math.Clamp(src.WingedBootsCharges, 0, 10);
+        dst.cards_drawn_combat = (ushort)Math.Clamp(src.CardsDrawnCombat, 0, 65000);
+        dst.times_damaged_combat = (ushort)Math.Clamp(src.TimesDamagedCombat, 0, 65000);
+    }
+
+    static void FillEnemyExtra(ref LiveCoopEnemyExtra dst, CoopEnemySnap src)
+    {
+        dst.special_flags = src.SpecialFlags;
+        dst.move_state = src.MoveState;
+        dst.osty_atk_hits_turn = src.OstyAtkHitsTurn;
+        for (int s = 0; s < 2; s++)
+        {
+            dst.knockdown_flanking_mult[s] = (src.KnockdownFlankingMult != null && s < src.KnockdownFlankingMult.Length) ? Math.Max((byte)1, src.KnockdownFlankingMult[s]) : (byte)1;
+            dst.tag_team_extra[s] = (src.TagTeamExtra != null && s < src.TagTeamExtra.Length) ? src.TagTeamExtra[s] : (byte)0;
+            dst.atk_hits_taken_by_slot[s] = (src.AtkHitsBySlot != null && s < src.AtkHitsBySlot.Length) ? src.AtkHitsBySlot[s] : (byte)0;
+            dst.impaled_arrows_by_slot[s] = (src.ImpaledArrowsBySlot != null && s < src.ImpaledArrowsBySlot.Length) ? src.ImpaledArrowsBySlot[s] : (byte)0;
+            dst.strangle_by_slot[s] = (src.StrangleBySlot != null && s < src.StrangleBySlot.Length) ? src.StrangleBySlot[s] : (byte)0;
+            dst.oblivion_by_slot[s] = (src.OblivionBySlot != null && s < src.OblivionBySlot.Length) ? src.OblivionBySlot[s] : (byte)0;
+            dst.sic_em_by_slot[s] = (src.SicEmBySlot != null && s < src.SicEmBySlot.Length) ? src.SicEmBySlot[s] : (byte)0;
+            dst.sandpit_by_slot[s] = (src.SandpitBySlot != null && s < src.SandpitBySlot.Length) ? src.SandpitBySlot[s] : (byte)0;
+        }
+    }
+
     public static CoopActionCmdMsg? EvalLiveCombat(CoopHostSnapshot snap)
     {
         IntPtr handle = _netHandle;
@@ -358,6 +626,7 @@ public static unsafe class CoopNativeCore
         }
 
         LiveCoopCombatSnap cs = default;
+        LiveCoopCombatExtra ext = default;
         cs.ascension = (byte)Math.Clamp(snap.Ascension, 0, 20);
         cs.act = (byte)Math.Clamp(snap.Act, 1, 3);
         cs.floor = (byte)Math.Clamp(snap.Floor, 0, 60);
@@ -367,20 +636,24 @@ public static unsafe class CoopNativeCore
         if (snap.ActBossIdx != null && snap.ActBossIdx.Length > 0) cs.act_boss_idx[0] = (byte)Math.Clamp(snap.ActBossIdx[0], 0, 255);
         if (snap.ActBossIdx != null && snap.ActBossIdx.Length > 1) cs.act_boss_idx[1] = (byte)Math.Clamp(snap.ActBossIdx[1], 0, 255);
 
+        ext.total_cards_exhausted_combat = (ushort)Math.Clamp(snap.TotalCardsExhaustedCombat, 0, 65000);
+        ext.slow_cards_played_since_enemy = (ushort)Math.Clamp(snap.SlowCardsPlayedSinceEnemy, 0, 65000);
+        FillMapSnap(ref ext.map, snap.Map);
+
         if (snap.Players != null)
         {
-            if (snap.Players.Length > 0) FillPlayer(ref cs.player0, snap.Players[0]);
-            if (snap.Players.Length > 1) FillPlayer(ref cs.player1, snap.Players[1]);
+            if (snap.Players.Length > 0) { FillPlayer(ref cs.player0, snap.Players[0]); FillPlayerExtra(ref ext.player0, snap.Players[0], snap.ElitesKilled); }
+            if (snap.Players.Length > 1) { FillPlayer(ref cs.player1, snap.Players[1]); FillPlayerExtra(ref ext.player1, snap.Players[1], snap.ElitesKilled); }
         }
 
         int ne = snap.Enemies != null ? Math.Min(6, snap.Enemies.Length) : 0;
         cs.num_enemies = (byte)ne;
-        if (ne > 0) FillEnemy(ref cs.enemy0, snap.Enemies![0]);
-        if (ne > 1) FillEnemy(ref cs.enemy1, snap.Enemies![1]);
-        if (ne > 2) FillEnemy(ref cs.enemy2, snap.Enemies![2]);
-        if (ne > 3) FillEnemy(ref cs.enemy3, snap.Enemies![3]);
-        if (ne > 4) FillEnemy(ref cs.enemy4, snap.Enemies![4]);
-        if (ne > 5) FillEnemy(ref cs.enemy5, snap.Enemies![5]);
+        if (ne > 0) { FillEnemy(ref cs.enemy0, snap.Enemies![0]); FillEnemyExtra(ref ext.enemy0, snap.Enemies![0]); }
+        if (ne > 1) { FillEnemy(ref cs.enemy1, snap.Enemies![1]); FillEnemyExtra(ref ext.enemy1, snap.Enemies![1]); }
+        if (ne > 2) { FillEnemy(ref cs.enemy2, snap.Enemies![2]); FillEnemyExtra(ref ext.enemy2, snap.Enemies![2]); }
+        if (ne > 3) { FillEnemy(ref cs.enemy3, snap.Enemies![3]); FillEnemyExtra(ref ext.enemy3, snap.Enemies![3]); }
+        if (ne > 4) { FillEnemy(ref cs.enemy4, snap.Enemies![4]); FillEnemyExtra(ref ext.enemy4, snap.Enemies![4]); }
+        if (ne > 5) { FillEnemy(ref cs.enemy5, snap.Enemies![5]); FillEnemyExtra(ref ext.enemy5, snap.Enemies![5]); }
 
         int* cJointIds = stackalloc int[MaxCoopCands];
         float* cLogits = stackalloc float[MaxCoopCands];
@@ -391,8 +664,8 @@ public static unsafe class CoopNativeCore
         lock (_lock)
         {
             if (_netHandle == IntPtr.Zero) return null;
-            ok = coop_net_eval_live_combat(
-                _netHandle, &cs,
+            ok = coop_net_eval_live_combat_ext(
+                _netHandle, &cs, &ext,
                 out nEncCands, cJointIds, cLogits,
                 out vWin, out vMile, out vCombat, out auxHp0, out auxHp1,
                 useMt: 1);
@@ -424,10 +697,66 @@ public static unsafe class CoopNativeCore
         }
 
         var matched = new List<(CoopLegalCandidateSnap Cand, float Logit)>(liveCands.Length);
+        int unmatchedNonDup = 0;
+        var seenCardGroup = new HashSet<(int slot, int cardId, int tgt)>();
         foreach (var lc in liveCands)
         {
             if (logitByJoint.TryGetValue(lc.JointActionId, out float lg))
+            {
                 matched.Add((lc, lg));
+                if (lc.CardId > 0) seenCardGroup.Add((lc.Slot, lc.CardId, lc.TargetIndex));
+            }
+            else if ((lc.ActionKind == "play_card" || lc.ActionKind == "play_card_ally") &&
+                     lc.HandIndex > 0 && snap.Players != null && lc.Slot >= 0 && lc.Slot < snap.Players.Length)
+            {
+                // Duplicate hand card fallback: if C++ encoder deduplicated hand[i] into an earlier identical copy hand[j]
+                // (e.g. when hand[0] is unplayable or already deduped), borrow the earlier copy's logit so live-legal hand[i] is never dropped!
+                var ps = snap.Players[lc.Slot];
+                bool foundDup = false;
+                if (ps.HandCardIds != null && lc.HandIndex < ps.HandCardIds.Length)
+                {
+                    bool upgI = ps.HandUpgraded != null && lc.HandIndex < ps.HandUpgraded.Length && ps.HandUpgraded[lc.HandIndex];
+                    for (int j = 0; j < lc.HandIndex; j++)
+                    {
+                        if (ps.HandCardIds[j] != lc.CardId) continue;
+                        bool upgJ = ps.HandUpgraded != null && j < ps.HandUpgraded.Length && ps.HandUpgraded[j];
+                        int costJ = (ps.HandCosts != null && j < ps.HandCosts.Length) ? ps.HandCosts[j] : lc.EnergyCost;
+                        int starJ = (ps.HandStarCosts != null && j < ps.HandStarCosts.Length) ? ps.HandStarCosts[j] : lc.StarCost;
+                        if (upgJ != upgI || costJ != lc.EnergyCost || starJ != lc.StarCost) continue;
+                        int altLocal = lc.ActionKind == "play_card_ally"
+                            ? (450 + j)
+                            : (1 + j * 6 + Math.Clamp(lc.TargetIndex >= 0 ? lc.TargetIndex : 0, 0, 5));
+                        int altJoint = lc.Slot * 512 + altLocal;
+                        if (logitByJoint.TryGetValue(altJoint, out float dupLg))
+                        {
+                            if (!seenCardGroup.Contains((lc.Slot, lc.CardId, lc.TargetIndex)))
+                            {
+                                matched.Add((lc, dupLg));
+                                seenCardGroup.Add((lc.Slot, lc.CardId, lc.TargetIndex));
+                            }
+                            foundDup = true;
+                            break;
+                        }
+                    }
+                }
+                if (!foundDup && (lc.CardId == 0 || !seenCardGroup.Contains((lc.Slot, lc.CardId, lc.TargetIndex))))
+                {
+                    unmatchedNonDup++;
+                }
+            }
+            else if (lc.CardId == 0 || !seenCardGroup.Contains((lc.Slot, lc.CardId, lc.TargetIndex)))
+            {
+                unmatchedNonDup++;
+            }
+        }
+        if (unmatchedNonDup > 0)
+        {
+            long nowMs = System.Environment.TickCount64;
+            if (nowMs - _lastMismatchLogMs >= 4000)
+            {
+                _lastMismatchLogMs = nowMs;
+                GD.Print($"[Sts2CombatAI.Coop] Combat cand diff: matched={matched.Count}/{liveCands.Length} enc={nEncCands} unmatchedNonDup={unmatchedNonDup}");
+            }
         }
 
         if (matched.Count == 0)
@@ -556,5 +885,264 @@ public static unsafe class CoopNativeCore
             Slot0Options = slot0Opts,
             Slot1Options = slot1Opts,
         };
+    }
+
+    /// <summary>
+    /// Evaluates 2P Card Rewards (3/4/5/8-pick-1 + Driftwood Reroll + Skip) directly using STSN-2P INT8!
+    /// Knows ALL 43 MultiplayerOnly cards, both players' full decks/relics/HP/characters, and 2P boss/biome scaling.
+    /// </summary>
+    public static bool EvalLiveCardReward(
+        RunState rs,
+        int actorSlot,
+        IReadOnlyList<CardRewardOfferInput> offers,
+        bool canSkip,
+        bool canReroll,
+        int remainingPicks,
+        out float vWin,
+        out List<CardRewardScoredItem> results)
+    {
+        vWin = -1f;
+        results = new List<CardRewardScoredItem>();
+        if (_netHandle == IntPtr.Zero || rs == null || rs.Players.Count != 2 || offers == null || offers.Count == 0)
+            return false;
+
+        int slot = (actorSlot == 1) ? 1 : 0;
+        var macroPlayers = CoopStateExtractor.ExtractMacroPlayers(rs);
+        var mapSnap = CoopStateExtractor.ExtractMapSnap(rs, isMapPhase: false);
+        int elitesKilled = CoopStateExtractor.ExtractElitesKilled(rs);
+
+        LiveCoopCardRewardSnap baseSnap = default;
+        baseSnap.ascension = (byte)Math.Clamp(rs.AscensionLevel, 0, 20);
+        baseSnap.act = (byte)Math.Clamp(rs.CurrentActIndex + 1, 1, 3);
+        baseSnap.floor = (byte)Math.Clamp(rs.TotalFloor - (rs.CurrentActIndex + 1), 0, 60);
+        baseSnap.biome = (byte)Math.Clamp(E2Ev3ModAdvisor.BiomeOf(rs), 0, 3);
+        baseSnap.actor_slot = (byte)slot;
+        baseSnap.can_reroll = (byte)(canReroll ? 1 : 0);
+        baseSnap.is_select = (byte)(canSkip ? 0 : 1);
+        baseSnap.picks_left = (byte)Math.Clamp(remainingPicks, 1, 4);
+        baseSnap.act_boss_idx[0] = (byte)Math.Clamp(E2Ev3ModAdvisor.BossIdxOf(rs.Act?.BossEncounter), 0, 255);
+        baseSnap.act_boss_idx[1] = (byte)Math.Clamp(E2Ev3ModAdvisor.BossIdxOf(rs.Act?.SecondBossEncounter), 0, 255);
+        baseSnap.elites_killed = (byte)Math.Clamp(elitesKilled, 0, 255);
+        baseSnap.removals_used[0] = (byte)Math.Clamp(macroPlayers[0].RemovalsUsed, 0, 255);
+        baseSnap.removals_used[1] = (byte)Math.Clamp(macroPlayers[1].RemovalsUsed, 0, 255);
+        baseSnap.winged_boots_charges[0] = (byte)Math.Clamp(macroPlayers[0].WingedBootsCharges, 0, 10);
+        baseSnap.winged_boots_charges[1] = (byte)Math.Clamp(macroPlayers[1].WingedBootsCharges, 0, 10);
+        FillMapSnap(ref baseSnap.map, mapSnap);
+
+        FillPlayer(ref baseSnap.player0, macroPlayers[0]);
+        FillPlayer(ref baseSnap.player1, macroPlayers[1]);
+        if (macroPlayers[0].DeckEnchIds != null)
+        {
+            int n0 = Math.Min(80, macroPlayers[0].DeckEnchIds.Length);
+            for (int i = 0; i < n0; i++)
+            {
+                baseSnap.deck_ench_id_0[i] = macroPlayers[0].DeckEnchIds[i];
+                if (macroPlayers[0].DeckEnchAmts != null && i < macroPlayers[0].DeckEnchAmts.Length)
+                    baseSnap.deck_ench_amt_0[i] = macroPlayers[0].DeckEnchAmts[i];
+            }
+        }
+        if (macroPlayers[1].DeckEnchIds != null)
+        {
+            int n1 = Math.Min(80, macroPlayers[1].DeckEnchIds.Length);
+            for (int i = 0; i < n1; i++)
+            {
+                baseSnap.deck_ench_id_1[i] = macroPlayers[1].DeckEnchIds[i];
+                if (macroPlayers[1].DeckEnchAmts != null && i < macroPlayers[1].DeckEnchAmts.Length)
+                    baseSnap.deck_ench_amt_1[i] = macroPlayers[1].DeckEnchAmts[i];
+            }
+        }
+
+        int* cJointIds = stackalloc int[MaxCoopCands];
+        float* cLogits = stackalloc float[MaxCoopCands];
+
+        var raw = new List<(int offerIdx, bool isSkip, bool isReroll, int localAct, float score)>(offers.Count + 2);
+        if (offers.Count <= 8)
+        {
+            LiveCoopCardRewardSnap snap = baseSnap;
+            snap.num_offers = (byte)offers.Count;
+            for (int j = 0; j < offers.Count; j++)
+            {
+                var o = offers[j];
+                snap.offer_ids[j] = (short)o.CardId;
+                snap.offer_upg[j] = (byte)(o.Upgraded ? 1 : 0);
+                snap.offer_ench_id[j] = o.EnchId;
+                snap.offer_ench_amt[j] = o.EnchAmt;
+                snap.offer_rarity[j] = o.Rarity > 0 ? o.Rarity : (byte)2;
+            }
+
+            int ok;
+            int nc;
+            float vw;
+            lock (_lock)
+            {
+                if (_netHandle == IntPtr.Zero) return false;
+                ok = coop_net_eval_live_card_reward(_netHandle, &snap, out nc, cJointIds, cLogits, out vw, out _, out _, useMt: 1);
+            }
+            if (ok == 0 || nc <= 0) return false;
+            vWin = Math.Clamp(vw, 0f, 1f);
+
+            int stride = slot * 512;
+            for (int k = 0; k < nc && k < MaxCoopCands; k++)
+            {
+                int jid = cJointIds[k];
+                if (jid < stride || jid >= stride + 512) continue;
+                int lact = jid - stride;
+                if (lact >= 119 && lact < 119 + Math.Min(4, offers.Count))
+                    raw.Add((lact - 119, false, false, lact, cLogits[k]));
+                else if (lact >= 470 && lact < 470 + offers.Count && (lact - 470) >= 4)
+                    raw.Add((lact - 470, false, false, lact, cLogits[k]));
+                else if (lact == 411 && canReroll)
+                    raw.Add((-1, false, true, lact, cLogits[k]));
+                else if (lact == 123 && canSkip)
+                    raw.Add((-1, true, false, lact, cLogits[k]));
+            }
+        }
+        else
+        {
+            // >8 offers: evaluate in 4-card slices calibrated against Skip (localAct==123)
+            for (int off = 0; off < offers.Count; off += 4)
+            {
+                LiveCoopCardRewardSnap snap = baseSnap;
+                int cnt = Math.Min(4, offers.Count - off);
+                snap.num_offers = (byte)cnt;
+                snap.is_select = 0; // force Skip anchor in each slice
+                for (int j = 0; j < cnt; j++)
+                {
+                    var o = offers[off + j];
+                    snap.offer_ids[j] = (short)o.CardId;
+                    snap.offer_upg[j] = (byte)(o.Upgraded ? 1 : 0);
+                    snap.offer_ench_id[j] = o.EnchId;
+                    snap.offer_ench_amt[j] = o.EnchAmt;
+                    snap.offer_rarity[j] = o.Rarity > 0 ? o.Rarity : (byte)2;
+                }
+                int ok;
+                int nc;
+                float vw;
+                lock (_lock)
+                {
+                    if (_netHandle == IntPtr.Zero) return false;
+                    ok = coop_net_eval_live_card_reward(_netHandle, &snap, out nc, cJointIds, cLogits, out vw, out _, out _, useMt: 1);
+                }
+                if (ok == 0 || nc <= 0) return false;
+                vWin = Math.Clamp(vw, 0f, 1f);
+                int stride = slot * 512;
+                float skipL = 0f;
+                for (int k = 0; k < nc && k < MaxCoopCands; k++)
+                    if (cJointIds[k] == stride + 123) { skipL = cLogits[k]; break; }
+                for (int k = 0; k < nc && k < MaxCoopCands; k++)
+                {
+                    int lact = cJointIds[k] - stride;
+                    if (lact >= 119 && lact < 119 + cnt)
+                        raw.Add((off + (lact - 119), false, false, lact, cLogits[k] - skipL));
+                }
+            }
+            if (canSkip) raw.Add((-1, true, false, 123, 0f));
+        }
+
+        if (raw.Count == 0) return false;
+        float maxS = raw[0].score;
+        for (int i = 1; i < raw.Count; i++) if (raw[i].score > maxS) maxS = raw[i].score;
+        double sumE = 0.0;
+        var exps = new double[raw.Count];
+        for (int i = 0; i < raw.Count; i++) { exps[i] = Math.Exp(raw[i].score - maxS); sumE += exps[i]; }
+        float inv = sumE > 0.0 ? (float)(1.0 / sumE) : 1f / raw.Count;
+        for (int i = 0; i < raw.Count; i++)
+        {
+            var r0 = raw[i];
+            results.Add(new CardRewardScoredItem(r0.offerIdx, r0.isSkip, r0.isReroll, r0.localAct, r0.score, (float)exps[i] * inv));
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// Evaluates Shared 2P Team Map Routing directly using STSN-2P INT8!
+    /// Symmetric across both players so Host and Guest ALWAYS receive the 100% IDENTICAL
+    /// recommended map node, probabilities, and team WinProb!
+    /// </summary>
+    public static bool EvalLiveMap(
+        RunState rs,
+        out float vWin,
+        out List<MapScoredItem> results)
+    {
+        vWin = -1f;
+        results = new List<MapScoredItem>();
+        if (_netHandle == IntPtr.Zero || rs == null || rs.Players.Count != 2)
+            return false;
+
+        var mapSnap = CoopStateExtractor.ExtractMapSnap(rs, isMapPhase: true);
+        if (!mapSnap.Valid) return false;
+
+        var macroPlayers = CoopStateExtractor.ExtractMacroPlayers(rs);
+        int elitesKilled = CoopStateExtractor.ExtractElitesKilled(rs);
+
+        LiveCoopMapEvalSnap snap = default;
+        snap.ascension = (byte)Math.Clamp(rs.AscensionLevel, 0, 20);
+        snap.act = (byte)Math.Clamp(rs.CurrentActIndex + 1, 1, 3);
+        snap.floor = (byte)Math.Clamp(rs.TotalFloor - (rs.CurrentActIndex + 1), 0, 60);
+        snap.biome = (byte)Math.Clamp(E2Ev3ModAdvisor.BiomeOf(rs), 0, 3);
+        snap.act_boss_idx[0] = (byte)Math.Clamp(E2Ev3ModAdvisor.BossIdxOf(rs.Act?.BossEncounter), 0, 255);
+        snap.act_boss_idx[1] = (byte)Math.Clamp(E2Ev3ModAdvisor.BossIdxOf(rs.Act?.SecondBossEncounter), 0, 255);
+        snap.elites_killed = (byte)Math.Clamp(elitesKilled, 0, 255);
+        snap.removals_used[0] = (byte)Math.Clamp(macroPlayers[0].RemovalsUsed, 0, 255);
+        snap.removals_used[1] = (byte)Math.Clamp(macroPlayers[1].RemovalsUsed, 0, 255);
+        snap.winged_boots_charges[0] = (byte)Math.Clamp(macroPlayers[0].WingedBootsCharges, 0, 10);
+        snap.winged_boots_charges[1] = (byte)Math.Clamp(macroPlayers[1].WingedBootsCharges, 0, 10);
+        FillMapSnap(ref snap.map, mapSnap);
+
+        FillPlayer(ref snap.player0, macroPlayers[0]);
+        FillPlayer(ref snap.player1, macroPlayers[1]);
+        if (macroPlayers[0].DeckEnchIds != null)
+        {
+            int n0 = Math.Min(80, macroPlayers[0].DeckEnchIds.Length);
+            for (int i = 0; i < n0; i++)
+            {
+                snap.deck_ench_id_0[i] = macroPlayers[0].DeckEnchIds[i];
+                if (macroPlayers[0].DeckEnchAmts != null && i < macroPlayers[0].DeckEnchAmts.Length)
+                    snap.deck_ench_amt_0[i] = macroPlayers[0].DeckEnchAmts[i];
+            }
+        }
+        if (macroPlayers[1].DeckEnchIds != null)
+        {
+            int n1 = Math.Min(80, macroPlayers[1].DeckEnchIds.Length);
+            for (int i = 0; i < n1; i++)
+            {
+                snap.deck_ench_id_1[i] = macroPlayers[1].DeckEnchIds[i];
+                if (macroPlayers[1].DeckEnchAmts != null && i < macroPlayers[1].DeckEnchAmts.Length)
+                    snap.deck_ench_amt_1[i] = macroPlayers[1].DeckEnchAmts[i];
+            }
+        }
+
+        int* cJointIds = stackalloc int[MaxCoopCands];
+        float* cLogits = stackalloc float[MaxCoopCands];
+        int ok;
+        int nc;
+        float vw;
+        lock (_lock)
+        {
+            if (_netHandle == IntPtr.Zero) return false;
+            ok = coop_net_eval_live_map(_netHandle, &snap, out nc, cJointIds, cLogits, out vw, out _, out _, useMt: 1);
+        }
+        if (ok == 0 || nc <= 0) return false;
+        vWin = Math.Clamp(vw, 0f, 1f);
+
+        // Shared map candidates use local_act in [112..118] (col = lact - 112), joint_id = 1024 + lact (or lact)
+        var raw = new List<(int col, int lact, float lg)>(7);
+        for (int k = 0; k < nc && k < MaxCoopCands; k++)
+        {
+            int lact = cJointIds[k] & 511;
+            if (lact >= 112 && lact <= 118)
+                raw.Add((lact - 112, lact, cLogits[k]));
+        }
+        if (raw.Count == 0) return false;
+
+        float maxS = raw[0].lg;
+        for (int i = 1; i < raw.Count; i++) if (raw[i].lg > maxS) maxS = raw[i].lg;
+        double sumE = 0.0;
+        var exps = new double[raw.Count];
+        for (int i = 0; i < raw.Count; i++) { exps[i] = Math.Exp(raw[i].lg - maxS); sumE += exps[i]; }
+        float inv = sumE > 0.0 ? (float)(1.0 / sumE) : 1f / raw.Count;
+        for (int i = 0; i < raw.Count; i++)
+            results.Add(new MapScoredItem(raw[i].col, raw[i].lact, raw[i].lg, (float)exps[i] * inv));
+        return true;
     }
 }

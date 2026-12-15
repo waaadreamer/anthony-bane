@@ -530,7 +530,7 @@ public static unsafe partial class E2Ev3ModAdvisor
         ["NONUPEIPE"] = 104, ["TANX"] = 105, ["VAKUU"] = 106, ["DARV"] = 107,
     };
 
-    static short CardMiscOf(CardModel c, int totalCardsPlayedCombat = 0, HashSet<CardModel>? playedThisTurn = null, int roundNum = 1)
+    internal static short CardMiscOf(CardModel c, int totalCardsPlayedCombat = 0, HashSet<CardModel>? playedThisTurn = null, int roundNum = 1)
     {
         try
         {
@@ -643,7 +643,7 @@ public static unsafe partial class E2Ev3ModAdvisor
         return 0;
     }
 
-    static byte AfflictionFlagsOf(CardModel c)
+    internal static byte AfflictionFlagsOf(CardModel c)
     {
         try
         {
@@ -690,7 +690,7 @@ public static unsafe partial class E2Ev3ModAdvisor
     static int PowerIdOf(PowerModel? p) => p != null && E2Ev3Ids.Powers.TryGetValue(p.Id.Entry, out int id) ? id : 0;
     static int RelicIdOf(RelicModel? r) => r != null && E2Ev3Ids.Relics.TryGetValue(r.Id.Entry, out int id) ? id : 0;
     static int PotionIdOf(PotionModel? p) => p != null && E2Ev3Ids.Potions.TryGetValue(p.Id.Entry, out int id) ? id : 0;
-    static byte EnchantIdOf(CardModel? c)
+    internal static byte EnchantIdOf(CardModel? c)
     {
         try
         {
@@ -700,12 +700,12 @@ public static unsafe partial class E2Ev3ModAdvisor
         catch { }
         return 0;
     }
-    static byte EnchantAmtOf(CardModel? c)
+    internal static byte EnchantAmtOf(CardModel? c)
     {
         try { return c?.Enchantment != null ? (byte)Math.Clamp(c.Enchantment.Amount, 0, 255) : (byte)0; }
         catch { return 0; }
     }
-    static byte CardRarityByte(CardModel? c) => c?.Rarity switch
+    internal static byte CardRarityByte(CardModel? c) => c?.Rarity switch
     {
         CardRarity.Common => 2,
         CardRarity.Uncommon => 3,
@@ -751,7 +751,7 @@ public static unsafe partial class E2Ev3ModAdvisor
     static readonly FieldInfo? GeneticAlgIncBlockField =
         typeof(MegaCrit.Sts2.Core.Models.Cards.GeneticAlgorithm).GetField("_increasedBlock", BindingFlags.Instance | BindingFlags.NonPublic);
 
-    static short PowerSyncAmtOf(PowerModel pw)
+    internal static short PowerSyncAmtOf(PowerModel pw)
     {
         if (pw is MegaCrit.Sts2.Core.Models.Powers.ToricToughnessPower ttp &&
             ttp.DynamicVars.TryGetValue("Block", out var bv))
@@ -1851,7 +1851,7 @@ public static unsafe partial class E2Ev3ModAdvisor
         catch { }
     }
 
-    static int BossIdxOf(EncounterModel? enc) => (enc?.Id.Entry ?? "") switch
+    internal static int BossIdxOf(EncounterModel? enc) => (enc?.Id.Entry ?? "") switch
     {
         "CEREMONIAL_BEAST_BOSS" or "LAGAVULIN_MATRIARCH_BOSS" or "KAISER_CRAB_BOSS" or "AEONGLASS_BOSS" => 0,
         "THE_KIN_BOSS" or "SOUL_FYSH_BOSS" or "KNOWLEDGE_DEMON_BOSS" or "QUEEN_BOSS" => 1,
@@ -1859,7 +1859,7 @@ public static unsafe partial class E2Ev3ModAdvisor
         _ => 0,
     };
 
-    static byte MapPointTypeByte(MapPointType t) => t switch
+    internal static byte MapPointTypeByte(MapPointType t) => t switch
     {
         MapPointType.Unknown => 1,
         MapPointType.Shop => 2,
@@ -1872,7 +1872,7 @@ public static unsafe partial class E2Ev3ModAdvisor
         _ => 0,
     };
 
-    static int BiomeOf(RunState s)
+    internal static int BiomeOf(RunState s)
     {
         string actId = s.Act?.Id.Entry ?? "";
         if (actId.Contains("UNDERDOCK", StringComparison.OrdinalIgnoreCase)) return 1;

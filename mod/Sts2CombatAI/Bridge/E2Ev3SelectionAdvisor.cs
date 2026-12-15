@@ -1116,6 +1116,40 @@ public static unsafe partial class E2Ev3ModAdvisor
         var ranked = new List<RankedOption>();
         float vWinOut = -1f;
 
+        // In 2P Co-op runs with STSN-2P loaded, score ALL card rewards natively with STSN-2P INT8
+        // (knows all 43 MultiplayerOnly cards + teammate character/deck/relics + 2P scaling!).
+        if (s.Players.Count == 2 && Coop.CoopNativeCore.IsLoaded && avail.Count > 0)
+        {
+            int actorSlot = (s.Players[1].NetId == me.NetId) ? 1 : 0;
+            var inputs = new Coop.CoopNativeCore.CardRewardOfferInput[avail.Count];
+            for (int j = 0; j < avail.Count; j++)
+            {
+                var cm = avail[j];
+                inputs[j] = new Coop.CoopNativeCore.CardRewardOfferInput(
+                    CardIdOf(cm), cm.IsUpgraded, EnchantIdOf(cm), EnchantAmtOf(cm), CardRarityByte(cm));
+            }
+            if (Coop.CoopNativeCore.EvalLiveCardReward(s, actorSlot, inputs, canSkip, canReroll, remainingPicks, out float vw2p, out var scored2p) &&
+                scored2p.Count > 0)
+            {
+                vWinOut = vw2p;
+                foreach (var it in scored2p)
+                {
+                    if (it.IsReroll)
+                        ranked.Add(new RankedOption(E2Ev3Loc.T("重随选牌", "Reroll Cards"), it.Logit, it.Prob, EnvActId: it.LocalActId, IsReroll: true));
+                    else if (it.IsSkip)
+                        ranked.Add(new RankedOption(skipLabelOverride ?? E2Ev3Loc.T("跳过", "Skip"), it.Logit, it.Prob, EnvActId: it.LocalActId, IsSkipOrDone: true));
+                    else if (it.OfferIdx >= 0 && it.OfferIdx < avail.Count)
+                        ranked.Add(new RankedOption(CardLabel(avail[it.OfferIdx]), it.Logit, it.Prob, Card: avail[it.OfferIdx], EnvActId: it.LocalActId));
+                }
+                if (ranked.Count > 0)
+                {
+                    ranked.Sort((a, b) => b.Score.CompareTo(a.Score));
+                    string top2p = string.Join(" > ", ranked.Take(Math.Max(1, remainingPicks)).Select(o => $"{o.Label}({o.Prob:P0})"));
+                    return new AdviceResult(tag, vWinOut, E2Ev3Loc.T($"推荐(选{remainingPicks}): {top2p} | 胜率={vWinOut:P1}", $"Pick {remainingPicks}: {top2p} | Win={vWinOut:P1}"), ranked);
+                }
+            }
+        }
+
         if (avail.Count <= 4)
         {
             LiveRunSyncState r = default;

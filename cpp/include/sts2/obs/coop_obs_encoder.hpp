@@ -827,8 +827,11 @@ inline void encode_coop_obs(
                                 target_ei = ti;
                             }
                         }
-                    } else if (lact >= 61 && lact < 91) {
+                    } else if (lact >= 61 && lact < 79) {
                         int ti = (lact - 61) % 6;
+                        if (sem == CSEM_USE_POTION_TARGET) target_ei = ti;
+                    } else if (lact >= 100 && lact < 112) {
+                        int ti = (lact - 100) % 6;
                         if (sem == CSEM_USE_POTION_TARGET) target_ei = ti;
                     } else if (lact >= ACT_EXT_COMBAT_POT_START && lact < ACT_EXT_COMBAT_POT_START + 30) {
                         int ti = (lact - ACT_EXT_COMBAT_POT_START) % 6;

@@ -112,7 +112,10 @@ public sealed class CoopHostServer : IDisposable
                 }
             }
         }
-        catch { }
+        catch (Exception ex)
+        {
+            LogInferErrorRateLimited($"Host STS2 guest_info parse err: {ex.Message}");
+        }
     }
 
     async Task AcceptLoopAsync(CancellationToken ct)
@@ -232,12 +235,29 @@ public sealed class CoopHostServer : IDisposable
                     try
                     {
                         var macroCmd = E2Ev3ModAdvisor.EvaluateGuestMacroOnHost(rs, guestPlayer, gInfo, mSeq);
+                        _lastGuestMacroKey = mKey;
                         if (macroCmd != null)
                         {
-                            _lastGuestMacroKey = mKey;
                             macroCmd.CommandId = Interlocked.Increment(ref _cmdSeq);
                             lock (_guestLock) { _sentWaitToGuest = false; }
                             _ = SendToGuestAsync(macroCmd);
+                        }
+                        else
+                        {
+                            // Guest finished their macro choice (e.g. waiting for Host on Event/Rest/Treasure):
+                            // send "wait" immediately to clear Guest's stale macro overlay!
+                            var clearCmd = new CoopActionCmdMsg
+                            {
+                                CommandId = Interlocked.Increment(ref _cmdSeq),
+                                StateSeq = mSeq,
+                                TargetSlot = -1,
+                                Phase = gKind,
+                                ActionKind = "wait",
+                                WinProb = 0.5f,
+                                DisplayLabel = "Waiting...",
+                            };
+                            lock (_guestLock) { _sentWaitToGuest = true; }
+                            _ = SendToGuestAsync(clearCmd);
                         }
                     }
                     catch (Exception ex)
@@ -289,7 +309,8 @@ public sealed class CoopHostServer : IDisposable
         }
 
         _evalBusy = true;
-        _ = Task.Run(() => QueryInferenceAndDispatchAsync(snap));
+        bool suppressGuestCombatSend = guestNeedsMacro;
+        _ = Task.Run(() => QueryInferenceAndDispatchAsync(snap, suppressGuestCombatSend));
     }
 
     void CloseInferenceLocked()
@@ -328,7 +349,7 @@ public sealed class CoopHostServer : IDisposable
         }
     }
 
-    async Task QueryInferenceAndDispatchAsync(CoopHostSnapshot snap)
+    async Task QueryInferenceAndDispatchAsync(CoopHostSnapshot snap, bool suppressGuestCombatSend)
     {
         CoopActionCmdMsg? cmdToSend = null;
         bool semHeld = false;
@@ -475,7 +496,8 @@ public sealed class CoopHostServer : IDisposable
         }
 
         // R2 L4 P1-2 FIX: Dispatch to Guest AFTER releasing _inferSem & _evalBusy so a stalled Guest NEVER freezes Host AI!
-        if (cmdToSend != null && !_disposed)
+        // Never overwrite Guest's active macro/modal advice with a combat action_cmd!
+        if (cmdToSend != null && !suppressGuestCombatSend && !_disposed)
         {
             lock (_guestLock) { _sentWaitToGuest = false; }
             _ = SendToGuestAsync(cmdToSend);

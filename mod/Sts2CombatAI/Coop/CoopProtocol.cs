@@ -99,6 +99,8 @@ public sealed class CoopGuestInfoMsg
     public bool CanReroll { get; set; }
     public bool HasProceed { get; set; }
     public int DeckSelectPurpose { get; set; } = -1;
+    public int DeckSelectEnchantId { get; set; }
+    public int DeckSelectEnchantAmt { get; set; }
     public int RemainingPicks { get; set; } = 1;
     public CoopGuestOfferSnap[]? Offers { get; set; }
     public bool ReadyForCommand { get; set; } = true;
@@ -163,6 +165,14 @@ public sealed class CoopHostSnapshot
     public int RoomType { get; set; }              // 0=Monster, 1=Elite, 2=Boss
     public int Biome { get; set; }                 // 0..3
     public int[] ActBossIdx { get; set; } = new[] { 0, 0 };
+    public int MapCurRow { get; set; }
+    public int MapBossRow { get; set; }
+    public bool MapHasSecondBoss { get; set; }
+    public int BossStage { get; set; }
+    public int ElitesKilled { get; set; }
+    public CoopMapSnap? Map { get; set; }
+    public int TotalCardsExhaustedCombat { get; set; }
+    public int SlowCardsPlayedSinceEnemy { get; set; }
     public CoopPlayerSnap[] Players { get; set; } = Array.Empty<CoopPlayerSnap>();
     public CoopEnemySnap[] Enemies { get; set; } = Array.Empty<CoopEnemySnap>();
     public CoopLegalCandidateSnap[] LegalCandidates { get; set; } = Array.Empty<CoopLegalCandidateSnap>();
@@ -197,6 +207,11 @@ public sealed class CoopPlayerSnap
     public int[] HandStarCosts { get; set; } = Array.Empty<int>();
     public int[] HandTargetTypes { get; set; } = Array.Empty<int>();
     public bool[] HandPlayable { get; set; } = Array.Empty<bool>();
+    public byte[] HandEnchIds { get; set; } = Array.Empty<byte>();
+    public byte[] HandEnchAmts { get; set; } = Array.Empty<byte>();
+    public byte[] HandAfflictions { get; set; } = Array.Empty<byte>();
+    public byte[] HandExtraFlags { get; set; } = Array.Empty<byte>();
+    public short[] HandMisc { get; set; } = Array.Empty<short>();
     public int[] DrawCardIds { get; set; } = Array.Empty<int>();
     public bool[] DrawUpgraded { get; set; } = Array.Empty<bool>();
     public int[] DiscardCardIds { get; set; } = Array.Empty<int>();
@@ -205,6 +220,30 @@ public sealed class CoopPlayerSnap
     public bool[] ExhaustUpgraded { get; set; } = Array.Empty<bool>();
     public int[] DeckCardIds { get; set; } = Array.Empty<int>();
     public bool[] DeckUpgraded { get; set; } = Array.Empty<bool>();
+    public byte[] DeckEnchIds { get; set; } = Array.Empty<byte>();
+    public byte[] DeckEnchAmts { get; set; } = Array.Empty<byte>();
+    public int CardsPlayedTurn { get; set; }
+    public int AttacksPlayedTurn { get; set; }
+    public int SkillsPlayedTurn { get; set; }
+    public int ManualCardsPlayedTurn { get; set; }
+    public int BoundPlayedTurn { get; set; }
+    public int DiscardsThisTurn { get; set; }
+    public int ShivsPlayedTurn { get; set; }
+    public bool ExhaustedThisTurn { get; set; }
+    public bool LostHpThisTurn { get; set; }
+    public int PenNibCtr { get; set; }
+    public int NunchakuCtr { get; set; }
+    public int HappyFlowerCtr { get; set; }
+    public int PendulumCtr { get; set; }
+    public int TuningForkCtr { get; set; }
+    public int IronClubCtr { get; set; }
+    public int KusarigamaCtr { get; set; }
+    public ushort RelicFlags { get; set; }
+    public byte RelicFlags2 { get; set; }
+    public int CardsDrawnCombat { get; set; }
+    public int TimesDamagedCombat { get; set; }
+    public int RemovalsUsed { get; set; }
+    public int WingedBootsCharges { get; set; }
     public int[] RelicIds { get; set; } = Array.Empty<int>();
     public int[] PotionIds { get; set; } = Array.Empty<int>();
     public int[] PowerIds { get; set; } = Array.Empty<int>();
@@ -224,6 +263,17 @@ public sealed class CoopEnemySnap
     public int IntentHits { get; set; }
     public int[] PowerIds { get; set; } = Array.Empty<int>();
     public int[] PowerAmounts { get; set; } = Array.Empty<int>();
+    public byte SpecialFlags { get; set; }
+    public byte MoveState { get; set; }
+    public byte[] KnockdownFlankingMult { get; set; } = new byte[] { 1, 1 };
+    public byte[] TagTeamExtra { get; set; } = new byte[] { 0, 0 };
+    public byte[] AtkHitsBySlot { get; set; } = new byte[] { 0, 0 };
+    public byte[] ImpaledArrowsBySlot { get; set; } = new byte[] { 0, 0 };
+    public byte[] StrangleBySlot { get; set; } = new byte[] { 0, 0 };
+    public byte[] OblivionBySlot { get; set; } = new byte[] { 0, 0 };
+    public byte[] SicEmBySlot { get; set; } = new byte[] { 0, 0 };
+    public byte[] SandpitBySlot { get; set; } = new byte[] { 0, 0 };
+    public byte OstyAtkHitsTurn { get; set; }
 }
 
 public sealed class CoopLegalCandidateSnap
@@ -239,4 +289,18 @@ public sealed class CoopLegalCandidateSnap
     public int EnergyCost { get; set; }
     public int StarCost { get; set; }
     public string Label { get; set; } = "";
+}
+
+public sealed class CoopMapSnap
+{
+    public byte CurRow { get; set; }
+    public byte CurCol { get; set; }
+    public byte MapLength { get; set; }
+    public byte NumRooms { get; set; }
+    public bool HasSecondBoss { get; set; }
+    public byte BossStage { get; set; }
+    public bool Valid { get; set; }
+    public byte[] Exists { get; set; } = new byte[133];
+    public byte[] PointType { get; set; } = new byte[133];
+    public byte[] ChildMask { get; set; } = new byte[133];
 }

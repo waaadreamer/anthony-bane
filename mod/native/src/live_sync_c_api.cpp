@@ -3773,9 +3773,9 @@ STS2_API void coop_net_predict_batch(
         out_aux_hp0, out_aux_hp1);
 }
 
-STS2_API int32_t coop_net_eval_live_combat(
+static int32_t coop_eval_state_cached_locked(
     CoopNativeNetHandle* h,
-    const LiveCoopCombatSnap* snap,
+    const CoopRunState& cr,
     int32_t* out_num_cands,
     int32_t* out_cand_joint_ids,
     float* out_cand_logits,
@@ -3786,11 +3786,6 @@ STS2_API int32_t coop_net_eval_live_combat(
     float* out_aux_hp1,
     int32_t use_mt)
 {
-    if (!h || !h->net.loaded || !snap || !out_num_cands || !out_cand_joint_ids || !out_cand_logits) return 0;
-    std::lock_guard<std::mutex> lk(h->eval_mtx);
-
-    CoopRunState cr{};
-    build_coop_run_state_from_live_snap(*snap, cr);
     encode_coop_obs(
         cr,
         h->globals_2p, h->relic_bits_2p, h->player_2p_ctx, h->shared_2p_ctx,
@@ -3801,7 +3796,7 @@ STS2_API int32_t coop_net_eval_live_combat(
         h->cand_feats, h->cand_env_act_id, h->cand_owners, h->is_macro,
         nullptr, nullptr, nullptr, nullptr);
 
-    // 128-bit hash of the exact encoded 2P observation so unchanged live polling frames return in <0.05ms!
+    // 128-bit hash of the COMPLETE encoded 2P observation (including all candidate pointers & features!)
     uint64_t h1 = 0xCBF29CE484222325ULL;
     uint64_t h2 = 0x9E3779B97F4A7C15ULL;
     hash_obs_bytes_128(h->globals_2p, sizeof(h->globals_2p), h1, h2);
@@ -3822,8 +3817,13 @@ STS2_API int32_t coop_net_eval_live_combat(
     hash_obs_bytes_128(h->e_pwr_ids, sizeof(h->e_pwr_ids), h1, h2);
     hash_obs_bytes_128(h->e_pwr_amts, sizeof(h->e_pwr_amts), h1, h2);
     hash_obs_bytes_128(h->cand_mask, sizeof(h->cand_mask), h1, h2);
+    hash_obs_bytes_128(h->cand_src_tok, sizeof(h->cand_src_tok), h1, h2);
+    hash_obs_bytes_128(h->cand_dst_tok, sizeof(h->cand_dst_tok), h1, h2);
+    hash_obs_bytes_128(h->cand_sem_type, sizeof(h->cand_sem_type), h1, h2);
+    hash_obs_bytes_128(h->cand_feats, sizeof(h->cand_feats), h1, h2);
     hash_obs_bytes_128(h->cand_env_act_id, sizeof(h->cand_env_act_id), h1, h2);
     hash_obs_bytes_128(h->cand_owners, sizeof(h->cand_owners), h1, h2);
+    hash_obs_bytes_128(h->is_macro, sizeof(h->is_macro), h1, h2);
 
     auto& ce = h->cache[static_cast<size_t>(h1 & CoopNativeNetHandle::CACHE_MASK)];
     if (ce.valid && ce.h1 == h1 && ce.h2 == h2) {
@@ -3881,6 +3881,105 @@ STS2_API int32_t coop_net_eval_live_combat(
     if (out_aux_hp0) *out_aux_hp0 = hp0;
     if (out_aux_hp1) *out_aux_hp1 = hp1;
     return 1;
+}
+
+STS2_API void coop_live_ext_sizes(
+    int32_t* out_player_ext_sz,
+    int32_t* out_enemy_ext_sz,
+    int32_t* out_combat_ext_sz,
+    int32_t* out_card_rew_sz,
+    int32_t* out_map_eval_sz)
+{
+    if (out_player_ext_sz) *out_player_ext_sz = static_cast<int32_t>(sizeof(LiveCoopPlayerExtra));
+    if (out_enemy_ext_sz)  *out_enemy_ext_sz  = static_cast<int32_t>(sizeof(LiveCoopEnemyExtra));
+    if (out_combat_ext_sz) *out_combat_ext_sz = static_cast<int32_t>(sizeof(LiveCoopCombatExtra));
+    if (out_card_rew_sz)   *out_card_rew_sz   = static_cast<int32_t>(sizeof(LiveCoopCardRewardSnap));
+    if (out_map_eval_sz)   *out_map_eval_sz   = static_cast<int32_t>(sizeof(LiveCoopMapEvalSnap));
+}
+
+STS2_API int32_t coop_net_eval_live_combat_ext(
+    CoopNativeNetHandle* h,
+    const LiveCoopCombatSnap* snap,
+    const LiveCoopCombatExtra* ext,
+    int32_t* out_num_cands,
+    int32_t* out_cand_joint_ids,
+    float* out_cand_logits,
+    float* out_v_win,
+    float* out_v_mile,
+    float* out_v_combat,
+    float* out_aux_hp0,
+    float* out_aux_hp1,
+    int32_t use_mt)
+{
+    if (!h || !h->net.loaded || !snap || !out_num_cands || !out_cand_joint_ids || !out_cand_logits) return 0;
+    std::lock_guard<std::mutex> lk(h->eval_mtx);
+
+    CoopRunState cr{};
+    build_coop_run_state_from_live_snap(*snap, cr);
+    if (ext) apply_live_coop_combat_extra(*snap, *ext, cr);
+    return coop_eval_state_cached_locked(
+        h, cr, out_num_cands, out_cand_joint_ids, out_cand_logits,
+        out_v_win, out_v_mile, out_v_combat, out_aux_hp0, out_aux_hp1, use_mt);
+}
+
+STS2_API int32_t coop_net_eval_live_combat(
+    CoopNativeNetHandle* h,
+    const LiveCoopCombatSnap* snap,
+    int32_t* out_num_cands,
+    int32_t* out_cand_joint_ids,
+    float* out_cand_logits,
+    float* out_v_win,
+    float* out_v_mile,
+    float* out_v_combat,
+    float* out_aux_hp0,
+    float* out_aux_hp1,
+    int32_t use_mt)
+{
+    return coop_net_eval_live_combat_ext(
+        h, snap, nullptr, out_num_cands, out_cand_joint_ids, out_cand_logits,
+        out_v_win, out_v_mile, out_v_combat, out_aux_hp0, out_aux_hp1, use_mt);
+}
+
+STS2_API int32_t coop_net_eval_live_card_reward(
+    CoopNativeNetHandle* h,
+    const LiveCoopCardRewardSnap* snap,
+    int32_t* out_num_cands,
+    int32_t* out_cand_joint_ids,
+    float* out_cand_logits,
+    float* out_v_win,
+    float* out_v_mile,
+    float* out_v_combat,
+    int32_t use_mt)
+{
+    if (!h || !h->net.loaded || !snap || !out_num_cands || !out_cand_joint_ids || !out_cand_logits) return 0;
+    std::lock_guard<std::mutex> lk(h->eval_mtx);
+
+    CoopRunState cr{};
+    build_coop_card_reward_from_live_snap(*snap, cr);
+    return coop_eval_state_cached_locked(
+        h, cr, out_num_cands, out_cand_joint_ids, out_cand_logits,
+        out_v_win, out_v_mile, out_v_combat, nullptr, nullptr, use_mt);
+}
+
+STS2_API int32_t coop_net_eval_live_map(
+    CoopNativeNetHandle* h,
+    const LiveCoopMapEvalSnap* snap,
+    int32_t* out_num_cands,
+    int32_t* out_cand_joint_ids,
+    float* out_cand_logits,
+    float* out_v_win,
+    float* out_v_mile,
+    float* out_v_combat,
+    int32_t use_mt)
+{
+    if (!h || !h->net.loaded || !snap || !out_num_cands || !out_cand_joint_ids || !out_cand_logits) return 0;
+    std::lock_guard<std::mutex> lk(h->eval_mtx);
+
+    CoopRunState cr{};
+    build_coop_map_from_live_snap(*snap, cr);
+    return coop_eval_state_cached_locked(
+        h, cr, out_num_cands, out_cand_joint_ids, out_cand_logits,
+        out_v_win, out_v_mile, out_v_combat, nullptr, nullptr, use_mt);
 }
 
 } // extern "C"

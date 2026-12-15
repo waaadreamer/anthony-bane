@@ -498,9 +498,15 @@ public static unsafe partial class E2Ev3ModAdvisor
             return EvaluateRelicChoice(s, me, offeredRels, E2Ev3Loc.T("遗物选择", "Relic Select"));
 
         // 2. Map screen takes priority over a completed/covered NRewardsScreen or finished NCrystalSphereScreen when visibly open & travelable
+        EventModel? localEvChk = null;
+        if (s.CurrentRoom is EventRoom evChk0)
+        {
+            try { localEvChk = RunManager.Instance?.EventSynchronizer?.GetLocalEvent(); } catch { }
+            localEvChk ??= evChk0.LocalMutableEvent;
+        }
         bool waitingOnLocalAncient = s.CurrentRoom is EventRoom evChk && !evChk.IsPreFinished &&
             evChk.CanonicalEvent is AncientEventModel &&
-            (RunManager.Instance?.EventSynchronizer?.GetLocalEvent() ?? evChk.LocalMutableEvent)?.IsFinished != true;
+            localEvChk?.IsFinished != true;
         bool mapVisiblyTravelable =
             RunManager.Instance?.IsChangingRooms != true &&
             s.CurrentRoom != null &&
@@ -550,7 +556,9 @@ public static unsafe partial class E2Ev3ModAdvisor
         // 7. FakeMerchant Event (6-relic fake shop vs FoulPotion fight)
         if (s.CurrentRoom is EventRoom evRmFake)
         {
-            var localEv = RunManager.Instance?.EventSynchronizer?.GetLocalEvent() ?? evRmFake.LocalMutableEvent;
+            EventModel? localEv = null;
+            try { localEv = RunManager.Instance?.EventSynchronizer?.GetLocalEvent(); } catch { }
+            localEv ??= evRmFake.LocalMutableEvent;
             if (localEv is FakeMerchant || evRmFake.CanonicalEvent is FakeMerchant)
             {
                 var fmObj = localEv as FakeMerchant;
@@ -951,6 +959,80 @@ public static unsafe partial class E2Ev3ModAdvisor
                 new List<RankedOption> { new(E2Ev3Loc.T($"前往 {startName}", $"Go to {startName}"), 100f, 1.0f, MapPoint: startNode.Point) });
         }
 
+        // 2-Player Co-op Shared Team Map Routing via native STSN-2P INT8!
+        // Both Host (EvaluateMap(s, host)) and Guest (EvaluateGuestMacroOnHost -> EvaluateMap(s, guest))
+        // call the EXACT SAME symmetric team evaluation on Host CPU -> 100% IDENTICAL route & WinProb!
+        if (s.Players.Count == 2 && Coop.CoopNativeCore.IsLoaded &&
+            Coop.CoopNativeCore.EvalLiveMap(s, out float vWin2p, out var mapItems2p) &&
+            mapItems2p.Count > 0)
+        {
+            var curPt2 = s.CurrentMapPoint;
+            var childPts2 = (curPt2 != null
+                ? curPt2.Children.ToList()
+                : (s.Map.StartingMapPoint?.Children.ToList() ?? new List<MapPoint>()))
+                .OrderBy(p => p.coord.col)
+                .ToList();
+            int curRow2 = s.CurrentMapCoord?.row ?? 0;
+            int nextRow2 = curRow2 + 1;
+            var rowPts2 = (s.Map?.GetAllMapPoints()
+                .Where(p => p.coord.row == nextRow2)
+                .OrderBy(p => p.coord.col)
+                .ToList()) ?? childPts2;
+            if (rowPts2.Count == 0 && s.Map?.BossMapPoint != null && s.Map.BossMapPoint.coord.row == nextRow2)
+                rowPts2 = new List<MapPoint> { s.Map.BossMapPoint };
+            else if (rowPts2.Count == 0 && s.Map?.SecondBossMapPoint != null && s.Map.SecondBossMapPoint.coord.row == nextRow2)
+                rowPts2 = new List<MapPoint> { s.Map.SecondBossMapPoint };
+
+            static string FormatPosTag2(List<MapPoint> pts, MapPoint target)
+            {
+                int ord = pts.IndexOf(target);
+                if (ord < 0 || pts.Count <= 1) return "";
+                if (pts.Count == 2) return ord == 0 ? E2Ev3Loc.T("左", "Left") : E2Ev3Loc.T("右", "Right");
+                if (ord == 0) return E2Ev3Loc.T("最左", "Far Left");
+                if (ord == pts.Count - 1) return E2Ev3Loc.T("最右", "Far Right");
+                return E2Ev3Loc.T($"左{ord + 1}", $"#{ord + 1}");
+            }
+
+            var ranked2 = new List<RankedOption>(mapItems2p.Count);
+            foreach (var it in mapItems2p)
+            {
+                int col = it.Col;
+                var mp = childPts2.FirstOrDefault(p => p.coord.col == col);
+                bool isWingJump = false;
+                if (mp == null)
+                {
+                    mp = rowPts2.FirstOrDefault(p => p.coord.col == col)
+                         ?? s.Map?.GetPoint(col, nextRow2)
+                         ?? (rowPts2.Count == 1 ? rowPts2[0] : null);
+                    if (mp != null && !childPts2.Contains(mp))
+                        isWingJump = true;
+                }
+                string tname;
+                if (mp != null)
+                {
+                    var refList = isWingJump ? rowPts2 : childPts2;
+                    string posTag = FormatPosTag2(refList, mp);
+                    string roomName = E2Ev3Loc.MapPointName(mp.PointType);
+                    string core = string.IsNullOrEmpty(posTag) ? roomName : $"{posTag} · {roomName}";
+                    tname = isWingJump
+                        ? E2Ev3Loc.T($"飞鞋 · {core}", $"Wing Boots · {core}")
+                        : core;
+                }
+                else
+                {
+                    tname = E2Ev3Loc.T($"列 {col + 1}", $"Col {col + 1}");
+                }
+                ranked2.Add(new RankedOption(E2Ev3Loc.T($"前往 {tname}", $"Go to {tname}"), it.Logit, it.Prob, EnvActId: it.LocalActId, MapPoint: mp));
+            }
+            ranked2.Sort((a, b) => b.Score.CompareTo(a.Score));
+            string topDesc2 = ranked2.Count > 0 ? $"{ranked2[0].Label} ({ranked2[0].Prob:P0})" : E2Ev3Loc.T("选路", "Path");
+            return new AdviceResult(
+                E2Ev3Loc.T("双人 · 共同选路", "2P · Shared Map"),
+                vWin2p,
+                $"{E2Ev3Loc.T("共同推荐", "Team Best")}: {topDesc2} | {E2Ev3Loc.T("胜率", "Win")}={vWin2p:P1}",
+                ranked2);
+        }
+
         LiveRunSyncState r = default;
         FillRunBase(s, me, ref r, 1); // PHASE_MAP = 1
         SyncLiveRun(_rsPtr, s, me, ref r, IntPtr.Zero, IntPtr.Zero);
@@ -1254,11 +1336,12 @@ public static unsafe partial class E2Ev3ModAdvisor
         var evRoom = (EventRoom)s.CurrentRoom!;
         EventModel? localEv = null;
         try { localEv = RunManager.Instance?.EventSynchronizer?.GetEventForPlayer(me); } catch { }
-        if (localEv == null)
+        // Only fall back to Host's local event when evaluating Host itself (never leak Host's Neow/Event options to Guest!)
+        if (localEv == null && (s.Players.Count <= 1 || MegaCrit.Sts2.Core.Context.LocalContext.IsMe(me)))
         {
             try { localEv = RunManager.Instance?.EventSynchronizer?.GetLocalEvent(); } catch { }
+            localEv ??= evRoom.LocalMutableEvent;
         }
-        localEv ??= evRoom.LocalMutableEvent;
         bool isAncient = (localEv ?? evRoom.CanonicalEvent) is AncientEventModel;
 
         LiveRunSyncState r = default;

@@ -814,7 +814,9 @@ public sealed class AdvisorOverlay
         else if (s.CurrentRoom is EventRoom evRoom)
         {
             var evSync = RunManager.Instance?.EventSynchronizer;
-            var localEv = evSync?.GetLocalEvent() ?? evRoom.LocalMutableEvent;
+            MegaCrit.Sts2.Core.Models.EventModel? localEv = null;
+            try { localEv = evSync?.GetLocalEvent(); } catch { }
+            localEv ??= evRoom.LocalMutableEvent;
             hc.Add(localEv?.GetType().Name ?? "");
             hc.Add(localEv?.IsFinished == true);
             if (s.Players.Count > 1 && evSync != null)
@@ -966,7 +968,7 @@ public sealed class AdvisorOverlay
                 latestDec2p?.Phase != null &&
                 latestDec2p.Phase.StartsWith("guest_macro:", StringComparison.Ordinal);
 
-            AdviceResult? coopRes = (rs2p != null && me2p != null && (isGuestMacro2p || (inCombat2p && topOv2p == null)))
+            AdviceResult? coopRes = (rs2p != null && me2p != null && (isGuestMacro2p || (inCombat2p && topOv2p == null && hand2p?.IsInCardSelection != true)))
                 ? Coop.CoopCoordinator.BuildLocalAdviceResult(rs2p, me2p, cs2p)
                 : null;
 
@@ -984,8 +986,13 @@ public sealed class AdvisorOverlay
             else if ((!inCombat2p || topOv2p != null || (hand2p?.IsInCardSelection == true)) &&
                      rs2p != null && me2p != null && E2Ev3ModAdvisor.IsReady)
             {
-                // Host (with 1P weights loaded): smoothly provide 1P macro/modal advice outside 2P combat!
-                var macroRes = E2Ev3ModAdvisor.EvaluateCurrent(rs2p, me2p, topOv2p, hand2p, 0);
+                // Host (with 1P weights loaded): smoothly provide 1P/2P macro/modal advice outside 2P combat!
+                AdviceResult? macroRes = null;
+                try { macroRes = E2Ev3ModAdvisor.EvaluateCurrent(rs2p, me2p, topOv2p, hand2p, 0); }
+                catch (Exception ex2p)
+                {
+                    GD.PrintErr($"[Sts2CombatAI] 2P macro eval error: {ex2p.Message}");
+                }
                 if (macroRes != null && macroRes.Options.Count > 0)
                 {
                     if (_winChart.RootControl != null && GodotObject.IsInstanceValid(_winChart.RootControl))
@@ -1003,7 +1010,8 @@ public sealed class AdvisorOverlay
             else
             {
                 if (_winChart.RootControl != null && GodotObject.IsInstanceValid(_winChart.RootControl))
-                    _winChart.RootControl.Visible = false;
+                    _winChart.RootControl.Visible = true;
+                if (rs2p != null && me2p != null) _winChart.Record(rs2p, me2p, null);
                 HideAllRows();
                 _highlighter.Clear();
             }
@@ -1088,8 +1096,9 @@ public sealed class AdvisorOverlay
 
             if (!E2Ev3ModAdvisor.IsReady)
             {
-                // R2 L4 P2-1: Thin 2P Guest intentionally skips local 1P weights; stay hidden outside 2P runs!
-                if (Coop.CoopCoordinator.ConfiguredRole == "guest")
+                // R2 L4 P2-1: Thin 2P Guest intentionally skips local 1P weights; also stay hidden on Main Menu!
+                var sChk = RunManager.Instance?.DebugOnlyGetState();
+                if (Coop.CoopCoordinator.ConfiguredRole == "guest" || sChk == null || sChk.Players == null || sChk.Players.Count == 0)
                 {
                     _panel.Visible = false;
                     _winChart.HideTooltip();

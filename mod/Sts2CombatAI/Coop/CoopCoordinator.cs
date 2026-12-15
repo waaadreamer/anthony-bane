@@ -204,11 +204,12 @@ public static class CoopCoordinator
         {
             tRef = rs.Players[targetIdx - 100].Creature;
         }
-        if (actionKind == "use_potion")
+        if (actionKind == "use_potion" || actionKind == "use_potion_ally")
         {
             if (localActId >= 61 && localActId <= 78) pSlot = (localActId - 61) / 6;
             else if (localActId >= 100 && localActId <= 111) pSlot = 3 + (localActId - 100) / 6;
             else if (localActId >= 420 && localActId <= 449) pSlot = 5 + (localActId - 420) / 6;
+            else if (localActId >= 480 && localActId <= 489) pSlot = localActId - 480;
         }
 
         string cleanLabel = rawLabel;
@@ -224,7 +225,7 @@ public static class CoopCoordinator
             else
                 cleanLabel = locCard;
         }
-        else if (actionKind == "use_potion" && ownerPlayer != null && pSlot >= 0 && pSlot < ownerPlayer.PotionSlots.Count)
+        else if ((actionKind == "use_potion" || actionKind == "use_potion_ally") && ownerPlayer != null && pSlot >= 0 && pSlot < ownerPlayer.PotionSlots.Count)
         {
             string locPot = E2Ev3Loc.PotionName(ownerPlayer.PotionSlots[pSlot], pSlot);
             if (tRef != null && targetIdx >= 0 && targetIdx < liveEnemies.Count)

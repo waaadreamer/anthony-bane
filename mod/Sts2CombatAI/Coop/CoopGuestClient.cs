@@ -87,7 +87,15 @@ public sealed class CoopGuestClient : IDisposable
                 LatestHostCommand = cmd.ActionKind == "wait" ? null : cmd;
             }
         }
-        catch { }
+        catch (Exception ex)
+        {
+            long now = System.Environment.TickCount64;
+            if (now - _lastErrLogMs >= 5000)
+            {
+                _lastErrLogMs = now;
+                GD.PrintErr($"[Sts2CombatAI.Coop] Guest recv parse err: {ex.Message}");
+            }
+        }
     }
 
     async Task ConnectionLoopAsync(CancellationToken ct)
@@ -186,7 +194,28 @@ public sealed class CoopGuestClient : IDisposable
         if (me == null) return;
 
         long seq = Interlocked.Increment(ref _seq);
-        var msg = E2Ev3ModAdvisor.ExtractGuestScreenSnapshot(rs, me, seq);
+        CoopGuestInfoMsg msg;
+        try
+        {
+            msg = E2Ev3ModAdvisor.ExtractGuestScreenSnapshot(rs, me, seq);
+        }
+        catch (Exception ex)
+        {
+            long nowErr = System.Environment.TickCount64;
+            if (nowErr - _lastErrLogMs >= 5000)
+            {
+                _lastErrLogMs = nowErr;
+                GD.PrintErr($"[Sts2CombatAI.Coop] Guest snapshot err: {ex.Message}");
+            }
+            msg = new CoopGuestInfoMsg
+            {
+                PlayerNetId = me.NetId,
+                StateSeq = seq,
+                Phase = rs.CurrentRoom?.GetType().Name ?? "unknown",
+                ScreenKind = "none",
+                ReadyForCommand = true,
+            };
+        }
 
         string json = JsonSerializer.Serialize(msg, CoopJson.Options);
         var sb = new StringBuilder(128);
