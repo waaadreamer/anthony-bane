@@ -1036,7 +1036,7 @@ public static unsafe partial class E2Ev3ModAdvisor
         LiveRunSyncState r = default;
         FillRunBase(s, me, ref r, 1); // PHASE_MAP = 1
         SyncLiveRun(_rsPtr, s, me, ref r, IntPtr.Zero, IntPtr.Zero);
-        e2e_v2_eval_run_state(_rsPtr, _net, out _, out _, out int nc, _candActs, _candSem, _candProbs, _candLogits, out float vWin, out _, out _);
+        EvalMacroRunState(s, me, 1, out _, out int nc, out float vWin);
 
         var curPt = s.CurrentMapPoint;
         var childPts = (curPt != null
@@ -1178,7 +1178,7 @@ public static unsafe partial class E2Ev3ModAdvisor
         actLabels[141] = (E2Ev3Loc.T("离开商店", "Leave Shop"), null, null);
 
         SyncLiveRun(_rsPtr, s, me, ref r, IntPtr.Zero, IntPtr.Zero);
-        e2e_v2_eval_run_state(_rsPtr, _net, out _, out _, out int nc, _candActs, _candSem, _candProbs, _candLogits, out float vWin, out _, out _);
+        EvalMacroRunState(s, me, 4, out _, out int nc, out float vWin);
 
         var ranked = new List<RankedOption>();
         for (int k = 0; k < Math.Min(nc, 64); k++)
@@ -1237,7 +1237,7 @@ public static unsafe partial class E2Ev3ModAdvisor
         FillRunBase(s, me, ref r, 4);
         SyncLiveRun(_rsPtr, s, me, ref r, IntPtr.Zero, IntPtr.Zero);
         e2e_v2_set_fake_shop(_rsPtr, 1, fakeRelIds, fakePrices, fakeSold);
-        e2e_v2_eval_run_state(_rsPtr, _net, out _, out _, out int nc, _candActs, _candSem, _candProbs, _candLogits, out float vWin, out _, out _);
+        EvalMacroRunState(s, me, 4, out _, out int nc, out float vWin);
 
         var ranked = new List<RankedOption>();
         for (int k = 0; k < Math.Min(nc, 64); k++)
@@ -1289,6 +1289,7 @@ public static unsafe partial class E2Ev3ModAdvisor
                 else if (nm.Contains("CLONE")) actLabels[126] = (E2Ev3Loc.RestOptionName(opt, "克隆卡牌", "Clone"), opt);
                 else if (nm.Contains("HATCH")) actLabels[410] = (E2Ev3Loc.RestOptionName(opt, "孵化鸟蛋", "Hatch"), opt);
                 else if (nm.Contains("RESTORE")) actLabels[413] = (E2Ev3Loc.RestOptionName(opt, "恢复 Wuppy", "Restore Wuppy"), opt);
+                else if (nm.Contains("MEND")) actLabels[415] = (E2Ev3Loc.RestOptionName(opt, "治疗队友", "Mend Ally"), opt);
             }
         }
         bool hasEnabledAction = actLabels.Count > 0;
@@ -1308,13 +1309,14 @@ public static unsafe partial class E2Ev3ModAdvisor
             if (!actLabels.ContainsKey(125)) usedMask |= 32;
             if (!actLabels.ContainsKey(126)) usedMask |= 64;
             if (!actLabels.ContainsKey(410)) usedMask |= 128;
+            if (!actLabels.ContainsKey(415)) r.rest_used_mask |= 512; // bit9 = Mend Ally used
             if (!actLabels.ContainsKey(413)) r.rest_used_mask |= 0x4000; // bit14 = Restore Wuppy used
             if (proceedEnabled && usedMask == 0) usedMask = 32;
             if (usedMask != 0) r.rest_used_mask = (r.rest_used_mask & ~0xFF) | (usedMask & 0xFF);
         }
 
         SyncLiveRun(_rsPtr, s, me, ref r, IntPtr.Zero, IntPtr.Zero);
-        e2e_v2_eval_run_state(_rsPtr, _net, out _, out _, out int nc, _candActs, _candSem, _candProbs, _candLogits, out float vWin, out _, out _);
+        EvalMacroRunState(s, me, 5, out _, out int nc, out float vWin);
 
         var ranked = new List<RankedOption>();
         for (int k = 0; k < Math.Min(nc, 64); k++)
@@ -1436,7 +1438,7 @@ public static unsafe partial class E2Ev3ModAdvisor
                 }
             }
             SyncLiveRun(_rsPtr, s, me, ref r, IntPtr.Zero, IntPtr.Zero);
-            e2e_v2_eval_run_state(_rsPtr, _net, out _, out _, out int ncCf, _candActs, _candSem, _candProbs, _candLogits, out float vWinCf, out _, out _);
+            EvalMacroRunState(s, me, 6, out _, out int ncCf, out float vWinCf);
 
             float pExtract = 0f, pDeeper = 0f;
             float lExtract = -1e9f, lDeeper = -1e9f;
@@ -2107,7 +2109,12 @@ public static unsafe partial class E2Ev3ModAdvisor
             e2e_v2_set_future_pot_opts(_rsPtr, fSlots, fTypes, fCnt);
         }
 
-        e2e_v2_eval_run_state(_rsPtr, _net, out _, out _, out int nc, _candActs, _candSem, _candProbs, _candLogits, out float vWin, out _, out _);
+        bool isSharedEv = false;
+        if (s.Players.Count == 2 && !isAncient)
+        {
+            try { isSharedEv = RunManager.Instance?.EventSynchronizer?.IsShared == true; } catch { }
+        }
+        EvalMacroRunState(s, me, isAncient ? 2 : 6, out _, out int nc, out float vWin, isSharedEvent: isSharedEv);
         bool anySafeRanked = false;
         for (int k = 0; k < Math.Min(nc, 64); k++)
         {
@@ -2223,7 +2230,7 @@ public static unsafe partial class E2Ev3ModAdvisor
                 FillRunBase(s, me, ref r, 10);
                 r.offered_relic_id = RelicIdOf(rr.Relic);
                 SyncLiveRun(_rsPtr, s, me, ref r, IntPtr.Zero, IntPtr.Zero);
-                e2e_v2_eval_run_state(_rsPtr, _net, out int bestAct, out _, out int nc, _candActs, _candSem, _candProbs, _candLogits, out float vw, out _, out _);
+                EvalMacroRunState(s, me, 10, out int bestAct, out int nc, out float vw);
                 vWinOut = vw;
                 float takeL = 0f, skipL = 0f;
                 for (int k = 0; k < Math.Min(nc, 64); k++)
@@ -2246,7 +2253,7 @@ public static unsafe partial class E2Ev3ModAdvisor
                 rRem.deck_sel_purpose = 12; // DSEL_REMOVE_OPT (ForbiddenGrimoire skippable removal)
                 rRem.deck_sel_remaining = 1;
                 SyncLiveRun(_rsPtr, s, me, ref rRem, IntPtr.Zero, IntPtr.Zero);
-                e2e_v2_eval_run_state(_rsPtr, _net, out int bestRemAct, out _, out int ncRem, _candActs, _candSem, _candProbs, _candLogits, out float vwRem, out _, out _);
+                EvalMacroRunState(s, me, 9, out int bestRemAct, out int ncRem, out float vwRem);
                 vWinOut = vwRem;
                 bool wantRem = bestRemAct != 412;
                 float bestRemL = -1e9f, skipRemL = -1e9f;
@@ -2267,7 +2274,7 @@ public static unsafe partial class E2Ev3ModAdvisor
                 FillRunBase(s, me, ref r, 8);
                 r.offered_potion_id = PotionIdOf(pr.Potion);
                 SyncLiveRun(_rsPtr, s, me, ref r, IntPtr.Zero, IntPtr.Zero);
-                e2e_v2_eval_run_state(_rsPtr, _net, out int bestAct, out _, out int ncP, _candActs, _candSem, _candProbs, _candLogits, out float vw, out _, out _);
+                EvalMacroRunState(s, me, 8, out int bestAct, out int ncP, out float vw);
                 vWinOut = vw;
                 string potName = E2Ev3Loc.PotionName(pr.Potion);
 
@@ -2427,13 +2434,43 @@ public static unsafe partial class E2Ev3ModAdvisor
     {
         var ranked = new List<RankedOption>();
         float vWinOut = -1f;
+
+        // Native 2P Joint 2-Relic Treasure Drafting via STSN-2P (evaluates BOTH relics simultaneously with teammate build!)
+        if (s.Players.Count == 2 && Coop.CoopNativeCore.IsLoaded && rels.Count == 2)
+        {
+            LiveRunSyncState r2 = default;
+            FillRunBase(s, me, ref r2, 7);
+            int id0 = RelicIdOf(rels[0]);
+            int id1 = RelicIdOf(rels[1]);
+            r2.offered_relic_id = id0;
+            SyncLiveRun(_rsPtr, s, me, ref r2, IntPtr.Zero, IntPtr.Zero);
+            EvalMacroRunState(s, me, 7, out _, out int nc2, out float vw2, treasureRelicId0: id0, treasureRelicId1: id1);
+            vWinOut = vw2;
+            float l0 = 0f, l1 = 0f, p0 = 0.5f, p1 = 0.5f;
+            bool got0 = false, got1 = false;
+            for (int k = 0; k < Math.Min(nc2, 64); k++)
+            {
+                if (_candActs[k] == 490) { l0 = _candLogits[k]; p0 = _candProbs[k]; got0 = true; }
+                else if (_candActs[k] == 491) { l1 = _candLogits[k]; p1 = _candProbs[k]; got1 = true; }
+            }
+            if (got0 && got1)
+            {
+                float sumP = Math.Max(1e-6f, p0 + p1);
+                ranked.Add(new RankedOption($"{E2Ev3Loc.T("抢选", "Bid")}: {E2Ev3Loc.RelicName(rels[0])}", l0, p0 / sumP, EnvActId: 490, IsSkipOrDone: false, Relic: rels[0]));
+                ranked.Add(new RankedOption($"{E2Ev3Loc.T("抢选", "Bid")}: {E2Ev3Loc.RelicName(rels[1])}", l1, p1 / sumP, EnvActId: 491, IsSkipOrDone: false, Relic: rels[1]));
+                ranked.Sort((a, b) => b.Score.CompareTo(a.Score));
+                return new AdviceResult(tag, vWinOut, $"{E2Ev3Loc.T("推荐", "Best")}: {ranked[0].Label} | {E2Ev3Loc.T("胜率", "Win")}={vWinOut:P1}", ranked);
+            }
+        }
+
         foreach (var rm in rels)
         {
             LiveRunSyncState r = default;
             FillRunBase(s, me, ref r, 7); // PHASE_TREASURE = 7
-            r.offered_relic_id = RelicIdOf(rm);
+            int rid = RelicIdOf(rm);
+            r.offered_relic_id = rid;
             SyncLiveRun(_rsPtr, s, me, ref r, IntPtr.Zero, IntPtr.Zero);
-            e2e_v2_eval_run_state(_rsPtr, _net, out int bestAct, out _, out int nc, _candActs, _candSem, _candProbs, _candLogits, out float vw, out _, out _);
+            EvalMacroRunState(s, me, 7, out int bestAct, out int nc, out float vw, treasureRelicId0: rid, treasureRelicId1: 0);
             vWinOut = vw;
             float takeL = 0f, skipL = 0f;
             for (int k = 0; k < Math.Min(nc, 64); k++)
@@ -2441,8 +2478,9 @@ public static unsafe partial class E2Ev3ModAdvisor
                 if (_candActs[k] == 119) takeL = _candLogits[k];
                 else if (_candActs[k] == 120) skipL = _candLogits[k];
             }
-            string verb = bestAct == 119 ? E2Ev3Loc.T("领取", "Take") : E2Ev3Loc.T("跳过", "Skip");
-            ranked.Add(new RankedOption($"{verb}: {E2Ev3Loc.RelicName(rm)} (Δ={takeL - skipL:+0.00;-0.00})", takeL - skipL, bestAct == 119 ? 0.9f : 0.1f, IsSkipOrDone: bestAct != 119, Relic: rm));
+            bool isTreasure2p = s.Players.Count == 2 && s.CurrentRoom is TreasureRoom;
+            string verb = (isTreasure2p || bestAct == 119) ? E2Ev3Loc.T("领取", "Take") : E2Ev3Loc.T("跳过", "Skip");
+            ranked.Add(new RankedOption($"{verb}: {E2Ev3Loc.RelicName(rm)} (Δ={takeL - skipL:+0.00;-0.00})", takeL - skipL, (isTreasure2p || bestAct == 119) ? 0.9f : 0.1f, IsSkipOrDone: !isTreasure2p && bestAct != 119, Relic: rm));
         }
         ranked.Sort((a, b) => b.Score.CompareTo(a.Score));
         return new AdviceResult(tag, vWinOut, $"{E2Ev3Loc.T("推荐", "Best")}: {ranked[0].Label} | {E2Ev3Loc.T("胜率", "Win")}={vWinOut:P1}", ranked);

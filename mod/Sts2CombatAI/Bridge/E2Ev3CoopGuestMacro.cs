@@ -636,6 +636,7 @@ public static unsafe partial class E2Ev3ModAdvisor
             else if (nm.Contains("CLONE")) actLabels[126] = (E2Ev3Loc.T("克隆卡牌", "Clone"), o.Index);
             else if (nm.Contains("HATCH")) actLabels[410] = (E2Ev3Loc.T("孵化鸟蛋", "Hatch"), o.Index);
             else if (nm.Contains("RESTORE")) actLabels[413] = (E2Ev3Loc.T("恢复 Wuppy", "Restore Wuppy"), o.Index);
+            else if (nm.Contains("MEND")) actLabels[415] = (E2Ev3Loc.T("治疗队友", "Mend Ally"), o.Index);
         }
         if (info.HasProceed || actLabels.Count == 0)
             actLabels[124] = (E2Ev3Loc.T("离开篝火", "Leave Rest Site"), -1);
@@ -651,11 +652,12 @@ public static unsafe partial class E2Ev3ModAdvisor
             if (!actLabels.ContainsKey(125)) usedMask |= 32;
             if (!actLabels.ContainsKey(126)) usedMask |= 64;
             if (!actLabels.ContainsKey(410)) usedMask |= 128;
+            if (!actLabels.ContainsKey(415)) r.rest_used_mask |= 512;
             r.rest_used_mask = (r.rest_used_mask & ~0xFF) | (usedMask & 0xFF);
         }
 
         SyncLiveRun(_rsPtr, s, guest, ref r, IntPtr.Zero, IntPtr.Zero);
-        e2e_v2_eval_run_state(_rsPtr, _net, out _, out _, out int nc, _candActs, _candSem, _candProbs, _candLogits, out float vWin, out _, out _);
+        EvalMacroRunState(s, guest, 5, out _, out int nc, out float vWin);
 
         var list = new List<(float score, CoopOptionSnap snap)>();
         for (int k = 0; k < Math.Min(nc, 64); k++)
@@ -738,7 +740,7 @@ public static unsafe partial class E2Ev3ModAdvisor
         actLabels[141] = (E2Ev3Loc.T("离开商店", "Leave Shop"), -1);
 
         SyncLiveRun(_rsPtr, s, guest, ref r, IntPtr.Zero, IntPtr.Zero);
-        e2e_v2_eval_run_state(_rsPtr, _net, out _, out _, out int nc, _candActs, _candSem, _candProbs, _candLogits, out float vWin, out _, out _);
+        EvalMacroRunState(s, guest, 4, out _, out int nc, out float vWin);
 
         var list = new List<(float score, CoopOptionSnap snap)>();
         for (int k = 0; k < Math.Min(nc, 64); k++)
@@ -805,13 +807,40 @@ public static unsafe partial class E2Ev3ModAdvisor
 
         var list = new List<(float score, CoopOptionSnap snap)>();
         float vWinOut = -1f;
+
+        // Native 2P Joint 2-Relic Treasure Drafting via STSN-2P!
+        if (s.Players.Count == 2 && CoopNativeCore.IsLoaded && offers.Length == 2)
+        {
+            LiveRunSyncState r2 = default;
+            FillRunBase(s, guest, ref r2, 7);
+            r2.offered_relic_id = offers[0].Id;
+            SyncLiveRun(_rsPtr, s, guest, ref r2, IntPtr.Zero, IntPtr.Zero);
+            EvalMacroRunState(s, guest, 7, out _, out int nc2, out float vw2, treasureRelicId0: offers[0].Id, treasureRelicId1: offers[1].Id);
+            vWinOut = vw2;
+            float l0 = 0f, l1 = 0f, p0 = 0.5f, p1 = 0.5f;
+            bool got0 = false, got1 = false;
+            for (int k = 0; k < Math.Min(nc2, 64); k++)
+            {
+                if (_candActs[k] == 490) { l0 = _candLogits[k]; p0 = _candProbs[k]; got0 = true; }
+                else if (_candActs[k] == 491) { l1 = _candLogits[k]; p1 = _candProbs[k]; got1 = true; }
+            }
+            if (got0 && got1)
+            {
+                float sumP = Math.Max(1e-6f, p0 + p1);
+                list.Add((l0, new CoopOptionSnap { TargetSlot = 1, LocalActionId = 490, ActionKind = "relic_pick", OptionIndex = offers[0].Index, IsSkipOrDone = false, ActionProb = p0 / sumP, DisplayLabel = $"{E2Ev3Loc.T("抢选", "Bid")}: {offers[0].Label}" }));
+                list.Add((l1, new CoopOptionSnap { TargetSlot = 1, LocalActionId = 491, ActionKind = "relic_pick", OptionIndex = offers[1].Index, IsSkipOrDone = false, ActionProb = p1 / sumP, DisplayLabel = $"{E2Ev3Loc.T("抢选", "Bid")}: {offers[1].Label}" }));
+                list.Sort((a, b) => b.score.CompareTo(a.score));
+                return BuildMacroCmd(screenKind, vWinOut, list.Select(x => x.snap).ToArray(), stateSeq);
+            }
+        }
+
         foreach (var o in offers)
         {
             LiveRunSyncState r = default;
             FillRunBase(s, guest, ref r, 7); // PHASE_TREASURE
             r.offered_relic_id = o.Id;
             SyncLiveRun(_rsPtr, s, guest, ref r, IntPtr.Zero, IntPtr.Zero);
-            e2e_v2_eval_run_state(_rsPtr, _net, out int bestAct, out _, out int nc, _candActs, _candSem, _candProbs, _candLogits, out float vw, out _, out _);
+            EvalMacroRunState(s, guest, 7, out int bestAct, out int nc, out float vw, treasureRelicId0: o.Id, treasureRelicId1: 0);
             vWinOut = vw;
             float takeL = 0f, skipL = 0f;
             for (int k = 0; k < Math.Min(nc, 64); k++)
@@ -861,7 +890,7 @@ public static unsafe partial class E2Ev3ModAdvisor
                 FillRunBase(s, guest, ref r, 10);
                 r.offered_relic_id = o.Id;
                 SyncLiveRun(_rsPtr, s, guest, ref r, IntPtr.Zero, IntPtr.Zero);
-                e2e_v2_eval_run_state(_rsPtr, _net, out int bestAct, out _, out int nc, _candActs, _candSem, _candProbs, _candLogits, out float vw, out _, out _);
+                EvalMacroRunState(s, guest, 10, out int bestAct, out int nc, out float vw);
                 vWinOut = vw;
                 float takeL = 0f, skipL = 0f;
                 for (int k = 0; k < Math.Min(nc, 64); k++)
@@ -887,7 +916,7 @@ public static unsafe partial class E2Ev3ModAdvisor
                 FillRunBase(s, guest, ref r, 8);
                 r.offered_potion_id = o.Id;
                 SyncLiveRun(_rsPtr, s, guest, ref r, IntPtr.Zero, IntPtr.Zero);
-                e2e_v2_eval_run_state(_rsPtr, _net, out int bestAct, out _, out _, _candActs, _candSem, _candProbs, _candLogits, out float vw, out _, out _);
+                EvalMacroRunState(s, guest, 8, out int bestAct, out _, out float vw);
                 vWinOut = vw;
                 bool want = bestAct != 142;
                 int potSlot = (bestAct >= 400 && bestAct <= 404) ? bestAct - 400
@@ -1132,7 +1161,7 @@ public static unsafe partial class E2Ev3ModAdvisor
         }
         r.deck_sel_remaining = Math.Clamp(info.RemainingPicks, 1, 16);
         SyncLiveRun(_rsPtr, s, guest, ref r, IntPtr.Zero, IntPtr.Zero);
-        e2e_v2_eval_run_state(_rsPtr, _net, out _, out _, out int nc, _candActs, _candSem, _candProbs, _candLogits, out float vWin, out _, out _);
+        EvalMacroRunState(s, guest, 9, out _, out int nc, out float vWin);
 
         // Map (cardId, upgraded) -> best logit/prob from deck group candidates [200..259]
         var scoreByCard = new Dictionary<(int cid, int upg), (float lg, float prob)>();

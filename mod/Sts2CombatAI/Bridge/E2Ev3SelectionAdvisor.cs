@@ -75,6 +75,7 @@ public static unsafe partial class E2Ev3ModAdvisor
     static IntPtr _netRegent = IntPtr.Zero;
     static IntPtr _netDefect = IntPtr.Zero;
     static IntPtr _rsPtr = IntPtr.Zero;
+    static IntPtr _rsPtrAlly = IntPtr.Zero;
     static readonly int[] _candActs = new int[64];
     static readonly int[] _candSem = new int[64];
     static readonly float[] _candProbs = new float[64];
@@ -338,6 +339,7 @@ public static unsafe partial class E2Ev3ModAdvisor
     public static void Dispose()
     {
         if (_rsPtr != IntPtr.Zero) { e2e_v2_run_state_destroy(_rsPtr); _rsPtr = IntPtr.Zero; }
+        if (_rsPtrAlly != IntPtr.Zero) { e2e_v2_run_state_destroy(_rsPtrAlly); _rsPtrAlly = IntPtr.Zero; }
         if (_netUnified != IntPtr.Zero) { mcts_net_destroy(_netUnified); _netUnified = IntPtr.Zero; }
         if (_netIronclad != IntPtr.Zero) { mcts_net_destroy(_netIronclad); _netIronclad = IntPtr.Zero; }
         if (_netSilent != IntPtr.Zero) { mcts_net_destroy(_netSilent); _netSilent = IntPtr.Zero; }
@@ -1347,7 +1349,7 @@ public static unsafe partial class E2Ev3ModAdvisor
         r.deck_sel_remaining = Math.Clamp(prefs.MaxSelect - selSet.Count, 1, 16);
 
         SyncLiveRun(_rsPtr, s, me, ref r, IntPtr.Zero, IntPtr.Zero, skipDeckCards: selSet.Count > 0 ? selSet : null);
-        e2e_v2_eval_run_state(_rsPtr, _net, out _, out _, out int nc, _candActs, _candSem, _candProbs, _candLogits, out float vWin, out _, out _);
+        EvalMacroRunState(s, me, 9, out _, out int nc, out float vWin);
 
         var ranked = new List<RankedOption>();
         for (int k = 0; k < Math.Min(nc, 64); k++)
@@ -1372,6 +1374,36 @@ public static unsafe partial class E2Ev3ModAdvisor
         ranked.Sort((a, b) => b.Score.CompareTo(a.Score));
         string topDesc = ranked.Count > 0 ? $"{ranked[0].Label} ({ranked[0].Prob:P0})" : E2Ev3Loc.T("无候选", "None");
         return new AdviceResult(E2Ev3Loc.DeckSelectPurposeTag(purpose, r.deck_sel_remaining), vWin, $"{E2Ev3Loc.T("推荐", "Best")}: {topDesc} | {E2Ev3Loc.T("胜率", "Win")}={vWin:P1}", ranked);
+    }
+
+    static void EvalMacroRunState(
+        RunState s, Player me, int phase,
+        out int bestAct, out int nc, out float vWin,
+        bool isSharedEvent = false, int restDoneMask = 0,
+        int treasureRelicId0 = 0, int treasureRelicId1 = 0)
+    {
+        if (s.Players.Count == 2 && Coop.CoopNativeCore.IsLoaded)
+        {
+            int actorSlot = s.Players[0].NetId == me.NetId ? 0 : 1;
+            var ally = s.Players[actorSlot ^ 1];
+            if (_rsPtrAlly == IntPtr.Zero) _rsPtrAlly = e2e_v2_run_state_create();
+
+            LiveRunSyncState rAlly = default;
+            int allyPhase = (phase == 1 || phase == 5 || phase == 7 || (phase == 6 && isSharedEvent)) ? phase : 1;
+            FillRunBase(s, ally, ref rAlly, allyPhase);
+            SyncLiveRun(_rsPtrAlly, s, ally, ref rAlly, IntPtr.Zero, IntPtr.Zero);
+
+            IntPtr p0Ptr = actorSlot == 0 ? _rsPtr : _rsPtrAlly;
+            IntPtr p1Ptr = actorSlot == 0 ? _rsPtrAlly : _rsPtr;
+            if (Coop.CoopNativeCore.EvalLiveRunPair(
+                    p0Ptr, p1Ptr, phase, actorSlot, isSharedEvent, restDoneMask, 0,
+                    treasureRelicId0, treasureRelicId1,
+                    out bestAct, out nc, _candActs, _candProbs, _candLogits, out vWin))
+            {
+                return;
+            }
+        }
+        e2e_v2_eval_run_state(_rsPtr, _net, out bestAct, out _, out nc, _candActs, _candSem, _candProbs, _candLogits, out vWin, out _, out _);
     }
 
     static void NormalizeSoftmax(List<RankedOption> items)

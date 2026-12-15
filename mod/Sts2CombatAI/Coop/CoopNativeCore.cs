@@ -294,6 +294,26 @@ public static unsafe class CoopNativeCore
         out float outVCombat,
         int useMt);
 
+    [DllImport(LibPath, CallingConvention = CallingConvention.Cdecl)]
+    static extern int coop_net_eval_live_run_pair(
+        IntPtr handle,
+        IntPtr p0RunState,
+        IntPtr p1RunState,
+        int coopPhase,
+        int actorSlot,
+        int isSharedEvent,
+        int restDoneMask,
+        int treasureDoneMask,
+        int treasureRelicId0,
+        int treasureRelicId1,
+        out int outBestAct,
+        out int outNumCands,
+        [Out] int[] outCandActs64,
+        [Out] float[] outCandProbs64,
+        [Out] float[] outCandLogits64,
+        out float outVWin,
+        int useMt);
+
     static readonly object _lock = new();
     static IntPtr _netHandle = IntPtr.Zero;
     static string _loadedPath = "";
@@ -1143,5 +1163,44 @@ public static unsafe class CoopNativeCore
         for (int i = 0; i < raw.Count; i++)
             results.Add(new MapScoredItem(raw[i].col, raw[i].lact, raw[i].lg, (float)exps[i] * inv));
         return true;
+    }
+
+    /// <summary>
+    /// Evaluates ANY 2P macro phase (Map, Ancient/Neow, CardReward, Shop, FakeShop, RestSite+Mend,
+    /// Shared &amp; Independent Events, Treasure 2-Relic Drafting, PotionReward, DeckSelect, RelicReward)
+    /// natively on STSN-2P INT8 using BOTH players' synced RunState handles!
+    /// </summary>
+    public static bool EvalLiveRunPair(
+        IntPtr p0RunState,
+        IntPtr p1RunState,
+        int coopPhase,
+        int actorSlot,
+        bool isSharedEvent,
+        int restDoneMask,
+        int treasureDoneMask,
+        int treasureRelicId0,
+        int treasureRelicId1,
+        out int bestAct,
+        out int numCands,
+        int[] candActs64,
+        float[] candProbs64,
+        float[] candLogits64,
+        out float vWin)
+    {
+        bestAct = -1;
+        numCands = 0;
+        vWin = -1f;
+        if (_netHandle == IntPtr.Zero || p0RunState == IntPtr.Zero || p1RunState == IntPtr.Zero)
+            return false;
+        lock (_lock)
+        {
+            if (_netHandle == IntPtr.Zero) return false;
+            int ok = coop_net_eval_live_run_pair(
+                _netHandle, p0RunState, p1RunState,
+                coopPhase, actorSlot, isSharedEvent ? 1 : 0,
+                restDoneMask, treasureDoneMask, treasureRelicId0, treasureRelicId1,
+                out bestAct, out numCands, candActs64, candProbs64, candLogits64, out vWin, useMt: 1);
+            return ok != 0 && numCands > 0;
+        }
     }
 }
