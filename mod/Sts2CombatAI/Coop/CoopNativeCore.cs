@@ -198,7 +198,7 @@ public static unsafe class CoopNativeCore
         public byte block_cards_this_turn;
         public byte paels_legion_cd;
         public byte sly_triggered_turn;
-        public byte _pad_extra;
+        public byte aeonglass_intensity;
         public short wuppy_hp;
         public short wuppy_max_hp;
         public ushort hand_cef_used_mask;
@@ -817,6 +817,7 @@ public static unsafe class CoopNativeCore
         dst.block_cards_this_turn = (byte)Math.Clamp(src.BlockCardsThisTurn, 0, 255);
         dst.paels_legion_cd = (byte)Math.Clamp(src.PaelsLegionCd, 0, 2);
         dst.sly_triggered_turn = (byte)Math.Clamp(src.SlyTriggeredTurn, 0, 255);
+        dst.aeonglass_intensity = (byte)Math.Clamp((int)src.AeonglassIntensity, 0, 20);
         dst.wuppy_hp = (short)Math.Clamp(src.WuppyHp, 0, 30000);
         dst.wuppy_max_hp = (short)Math.Clamp(src.WuppyMaxHp, 0, 30000);
         dst.hand_cef_used_mask = src.HandCefUsedMask;

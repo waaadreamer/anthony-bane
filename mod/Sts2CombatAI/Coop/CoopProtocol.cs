@@ -292,6 +292,7 @@ public sealed class CoopPlayerSnap
     public int BlockCardsThisTurn { get; set; }
     public int PaelsLegionCd { get; set; }
     public int SlyTriggeredTurn { get; set; }
+    public byte AeonglassIntensity { get; set; }
     public int WuppyHp { get; set; }
     public int WuppyMaxHp { get; set; }
     public ushort HandCefUsedMask { get; set; }

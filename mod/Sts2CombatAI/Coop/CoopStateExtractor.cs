@@ -661,14 +661,33 @@ public static class CoopStateExtractor
             snap.ExhaustUpgraded = exhUpg;
 
             int maxBladeBonus = 0;
+            int maxWitherDmg = 0;
             foreach (var pile in new[] { pcs.Hand?.Cards, pcs.DrawPile?.Cards, pcs.DiscardPile?.Cards, pcs.ExhaustPile?.Cards })
             {
                 if (pile == null) continue;
                 foreach (var bc in pile)
-                    if (bc.Id?.Entry == "SOVEREIGN_BLADE" && bc.DynamicVars.TryGetValue("Damage", out var bd))
+                {
+                    string? cid = bc.Id?.Entry;
+                    if (cid == "SOVEREIGN_BLADE" && bc.DynamicVars.TryGetValue("Damage", out var bd))
                         maxBladeBonus = Math.Max(maxBladeBonus, Math.Max(0, (int)Math.Round(bd.BaseValue) - 10));
+                    else if (cid == "WITHER" && bc.DynamicVars.TryGetValue("Damage", out var wd))
+                        maxWitherDmg = Math.Max(maxWitherDmg, (int)Math.Round(wd.BaseValue));
+                }
             }
             snap.ForgeTotalCombat = maxBladeBonus;
+            byte agInt = maxWitherDmg >= 6 ? (byte)Math.Clamp((maxWitherDmg / 3) - 1, 0, 20) : (byte)0;
+            if (cs?.Enemies != null)
+            {
+                foreach (var ecr in cs.Enemies)
+                {
+                    if (ecr.Monster is MegaCrit.Sts2.Core.Models.Monsters.Aeonglass ag)
+                    {
+                        agInt = Math.Max(agInt, (byte)Math.Clamp(ag.WitherUpgradeCount, 0, 20));
+                        break;
+                    }
+                }
+            }
+            snap.AeonglassIntensity = agInt;
 
             // R3 L4 P1-2: Extract Defect Orb Queue (exact ORB_LIGHTNING=1..ORB_GLASS=5 & Dark/Glass charges!)
             if (pcs.OrbQueue?.Orbs != null)
@@ -1012,13 +1031,16 @@ public static class CoopStateExtractor
                 }
 
                 int pid = LookupPowerId(pe);
-                int amt = E2Ev3ModAdvisor.PowerSyncAmtOf(pw);
+                // Exact C++ parity: Aeonglass spawns two WitheringPresencePower instances (one per player, Amount=1 each);
+                // C++ sim stores canonical threshold 6 once (never sum 1+1=2!).
+                int amt = (pe == "WITHERING_PRESENCE_POWER") ? 6 : E2Ev3ModAdvisor.PowerSyncAmtOf(pw);
                 if (pid <= 0 || amt == 0) continue;
                 int existing = pids.IndexOf(pid);
                 if (existing >= 0)
                 {
                     // SandpitPower has one instance per player (e.g. 4 and 4) — use Min (nearest countdown), NOT sum (8)!
-                    pamts[existing] = (pe == "SANDPIT_POWER")
+                    // WitheringPresencePower has one instance per player — keep canonical 6, NOT sum (12)!
+                    pamts[existing] = (pe == "SANDPIT_POWER" || pe == "WITHERING_PRESENCE_POWER")
                         ? Math.Min(pamts[existing], amt)
                         : Math.Clamp(pamts[existing] + amt, -32000, 32000);
                 }

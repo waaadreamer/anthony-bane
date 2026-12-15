@@ -508,7 +508,7 @@ struct LiveCoopPlayerExtra {
     uint8_t  block_cards_this_turn;       // UnmovablePower
     uint8_t  paels_legion_cd;             // PaelsLegion cooldown (0..2)
     uint8_t  sly_triggered_turn;          // Sly auto-played this turn
-    uint8_t  _pad_extra;                  // explicit alignment pad
+    uint8_t  aeonglass_intensity;         // Aeonglass WitherUpgradeCount (reuses 1B pad -> zero ABI size change!)
     int16_t  wuppy_hp;                    // Wuppy HP
     int16_t  wuppy_max_hp;                // Wuppy Max HP
     uint16_t hand_cef_used_mask;          // bit i = CEF_USED (Glam/Sown/Swift/Vigorous disabled)
@@ -620,6 +620,7 @@ static inline void apply_live_coop_combat_extra(const LiveCoopCombatSnap& base_s
         cp.block_cards_this_turn = pe.block_cards_this_turn;
         cp.paels_legion_cd = std::min<uint8_t>(pe.paels_legion_cd, 2);
         cp.sly_triggered_turn = pe.sly_triggered_turn;
+        cp.aeonglass_intensity = std::min<uint8_t>(pe.aeonglass_intensity, 20);
         cp.wuppy_hp = std::max<int16_t>(0, pe.wuppy_hp);
         cp.wuppy_max_hp = std::max<int16_t>(0, pe.wuppy_max_hp);
 
@@ -685,6 +686,11 @@ static inline void apply_live_coop_combat_extra(const LiveCoopCombatSnap& base_s
     }
 
     const int ne = std::min<int>(cs.num_enemies, MAX_ENEMIES);
+    bool any_enemy_alive = false;
+    for (int ei = 0; ei < ne; ++ei) {
+        if (cs.enemies[ei].alive) { any_enemy_alive = true; break; }
+    }
+    const uint8_t max_ag_int = std::min<uint8_t>(20, std::max(ext.players[0].aeonglass_intensity, ext.players[1].aeonglass_intensity));
     for (int ei = 0; ei < ne; ++ei) {
         const LiveCoopEnemyExtra& ee = ext.enemies[ei];
         EnemyState& e = cs.enemies[ei];
@@ -695,6 +701,41 @@ static inline void apply_live_coop_combat_extra(const LiveCoopCombatSnap& base_s
         e.osty_atk_hits_turn = ee.osty_atk_hits_turn;
         e.hit_this_turn = ee.hit_this_turn;
         e.hp_lost_this_turn = std::max<int16_t>(0, ee.hp_lost_this_turn);
+
+        // Full 1P-parity special boss/elite restoration (Aeonglass, TestSubject, Decimillipede, Illusion, WaterfallGiant)
+        if (e.id == MonsterId::AEONGLASS) {
+            e.counter = max_ag_int;
+        } else if (e.id == MonsterId::TEST_SUBJECT) {
+            // 2P TestSubject HP phases: A0=[260,520,780], A10=[288,520,780] (2.6x MP scaling)
+            e.phase = (e.max_hp <= 360) ? 0 : ((e.max_hp <= 620) ? 1 : 2);
+            if (!e.alive && e.phase < 2 && (e.powers.get(PowerId::ADAPTABLE_POWER) > 0 || (ee.special_flags & 8))) {
+                e.flags |= EF_REVIVING;
+                e.powers.set(PowerId::ADAPTABLE_POWER, 1);
+                const ExactMonsterDef* md = get_exact_monster_def(e.id, cs.ascension);
+                if (md) {
+                    int resp_mv = find_move_by_special(*md, MS_TEST_SUBJECT_RESPAWN);
+                    if (resp_mv >= 0) e.move_state = static_cast<uint8_t>(resp_mv);
+                }
+            }
+            if (e.alive && e.powers.get(PowerId::NEMESIS_POWER) > 0 && e.powers.get(PowerId::INTANGIBLE_POWER) > 0) {
+                e.flags |= EF_NEMESIS_TOGGLE;
+            }
+        }
+        const bool is_decim_seg = (e.id == MonsterId::DECIMILLIPEDE_SEGMENT_FRONT ||
+                                   e.id == MonsterId::DECIMILLIPEDE_SEGMENT_MIDDLE ||
+                                   e.id == MonsterId::DECIMILLIPEDE_SEGMENT_BACK);
+        if (!e.alive && any_enemy_alive && (is_decim_seg || e.powers.get(PowerId::REATTACH_POWER) > 0)) {
+            if (is_decim_seg && e.powers.get(PowerId::REATTACH_POWER) <= 0) e.powers.set(PowerId::REATTACH_POWER, 25);
+            e.flags2 |= EF2_DEAD_SEGMENT;
+            if ((ee.special_flags & 4) || e.intent_type == INTENT_BUFF) { e.revive_timer = 1; e.move_state = 4; }
+            else { e.revive_timer = 2; e.move_state = 3; }
+        }
+        if (!e.alive && e.powers.get(PowerId::ILLUSION_POWER) > 0 && any_enemy_alive) {
+            e.flags |= EF_REVIVING;
+        }
+        if (e.id == MonsterId::WATERFALL_GIANT && (e.hp >= 9000 || (ee.special_flags & 0x03u))) {
+            e.flags |= EF_ABOUT_TO_BLOW;
+        }
         uint8_t total_imp = 0;
         for (int s = 0; s < 2; ++s) {
             e.knockdown_flanking_mult[s] = std::max<uint8_t>(1, ee.knockdown_flanking_mult[s]);
