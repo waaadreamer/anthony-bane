@@ -486,25 +486,54 @@ public static unsafe class CoopNativeCore
         for (int i = 0; i < matched.Count; i++) order[i] = i;
         Array.Sort(order, (a, b) => probs[b].CompareTo(probs[a]));
 
+        static CoopOptionSnap ToOptSnap(CoopLegalCandidateSnap c, float p) => new()
+        {
+            TargetSlot = c.Slot,
+            JointActionId = c.JointActionId,
+            LocalActionId = c.LocalActionId,
+            ActionKind = c.ActionKind,
+            HandIndex = c.HandIndex,
+            TargetIndex = c.TargetIndex,
+            OptionIndex = c.OptionIndex,
+            ActionProb = p,
+            DisplayLabel = c.Label,
+        };
+
         int topN = Math.Min(4, order.Length);
         var topOpts = new CoopOptionSnap[topN];
         for (int k = 0; k < topN; k++)
         {
             int idx = order[k];
-            var c = matched[idx].Cand;
-            topOpts[k] = new CoopOptionSnap
-            {
-                TargetSlot = c.Slot,
-                JointActionId = c.JointActionId,
-                LocalActionId = c.LocalActionId,
-                ActionKind = c.ActionKind,
-                HandIndex = c.HandIndex,
-                TargetIndex = c.TargetIndex,
-                OptionIndex = c.OptionIndex,
-                ActionProb = probs[idx],
-                DisplayLabel = c.Label,
-            };
+            topOpts[k] = ToOptSnap(matched[idx].Cand, probs[idx]);
         }
+
+        // Per-slot ranked lists (top-3 strictly for Host slot 0 and top-3 strictly for Guest slot 1)
+        CoopOptionSnap[] BuildSlotOptions(int slot)
+        {
+            var slotIdx = new List<int>(4);
+            double slotProbSum = 0.0;
+            for (int k = 0; k < order.Length; k++)
+            {
+                int idx = order[k];
+                if (matched[idx].Cand.Slot == slot)
+                {
+                    slotProbSum += probs[idx];
+                    if (slotIdx.Count < 3) slotIdx.Add(idx);
+                }
+            }
+            if (slotIdx.Count == 0) return Array.Empty<CoopOptionSnap>();
+            float norm = slotProbSum > 1e-6 ? (float)(1.0 / slotProbSum) : 1f;
+            var res = new CoopOptionSnap[slotIdx.Count];
+            for (int i = 0; i < slotIdx.Count; i++)
+            {
+                int idx = slotIdx[i];
+                res[i] = ToOptSnap(matched[idx].Cand, Math.Clamp(probs[idx] * norm, 0f, 1f));
+            }
+            return res;
+        }
+
+        var slot0Opts = BuildSlotOptions(0);
+        var slot1Opts = BuildSlotOptions(1);
 
         var best = matched[order[0]].Cand;
         float bestProb = probs[order[0]];
@@ -524,6 +553,8 @@ public static unsafe class CoopNativeCore
             ActionProb = bestProb,
             DisplayLabel = best.Label,
             TopOptions = topOpts,
+            Slot0Options = slot0Opts,
+            Slot1Options = slot1Opts,
         };
     }
 }

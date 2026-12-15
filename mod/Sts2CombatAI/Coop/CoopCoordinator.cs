@@ -164,20 +164,101 @@ public static class CoopCoordinator
     public static CoopActionCmdMsg? GetLatestDecision() =>
         IsHostRole ? _hostServer?.LatestDecision : _guestClient?.LatestHostCommand;
 
+    static string CharShortName(RunState? rs, int slot)
+    {
+        if (rs != null && slot >= 0 && slot < rs.Players.Count)
+        {
+            string entry = (rs.Players[slot].Character?.Id?.Entry ?? "").ToUpperInvariant();
+            if (entry.Contains("IRONCLAD")) return E2Ev3Loc.T("战士", "Ironclad");
+            if (entry.Contains("SILENT")) return E2Ev3Loc.T("猎手", "Silent");
+            if (entry.Contains("DEFECT")) return E2Ev3Loc.T("鸡煲", "Defect");
+            if (entry.Contains("REGENT")) return E2Ev3Loc.T("储君", "Regent");
+            if (entry.Contains("NECRO")) return E2Ev3Loc.T("死灵", "Necro");
+            if (entry.Contains("FOOL") || entry.Contains("JESTER") || entry.Contains("WATCHER")) return E2Ev3Loc.T("愚者", "Fool");
+        }
+        return slot == 0 ? E2Ev3Loc.T("房主", "Host") : E2Ev3Loc.T("房客", "Guest");
+    }
+
+    static string FormatLocalizedCombatAction(
+        RunState rs, List<Creature> liveEnemies,
+        int targetSlot, string actionKind, int handIdx, int targetIdx, int localActId, string rawLabel,
+        out CardModel? cRef, out Creature? tRef, out int pSlot, out bool isEndTurn)
+    {
+        cRef = null;
+        tRef = null;
+        pSlot = -1;
+        isEndTurn = actionKind == "end_turn" || localActId == 0;
+
+        var ownerPlayer = (targetSlot >= 0 && targetSlot < rs.Players.Count) ? rs.Players[targetSlot] : null;
+        var ownerHand = ownerPlayer?.PlayerCombatState?.Hand?.Cards;
+        if ((actionKind == "play_card" || actionKind == "play_card_ally") &&
+            ownerHand != null && handIdx >= 0 && handIdx < ownerHand.Count)
+        {
+            cRef = ownerHand[handIdx];
+        }
+        if (targetIdx >= 0 && targetIdx < liveEnemies.Count)
+        {
+            tRef = liveEnemies[targetIdx];
+        }
+        else if (targetIdx >= 100 && targetIdx < 100 + rs.Players.Count)
+        {
+            tRef = rs.Players[targetIdx - 100].Creature;
+        }
+        if (actionKind == "use_potion")
+        {
+            if (localActId >= 61 && localActId <= 78) pSlot = (localActId - 61) / 6;
+            else if (localActId >= 100 && localActId <= 111) pSlot = 3 + (localActId - 100) / 6;
+            else if (localActId >= 420 && localActId <= 449) pSlot = 5 + (localActId - 420) / 6;
+        }
+
+        string cleanLabel = rawLabel;
+        if (cleanLabel.StartsWith($"P{targetSlot}: "))
+            cleanLabel = cleanLabel.Substring(4);
+        if (cRef != null)
+        {
+            string locCard = E2Ev3Loc.CardName(cRef);
+            if (tRef != null && targetIdx >= 0 && targetIdx < liveEnemies.Count)
+                cleanLabel = $"{locCard} → {E2Ev3Loc.MonsterName(tRef, targetIdx)}";
+            else if (targetIdx >= 100)
+                cleanLabel = $"{locCard} → {CharShortName(rs, targetIdx - 100)}";
+            else
+                cleanLabel = locCard;
+        }
+        else if (actionKind == "use_potion" && ownerPlayer != null && pSlot >= 0 && pSlot < ownerPlayer.PotionSlots.Count)
+        {
+            string locPot = E2Ev3Loc.PotionName(ownerPlayer.PotionSlots[pSlot], pSlot);
+            if (tRef != null && targetIdx >= 0 && targetIdx < liveEnemies.Count)
+                cleanLabel = $"{locPot} → {E2Ev3Loc.MonsterName(tRef, targetIdx)}";
+            else if (targetIdx >= 100)
+                cleanLabel = $"{locPot} → {CharShortName(rs, targetIdx - 100)}";
+            else
+                cleanLabel = locPot;
+        }
+        else if (isEndTurn)
+        {
+            cleanLabel = E2Ev3Loc.T("结束回合", "End Turn");
+        }
+        return cleanLabel;
+    }
+
     public static string GetStatusSummary()
     {
         if (!IsActive2P) return "";
+        var rs = RunManager.Instance?.DebugOnlyGetState();
+        string myName = CharShortName(rs, LocalSlot);
+        string mateName = CharShortName(rs, LocalSlot ^ 1);
         bool isSts2 = !string.Equals((_cfg.Transport ?? "sts2").Trim(), "tcp", StringComparison.OrdinalIgnoreCase);
+
         if (IsHostRole)
         {
             string g = IsHostGuestConnected
-                ? E2Ev3Loc.T(isSts2 ? "房客已连(STS2)" : "房客已连", isSts2 ? "Guest OK (STS2)" : "Guest OK")
+                ? E2Ev3Loc.T(isSts2 ? "房客已连" : "房客已连(TCP)", isSts2 ? "Guest OK" : "Guest OK(TCP)")
                 : (isSts2
-                    ? E2Ev3Loc.T("待房客同步(STS2)", "Wait Guest (STS2)")
+                    ? E2Ev3Loc.T("待房客同步", "Wait Guest")
                     : E2Ev3Loc.T($"待房客 {GetLocalLanIpHint()}:{_cfg.Port}", $"Wait Guest {GetLocalLanIpHint()}:{_cfg.Port}"));
             var dec = _hostServer?.LatestDecision;
             if (dec == null)
-                return E2Ev3Loc.T($"房主(P{LocalSlot}) · {g} | 等待战斗回合", $"Host(P{LocalSlot}) · {g} | Waiting turn");
+                return E2Ev3Loc.T($"房主({myName}) · {g} | 等待战斗回合", $"Host({myName}) · {g} | Waiting turn");
             if (dec.ActionKind == "error")
             {
                 if (!CoopNativeCore.IsLoaded && (_cfg.InferenceBackend ?? "auto").Trim().ToLowerInvariant() != "tcp")
@@ -189,38 +270,40 @@ public static class CoopCoordinator
                     $"Host · {g} | Inference offline ({_cfg.InferenceHost}:{_cfg.InferencePort})");
             }
             string turnTag = dec.TargetSlot == LocalSlot
-                ? E2Ev3Loc.T("轮到你: ", "YOUR TURN: ")
-                : E2Ev3Loc.T($"队友P{dec.TargetSlot}: ", $"P{dec.TargetSlot} ACTS: ");
-            return $"P{LocalSlot} · {g} | {E2Ev3Loc.T("胜率", "Win")} {dec.WinProb * 100f:F1}% | {turnTag}{dec.DisplayLabel}";
+                ? E2Ev3Loc.T($"▶ 轮到你({myName})先出", $"▶ YOUR TURN ({myName})")
+                : E2Ev3Loc.T($"⏳ 先等队友({mateName})出牌", $"⏳ WAIT {mateName}");
+            return $"{g} | {E2Ev3Loc.T("胜率", "Win")} {dec.WinProb * 100f:F1}% | {turnTag}";
         }
         else
         {
             string h = IsGuestConnectedToHost
-                ? E2Ev3Loc.T(isSts2 ? "已连房主(STS2)" : "已连房主", isSts2 ? "Host OK (STS2)" : "Host OK")
+                ? E2Ev3Loc.T(isSts2 ? "已连房主" : "已连房主(TCP)", isSts2 ? "Host OK" : "Host OK(TCP)")
                 : (isSts2
-                    ? E2Ev3Loc.T("等待房主同步(STS2)...", "Waiting Host (STS2)...")
+                    ? E2Ev3Loc.T("等待房主同步...", "Waiting Host...")
                     : E2Ev3Loc.T($"连接房主 {_cfg.HostAddress}:{_cfg.Port}...", $"Connecting {_cfg.HostAddress}:{_cfg.Port}..."));
             var dec = _guestClient?.LatestHostCommand;
             if (dec == null)
-                return E2Ev3Loc.T($"房客(P{LocalSlot}) · {h} | 等待指令", $"Guest(P{LocalSlot}) · {h} | Waiting");
+                return E2Ev3Loc.T($"房客({myName}) · {h} | 等待指令", $"Guest({myName}) · {h} | Waiting");
             if (dec.ActionKind == "error")
                 return E2Ev3Loc.T($"房客 · {h} | 房主推理服异常", $"Guest · {h} | Host inference error");
             if (dec.Phase != null && dec.Phase.StartsWith("guest_macro:", StringComparison.Ordinal))
             {
                 string winPart = dec.WinProb >= 0f ? $" | {E2Ev3Loc.T("胜率", "Win")} {dec.WinProb * 100f:F1}%" : "";
-                return $"P{LocalSlot} · {h}{winPart} | {E2Ev3Loc.T("推荐: ", "Best: ")}{dec.DisplayLabel}";
+                return $"{h}{winPart} | {E2Ev3Loc.T("推荐: ", "Best: ")}{dec.DisplayLabel}";
             }
             string turnTag = dec.TargetSlot == LocalSlot
-                ? E2Ev3Loc.T("轮到你: ", "YOUR TURN: ")
-                : E2Ev3Loc.T($"等待队友P{dec.TargetSlot}: ", $"WAIT P{dec.TargetSlot}: ");
-            return $"P{LocalSlot} · {h} | {E2Ev3Loc.T("胜率", "Win")} {dec.WinProb * 100f:F1}% | {turnTag}{dec.DisplayLabel}";
+                ? E2Ev3Loc.T($"▶ 轮到你({myName})先出", $"▶ YOUR TURN ({myName})")
+                : E2Ev3Loc.T($"⏳ 先等队友({mateName})出牌", $"⏳ WAIT {mateName}");
+            return $"{h} | {E2Ev3Loc.T("胜率", "Win")} {dec.WinProb * 100f:F1}% | {turnTag}";
         }
     }
 
     /// <summary>
-    /// Converts the Host-computed centralized STSN-2P decision into a local AdviceResult
-    /// with live CardModel / Creature / PotionSlot bindings so BOTH Host and Guest get
-    /// ranked HUD rows and 60 FPS in-scene golden highlights when it is their turn to act!
+    /// Converts the Host-computed centralized STSN-2P decision into a clean player-scoped AdviceResult:
+    ///   - Playable option rows ONLY list the LOCAL player's own cards/actions (Host sees Host's, Guest sees Guest's!).
+    ///   - Teammate's recommended action is clearly marked with their character name (and placed as a wait banner
+    ///     when teammate should act first, or shown as a teammate preview at the bottom when it's your turn),
+    ///     so both players ALWAYS know whose turn it is AND what their partner should play without mixing lists!
     /// </summary>
     public static AdviceResult? BuildLocalAdviceResult(RunState rs, Player me, CombatState? cs)
     {
@@ -247,83 +330,120 @@ public static class CoopCoordinator
             }
         }
 
-        var handCards = me.PlayerCombatState?.Hand?.Cards;
+        string myName = CharShortName(rs, LocalSlot);
+        int mateSlot = LocalSlot ^ 1;
+        string mateName = CharShortName(rs, mateSlot);
 
-        RankedOption ToRanked(int targetSlot, string actionKind, int handIdx, int targetIdx, int localActId, float prob, string rawLabel)
+        RankedOption ToMyRanked(CoopOptionSnap o)
         {
-            bool isMyAction = targetSlot == LocalSlot;
-            CardModel? cRef = null;
-            Creature? tRef = null;
-            int pSlot = -1;
-            bool isEndTurn = actionKind == "end_turn" || localActId == 0;
-
-            if (isMyAction)
-            {
-                if ((actionKind == "play_card" || actionKind == "play_card_ally") &&
-                    handCards != null && handIdx >= 0 && handIdx < handCards.Count)
-                {
-                    cRef = handCards[handIdx];
-                }
-                if (targetIdx >= 0 && targetIdx < liveEnemies.Count)
-                {
-                    tRef = liveEnemies[targetIdx];
-                }
-                else if (targetIdx >= 100 && targetIdx < 100 + rs.Players.Count)
-                {
-                    tRef = rs.Players[targetIdx - 100].Creature;
-                }
-                if (actionKind == "use_potion")
-                {
-                    if (localActId >= 61 && localActId <= 78) pSlot = (localActId - 61) / 6;
-                    else if (localActId >= 100 && localActId <= 111) pSlot = 3 + (localActId - 100) / 6;
-                    else if (localActId >= 420 && localActId <= 449) pSlot = 5 + (localActId - 420) / 6;
-                }
-            }
-
-            string whoTag = isMyAction
-                ? E2Ev3Loc.T("[你] ", "[YOU] ")
-                : E2Ev3Loc.T($"[队友P{targetSlot}] ", $"[P{targetSlot}] ");
-            string cleanLabel = rawLabel;
-            if (cleanLabel.StartsWith($"P{targetSlot}: "))
-                cleanLabel = cleanLabel.Substring(4);
-            if (cRef != null)
-            {
-                string locCard = E2Ev3Loc.CardName(cRef);
-                if (tRef != null && targetIdx >= 0 && targetIdx < liveEnemies.Count)
-                    cleanLabel = $"{locCard} → {E2Ev3Loc.MonsterName(tRef, targetIdx)}";
-                else if (targetIdx >= 100)
-                    cleanLabel = $"{locCard} → {E2Ev3Loc.T($"队友P{targetIdx - 100}", $"P{targetIdx - 100}")}";
-                else
-                    cleanLabel = locCard;
-            }
-            else if (isEndTurn)
-            {
-                cleanLabel = E2Ev3Loc.T("结束回合", "End Turn");
-            }
-
+            string cleanLabel = FormatLocalizedCombatAction(
+                rs, liveEnemies, o.TargetSlot, o.ActionKind, o.HandIndex, o.TargetIndex, o.LocalActionId, o.DisplayLabel,
+                out var cRef, out var tRef, out int pSlot, out bool isEndTurn);
             return new RankedOption(
-                whoTag + cleanLabel,
-                prob,
-                prob,
-                Card: isMyAction ? cRef : null,
-                Target: isMyAction ? tRef : null,
-                EnvActId: isMyAction ? localActId : -1,
-                IsSkipOrDone: isMyAction && isEndTurn,
-                PotionSlot: isMyAction ? pSlot : -1);
+                E2Ev3Loc.T($"[你·{myName}] ", $"[YOU·{myName}] ") + cleanLabel,
+                o.ActionProb,
+                o.ActionProb,
+                Card: cRef,
+                Target: tRef,
+                EnvActId: o.LocalActionId,
+                IsSkipOrDone: isEndTurn,
+                PotionSlot: pSlot);
         }
 
-        var opts = new List<RankedOption>();
-        if (dec.TopOptions is { Length: > 0 })
+        RankedOption ToMateBanner(CoopOptionSnap o, bool actFirst)
         {
+            string cleanLabel = FormatLocalizedCombatAction(
+                rs, liveEnemies, o.TargetSlot, o.ActionKind, o.HandIndex, o.TargetIndex, o.LocalActionId, o.DisplayLabel,
+                out _, out _, out _, out _);
+            string prefix = actFirst
+                ? E2Ev3Loc.T($"⏳ 队友({mateName})先出: ", $"⏳ {mateName} FIRST: ")
+                : E2Ev3Loc.T($"队友({mateName})建议: ", $"{mateName} next: ");
+            return new RankedOption(
+                prefix + cleanLabel,
+                o.ActionProb,
+                o.ActionProb,
+                Card: null,
+                Target: null,
+                EnvActId: -1,
+                IsSkipOrDone: false,
+                PotionSlot: -1);
+        }
+
+        // Select STRICTLY this player's own options + teammate's top option for visibility!
+        var myPool = LocalSlot == 0 ? dec.Slot0Options : dec.Slot1Options;
+        var matePool = LocalSlot == 0 ? dec.Slot1Options : dec.Slot0Options;
+
+        // Backwards-compatible fallback if older TCP server only populated TopOptions
+        if ((myPool == null || myPool.Length == 0) && dec.TopOptions is { Length: > 0 })
+        {
+            var myList = new List<CoopOptionSnap>();
+            var mateList = new List<CoopOptionSnap>();
             foreach (var o in dec.TopOptions)
-                opts.Add(ToRanked(o.TargetSlot, o.ActionKind, o.HandIndex, o.TargetIndex, o.LocalActionId, o.ActionProb, o.DisplayLabel));
+            {
+                if (o.TargetSlot == LocalSlot) myList.Add(o);
+                else mateList.Add(o);
+            }
+            myPool = myList.ToArray();
+            if (matePool == null || matePool.Length == 0) matePool = mateList.ToArray();
+        }
+
+        var opts = new List<RankedOption>(4);
+        bool mateActsFirst = dec.TargetSlot != LocalSlot;
+
+        if (mateActsFirst)
+        {
+            // Row 1: Clear banner telling you teammate should act first + exact localized card they should play
+            CoopOptionSnap? mateTop = (matePool != null && matePool.Length > 0)
+                ? matePool[0]
+                : new CoopOptionSnap
+                {
+                    TargetSlot = dec.TargetSlot,
+                    ActionKind = dec.ActionKind,
+                    HandIndex = dec.HandIndex,
+                    TargetIndex = dec.TargetIndex,
+                    LocalActionId = dec.LocalActionId,
+                    ActionProb = dec.ActionProb,
+                    DisplayLabel = dec.DisplayLabel,
+                };
+            opts.Add(ToMateBanner(mateTop, actFirst: true));
+
+            // Rows 2..4: Strictly YOUR own top options so you can plan your follow-up cleanly
+            if (myPool != null)
+            {
+                for (int i = 0; i < Math.Min(3, myPool.Length); i++)
+                    opts.Add(ToMyRanked(myPool[i]));
+            }
         }
         else
         {
-            opts.Add(ToRanked(dec.TargetSlot, dec.ActionKind, dec.HandIndex, dec.TargetIndex, dec.LocalActionId, dec.ActionProb, dec.DisplayLabel));
+            // Your turn to act first! Rows 1..3 are strictly YOUR own top options (Row 1 gets 60 FPS golden highlight!)
+            if (myPool != null && myPool.Length > 0)
+            {
+                for (int i = 0; i < Math.Min(3, myPool.Length); i++)
+                    opts.Add(ToMyRanked(myPool[i]));
+            }
+            else
+            {
+                opts.Add(ToMyRanked(new CoopOptionSnap
+                {
+                    TargetSlot = dec.TargetSlot,
+                    ActionKind = dec.ActionKind,
+                    HandIndex = dec.HandIndex,
+                    TargetIndex = dec.TargetIndex,
+                    LocalActionId = dec.LocalActionId,
+                    ActionProb = dec.ActionProb,
+                    DisplayLabel = dec.DisplayLabel,
+                }));
+            }
+
+            // Row 4: Show teammate's top recommended action so BOTH players see each other's plan clearly!
+            if (matePool != null && matePool.Length > 0)
+                opts.Add(ToMateBanner(matePool[0], actFirst: false));
         }
 
-        string tag = IsHostRole ? E2Ev3Loc.T("双人 · 房主", "2P · Host") : E2Ev3Loc.T("双人 · 房客", "2P · Guest");
+        string tag = IsHostRole
+            ? E2Ev3Loc.T($"双人 · 房主({myName})", $"2P · Host({myName})")
+            : E2Ev3Loc.T($"双人 · 房客({myName})", $"2P · Guest({myName})");
         return new AdviceResult(tag, dec.WinProb, GetStatusSummary(), opts);
     }
 

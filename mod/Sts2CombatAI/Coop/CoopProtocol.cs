@@ -144,6 +144,8 @@ public sealed class CoopActionCmdMsg
     public string DisplayLabel { get; set; } = "";
     public string? StatusText { get; set; }
     public CoopOptionSnap[]? TopOptions { get; set; }
+    public CoopOptionSnap[]? Slot0Options { get; set; }
+    public CoopOptionSnap[]? Slot1Options { get; set; }
 }
 
 /// <summary>
