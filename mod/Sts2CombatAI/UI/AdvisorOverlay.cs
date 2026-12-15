@@ -69,6 +69,7 @@ public sealed class AdvisorOverlay
     int _mctsSims = 3; // 0=Off, 1=Low (P2), 2=Medium (P1), 3=High (P0 v12.2 SOTA 12w 16->24 / Boss 24->48)
     long _lastFingerprint = long.MinValue;
     long _last2pMacroFp = long.MinValue;
+    long _last2pCombatHudFp = long.MinValue;
     AdviceResult? _cached2pMacroRes;
     bool _forceRefresh = true;
 
@@ -937,7 +938,10 @@ public sealed class AdvisorOverlay
             if (_panel != null && GodotObject.IsInstanceValid(_panel)) _panel.Visible = true;
 
             ulong now2p = Time.GetTicksMsec();
-            if (_lastPollMs != 0 && now2p - _lastPollMs < 140) return;
+            // P0 FIX: Fast 0-alloc local combat + decision fingerprint check to bypass 140ms HUD throttle immediately!
+            long cur2pHudFp = Compute2pCombatHudFingerprint();
+            if (cur2pHudFp == _last2pCombatHudFp && _lastPollMs != 0 && now2p - _lastPollMs < 140) return;
+            _last2pCombatHudFp = cur2pHudFp;
             _lastPollMs = now2p;
             RefreshButtonLabels();
 
@@ -1265,6 +1269,41 @@ public sealed class AdvisorOverlay
             _statusLbl.Visible = true;
             _statusLbl.Text = E2Ev3Loc.T($"[AI 桥接异常] {ex.Message}", $"[AI Bridge Error] {ex.Message}");
             _highlighter.Clear();
+        }
+    }
+
+    static long Compute2pCombatHudFingerprint()
+    {
+        unchecked
+        {
+            long h = 1469598103934665603L;
+            var dec = Coop.CoopCoordinator.GetLatestDecision();
+            h = (h ^ (dec?.CommandId ?? -1L)) * 1099511628211L;
+            h = (h ^ (dec?.StateSeq ?? -1L)) * 1099511628211L;
+            h = (h ^ (dec?.TargetSlot ?? -9)) * 1099511628211L;
+            var cm = CombatManager.Instance;
+            bool inC = cm?.IsInProgress == true;
+            h = (h ^ (inC ? 1 : 0)) * 1099511628211L;
+            if (!inC) return h;
+            var rs = RunManager.Instance?.DebugOnlyGetState();
+            if (rs == null || rs.Players.Count != 2) return h;
+            for (int i = 0; i < 2; i++)
+            {
+                var p = rs.Players[i];
+                var pcs = p.PlayerCombatState;
+                h = (h ^ (pcs?.Energy ?? -1)) * 1099511628211L;
+                h = (h ^ (pcs?.Stars ?? -1)) * 1099511628211L;
+                h = (h ^ (cm!.IsPlayerReadyToEndTurn(p) ? 1 : 0)) * 1099511628211L;
+                var hand = pcs?.Hand?.Cards;
+                int nh = hand?.Count ?? 0;
+                h = (h ^ nh) * 1099511628211L;
+                if (hand != null)
+                {
+                    for (int k = 0; k < nh; k++)
+                        h = (h ^ (hand[k].Id?.Entry?.GetHashCode() ?? 0)) * 1099511628211L;
+                }
+            }
+            return h;
         }
     }
 

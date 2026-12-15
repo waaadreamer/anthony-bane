@@ -589,11 +589,14 @@ public static class CoopStateExtractor
                     var card = hand[i];
                     snap.HandCardIds[i] = LookupCardId(card.Id?.Entry);
                     snap.HandUpgraded[i] = card.IsUpgraded;
-                    // Use CostModifiers.Local and preserve unplayable (<0) sentinel -2 (C++ leaves cost_override=-1 so cm.cost=-2!)
+                    byte cfTmp = 0;
+                    E2Ev3ModAdvisor.FillCardCostAndFlags(card, ref cfTmp, out sbyte cOv, out sbyte cDeltaUp, isConf, snap.AttacksPlayedTurn, snap.SkillsPlayedTurn);
+                    // P0 FIX (100% parity with 1P E2Ev3NativeCore): hand_cost maps to C++ ci.cost_override (-1 = no override).
+                    // Never bake cost_delta_until_played / cost_delta_combat into hand_cost, or C++ applies the delta TWICE!
                     int rawLocalCost = card.EnergyCost?.GetWithModifiers(CostModifiers.Local) ?? 0;
                     snap.HandCosts[i] = (card.EnergyCost?.CostsX == true)
                         ? 0
-                        : (rawLocalCost < 0 ? -2 : rawLocalCost);
+                        : (rawLocalCost < 0 ? -2 : cOv);
                     snap.HandStarCosts[i] = card.HasStarCostX
                         ? 0
                         : Math.Max(0, card.GetStarCostWithModifiers());
@@ -613,8 +616,6 @@ public static class CoopStateExtractor
                     catch { }
                     snap.HandAfflictions[i] = E2Ev3ModAdvisor.AfflictionFlagsOf(card);
                     snap.HandMisc[i] = E2Ev3ModAdvisor.CardMiscOf(card, totalCardsPlayedCombat, playedThisTurn, roundNum);
-                    byte cfTmp = 0;
-                    E2Ev3ModAdvisor.FillCardCostAndFlags(card, ref cfTmp, out _, out sbyte cDeltaUp, isConf, snap.AttacksPlayedTurn, snap.SkillsPlayedTurn);
                     snap.HandCostDeltaUntilPlayed[i] = cDeltaUp;
                     snap.HandCostDeltaCombat[i] = E2Ev3ModAdvisor.CombatCostDeltaOf(card);
                     snap.HandReplayCount[i] = E2Ev3ModAdvisor.CardBaseReplayCountOf(card);
@@ -1082,6 +1083,9 @@ public static class CoopStateExtractor
                 {
                     if (!pSnap.HandPlayable[hi]) continue;
                     var card = hand[hi];
+                    int effEnergyCost = (card.EnergyCost?.CostsX == true)
+                        ? -1
+                        : Math.Max(0, card.EnergyCost?.GetWithModifiers(CostModifiers.Local) ?? 0);
                     string cTitle = card.Title ?? card.Id?.Entry ?? $"hand[{hi}]";
                     TargetType tt = card.TargetType;
 
@@ -1101,7 +1105,7 @@ public static class CoopStateExtractor
                                 HandIndex = hi,
                                 TargetIndex = ei,
                                 CardId = pSnap.HandCardIds[hi],
-                                EnergyCost = pSnap.HandCosts[hi],
+                                EnergyCost = effEnergyCost,
                                 StarCost = pSnap.HandStarCosts[hi],
                                 Label = $"P{slot}: {cTitle} -> {ecr.Name ?? $"Enemy[{ei}]"}",
                             });
@@ -1122,7 +1126,7 @@ public static class CoopStateExtractor
                                 HandIndex = hi,
                                 TargetIndex = 100 + ally,
                                 CardId = pSnap.HandCardIds[hi],
-                                EnergyCost = pSnap.HandCosts[hi],
+                                EnergyCost = effEnergyCost,
                                 StarCost = pSnap.HandStarCosts[hi],
                                 Label = $"P{slot}: {cTitle} -> P{ally}",
                             });
@@ -1143,7 +1147,7 @@ public static class CoopStateExtractor
                                 HandIndex = hi,
                                 TargetIndex = -1,
                                 CardId = pSnap.HandCardIds[hi],
-                                EnergyCost = pSnap.HandCosts[hi],
+                                EnergyCost = effEnergyCost,
                                 StarCost = pSnap.HandStarCosts[hi],
                                 Label = $"P{slot}: {cTitle} -> Self",
                             });
@@ -1163,7 +1167,7 @@ public static class CoopStateExtractor
                                     HandIndex = hi,
                                     TargetIndex = 100 + ally,
                                     CardId = pSnap.HandCardIds[hi],
-                                    EnergyCost = pSnap.HandCosts[hi],
+                                    EnergyCost = effEnergyCost,
                                     StarCost = pSnap.HandStarCosts[hi],
                                     Label = $"P{slot}: {cTitle} -> P{ally}",
                                 });
@@ -1182,7 +1186,7 @@ public static class CoopStateExtractor
                             HandIndex = hi,
                             TargetIndex = -1,
                             CardId = pSnap.HandCardIds[hi],
-                            EnergyCost = pSnap.HandCosts[hi],
+                            EnergyCost = effEnergyCost,
                             StarCost = pSnap.HandStarCosts[hi],
                             Label = $"P{slot}: {cTitle}",
                         });

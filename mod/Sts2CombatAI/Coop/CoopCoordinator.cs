@@ -112,7 +112,10 @@ public static class CoopCoordinator
         CoopSts2Transport.FlushOnMainThread();
 
         long nowMs = Environment.TickCount64;
-        if (nowMs - _lastTickMs < _cfg.PollIntervalMs) return;
+        // P0 FIX: Fast 0-alloc combat state change check on Host every frame!
+        // Immediately invalidates stale LatestDecision and bypasses PollIntervalMs so fast plays never bind shifted cards!
+        bool hostStateChanged = IsHostRole && _hostServer != null && _hostServer.CheckCombatStateChanged();
+        if (!hostStateChanged && nowMs - _lastTickMs < _cfg.PollIntervalMs) return;
         _lastTickMs = nowMs;
 
         var rs = RunManager.Instance?.DebugOnlyGetState();
@@ -181,20 +184,35 @@ public static class CoopCoordinator
 
     static string FormatLocalizedCombatAction(
         RunState rs, List<Creature> liveEnemies,
-        int targetSlot, string actionKind, int handIdx, int targetIdx, int localActId, string rawLabel,
-        out CardModel? cRef, out Creature? tRef, out int pSlot, out bool isEndTurn)
+        int targetSlot, string actionKind, int handIdx, int expectedCardId, int targetIdx, int localActId, string rawLabel,
+        out CardModel? cRef, out Creature? tRef, out int pSlot, out bool isEndTurn, out bool staleCardMismatch)
     {
         cRef = null;
         tRef = null;
         pSlot = -1;
         isEndTurn = actionKind == "end_turn" || localActId == 0;
+        staleCardMismatch = false;
 
         var ownerPlayer = (targetSlot >= 0 && targetSlot < rs.Players.Count) ? rs.Players[targetSlot] : null;
         var ownerHand = ownerPlayer?.PlayerCombatState?.Hand?.Cards;
-        if ((actionKind == "play_card" || actionKind == "play_card_ally") &&
-            ownerHand != null && handIdx >= 0 && handIdx < ownerHand.Count)
+        if (actionKind == "play_card" || actionKind == "play_card_ally")
         {
-            cRef = ownerHand[handIdx];
+            if (ownerHand == null || handIdx < 0 || handIdx >= ownerHand.Count)
+            {
+                staleCardMismatch = true;
+            }
+            else
+            {
+                var candCard = ownerHand[handIdx];
+                int actualCid = !string.IsNullOrEmpty(candCard.Id?.Entry) &&
+                                E2Ev3Ids.Cards.TryGetValue(candCard.Id.Entry, out int mappedCid)
+                    ? mappedCid
+                    : 0;
+                if (expectedCardId > 0 && actualCid != expectedCardId)
+                    staleCardMismatch = true;
+                else
+                    cRef = candCard;
+            }
         }
         if (targetIdx >= 0 && targetIdx < liveEnemies.Count)
         {
@@ -335,11 +353,13 @@ public static class CoopCoordinator
         int mateSlot = LocalSlot ^ 1;
         string mateName = CharShortName(rs, mateSlot);
 
+        bool anyStale = false;
         RankedOption ToMyRanked(CoopOptionSnap o)
         {
             string cleanLabel = FormatLocalizedCombatAction(
-                rs, liveEnemies, o.TargetSlot, o.ActionKind, o.HandIndex, o.TargetIndex, o.LocalActionId, o.DisplayLabel,
-                out var cRef, out var tRef, out int pSlot, out bool isEndTurn);
+                rs, liveEnemies, o.TargetSlot, o.ActionKind, o.HandIndex, o.CardId, o.TargetIndex, o.LocalActionId, o.DisplayLabel,
+                out var cRef, out var tRef, out int pSlot, out bool isEndTurn, out bool stale);
+            if (stale) anyStale = true;
             return new RankedOption(
                 E2Ev3Loc.T($"[你·{myName}] ", $"[YOU·{myName}] ") + cleanLabel,
                 o.ActionProb,
@@ -354,8 +374,9 @@ public static class CoopCoordinator
         RankedOption ToMateBanner(CoopOptionSnap o, bool actFirst)
         {
             string cleanLabel = FormatLocalizedCombatAction(
-                rs, liveEnemies, o.TargetSlot, o.ActionKind, o.HandIndex, o.TargetIndex, o.LocalActionId, o.DisplayLabel,
-                out _, out _, out _, out _);
+                rs, liveEnemies, o.TargetSlot, o.ActionKind, o.HandIndex, o.CardId, o.TargetIndex, o.LocalActionId, o.DisplayLabel,
+                out _, out _, out _, out _, out bool stale);
+            if (stale) anyStale = true;
             string prefix = actFirst
                 ? E2Ev3Loc.T($"⏳ 队友({mateName})先出: ", $"⏳ {mateName} FIRST: ")
                 : E2Ev3Loc.T($"队友({mateName})建议: ", $"{mateName} next: ");
@@ -401,6 +422,7 @@ public static class CoopCoordinator
                     TargetSlot = dec.TargetSlot,
                     ActionKind = dec.ActionKind,
                     HandIndex = dec.HandIndex,
+                    CardId = dec.CardId,
                     TargetIndex = dec.TargetIndex,
                     LocalActionId = dec.LocalActionId,
                     ActionProb = dec.ActionProb,
@@ -430,6 +452,7 @@ public static class CoopCoordinator
                     TargetSlot = dec.TargetSlot,
                     ActionKind = dec.ActionKind,
                     HandIndex = dec.HandIndex,
+                    CardId = dec.CardId,
                     TargetIndex = dec.TargetIndex,
                     LocalActionId = dec.LocalActionId,
                     ActionProb = dec.ActionProb,
@@ -441,6 +464,9 @@ public static class CoopCoordinator
             if (matePool != null && matePool.Length > 0)
                 opts.Add(ToMateBanner(matePool[0], actFirst: false));
         }
+
+        // P0 FIX: If hand shifted since decision was computed, suppress stale highlight/rows cleanly until fresh eval arrives!
+        if (anyStale) return null;
 
         string tag = IsHostRole
             ? E2Ev3Loc.T($"双人 · 房主({myName})", $"2P · Host({myName})")

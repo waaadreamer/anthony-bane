@@ -4108,4 +4108,125 @@ STS2_API int32_t coop_net_eval_live_run_pair(
     return n > 0 ? 1 : 0;
 }
 
+// ============================================================================
+// Packed Zero-Copy 2P Obs Flat Export (for RTX 4090 PyTorch BF16 GPU Server!)
+// Exact bit-identical encoding to coop_net_eval_live_combat_ext / run_pair!
+// ============================================================================
+struct CoopObsFlat {
+    float   globals_2p[2 * 160];
+    float   relic_bits_2p[2 * 208];
+    float   player_2p_ctx[2 * COOP_PLAYER_CTX_F];
+    float   shared_2p_ctx[COOP_SHARED_CTX_F];
+    int32_t act_types[COOP_MAX_ACTIVE];
+    int32_t act_eids[COOP_MAX_ACTIVE];
+    float   act_feats[COOP_MAX_ACTIVE * 24];
+    int32_t deck_eids_2p[2 * 48];
+    int32_t relic_eids_2p[2 * 40];
+    float   cand_feats[COOP_MAX_CANDS * COOP_CAND_F];
+    int32_t cand_env_act_id[COOP_MAX_CANDS];
+    int16_t p_pwr_ids_2p[2 * 20];
+    int16_t p_pwr_amts_2p[2 * 20];
+    int16_t e_pwr_ids[6 * 20];
+    int16_t e_pwr_amts[6 * 20];
+    int16_t cand_src_tok[COOP_MAX_CANDS];
+    int16_t cand_dst_tok[COOP_MAX_CANDS];
+    int16_t cand_sem_type[COOP_MAX_CANDS];
+    uint8_t act_owners[COOP_MAX_ACTIVE];
+    uint8_t deck_counts_2p[2 * 48 * 3];
+    uint8_t deck_meta_2p[2 * 48 * 2];
+    uint8_t e_pwr_tok[6];
+    uint8_t cand_mask[COOP_MAX_CANDS];
+    uint8_t cand_owners[COOP_MAX_CANDS];
+    uint8_t is_macro;
+    uint8_t _pad[2];
+};
+
+static inline void encode_coop_state_to_flat(const CoopRunState& cr, CoopObsFlat* out) noexcept {
+    std::memset(out, 0, sizeof(CoopObsFlat));
+    std::memset(out->e_pwr_tok, 255, sizeof(out->e_pwr_tok));
+    encode_coop_obs(
+        cr,
+        out->globals_2p, out->relic_bits_2p, out->player_2p_ctx, out->shared_2p_ctx,
+        out->act_types, out->act_eids, out->act_feats, out->act_owners,
+        out->deck_eids_2p, out->deck_counts_2p, out->deck_meta_2p, out->relic_eids_2p,
+        out->p_pwr_ids_2p, out->p_pwr_amts_2p, out->e_pwr_tok, out->e_pwr_ids, out->e_pwr_amts,
+        out->cand_mask, out->cand_src_tok, out->cand_dst_tok, out->cand_sem_type,
+        out->cand_feats, out->cand_env_act_id, out->cand_owners, &out->is_macro,
+        nullptr, nullptr, nullptr, nullptr);
+}
+
+STS2_API int32_t coop_obs_flat_size() {
+    return static_cast<int32_t>(sizeof(CoopObsFlat));
+}
+
+STS2_API int32_t coop_encode_live_combat_ext_flat(
+    const LiveCoopCombatSnap* snap,
+    const LiveCoopCombatExtra* ext,
+    CoopObsFlat* out)
+{
+    if (!snap || !out) return 0;
+    CoopRunState cr{};
+    build_coop_run_state_from_live_snap(*snap, cr);
+    if (ext) apply_live_coop_combat_extra(*snap, *ext, cr);
+    encode_coop_state_to_flat(cr, out);
+    return 1;
+}
+
+STS2_API int32_t coop_encode_live_card_reward_flat(
+    const LiveCoopCardRewardSnap* snap,
+    CoopObsFlat* out)
+{
+    if (!snap || !out) return 0;
+    CoopRunState cr{};
+    build_coop_card_reward_from_live_snap(*snap, cr);
+    encode_coop_state_to_flat(cr, out);
+    return 1;
+}
+
+STS2_API int32_t coop_encode_live_run_pair_flat(
+    const RunState* p0_rs,
+    const RunState* p1_rs,
+    int32_t coop_phase,
+    int32_t actor_slot,
+    int32_t is_shared_event,
+    int32_t rest_done_mask,
+    int32_t treasure_done_mask,
+    int32_t treasure_relic_id_0,
+    int32_t treasure_relic_id_1,
+    CoopObsFlat* out)
+{
+    if (!p0_rs || !p1_rs || !out) return 0;
+    const int slot = actor_slot & 1;
+    CoopRunState cr{};
+    cr.p[0] = *p0_rs;
+    cr.p[1] = *p1_rs;
+    cr.p[0].is_multiplayer = 1;
+    cr.p[1].is_multiplayer = 1;
+    cr.coop_phase = static_cast<uint8_t>(coop_phase);
+    cr.macro_actor = static_cast<uint8_t>(slot);
+    cr.is_shared_event = is_shared_event ? 1 : 0;
+    cr.rest_done_mask = static_cast<uint8_t>(rest_done_mask & 3);
+    cr.treasure_done_mask = static_cast<uint8_t>(treasure_done_mask & 3);
+    cr.treasure_taken_mask = 0;
+    cr.done = 0;
+    cr.won = 0;
+    if (cr.coop_phase == PHASE_EVENT && cr.is_shared_event) {
+        const int other = slot ^ 1;
+        cr.p[other].phase = PHASE_EVENT;
+        cr.p[other].cur_event_id = cr.p[slot].cur_event_id;
+        cr.p[other].num_event_opts = cr.p[slot].num_event_opts;
+        std::memcpy(cr.p[other].event_opts, cr.p[slot].event_opts, sizeof(cr.p[slot].event_opts));
+    }
+    if (cr.coop_phase == PHASE_TREASURE) {
+        cr.treasure_relics[0] = (treasure_relic_id_0 > 0 && treasure_relic_id_0 <= static_cast<int32_t>(NUM_RELICS))
+            ? find_relic_catalog_idx_by_id(static_cast<RelicId>(treasure_relic_id_0)) : uint16_t(0xFFFF);
+        cr.treasure_relics[1] = (treasure_relic_id_1 > 0 && treasure_relic_id_1 <= static_cast<int32_t>(NUM_RELICS))
+            ? find_relic_catalog_idx_by_id(static_cast<RelicId>(treasure_relic_id_1)) : uint16_t(0xFFFF);
+        if (cr.treasure_relics[0] == 0xFFFF && cr.p[slot].offered_relic_cat != 0xFFFF)
+            cr.treasure_relics[0] = cr.p[slot].offered_relic_cat;
+    }
+    encode_coop_state_to_flat(cr, out);
+    return 1;
+}
+
 } // extern "C"

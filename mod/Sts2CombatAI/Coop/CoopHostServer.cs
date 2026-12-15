@@ -36,6 +36,9 @@ public sealed class CoopHostServer : IDisposable
     long _cmdSeq;
     long _lastDispatchedSeq;
     long _lastInferErrMs;
+    long _lastCombatFp = long.MinValue;
+    long _combatEpoch;
+    bool _pendingReeval;
     string _lastGuestMacroKey = "";
     bool _sentWaitToGuest;
     volatile bool _evalBusy;
@@ -208,6 +211,101 @@ public sealed class CoopHostServer : IDisposable
         }
     }
 
+    /// <summary>
+    /// Fast 0-alloc 60 FPS combat state fingerprint check on Host main thread.
+    /// Immediately clears stale LatestDecision when either player plays a card / uses a potion / draws / ends turn,
+    /// and signals CoopCoordinator.Tick() to bypass PollIntervalMs and re-evaluate immediately.
+    /// </summary>
+    public bool CheckCombatStateChanged()
+    {
+        if (_disposed) return false;
+        var cm = MegaCrit.Sts2.Core.Combat.CombatManager.Instance;
+        var rs = MegaCrit.Sts2.Core.Runs.RunManager.Instance?.DebugOnlyGetState();
+        if (cm == null || !cm.IsInProgress || rs == null || rs.Players.Count != 2)
+        {
+            if (_lastCombatFp != long.MinValue)
+            {
+                _lastCombatFp = long.MinValue;
+                _pendingReeval = false;
+                Interlocked.Increment(ref _combatEpoch);
+                LatestDecision = null;
+            }
+            return false;
+        }
+        var cs = (rs.CurrentRoom as MegaCrit.Sts2.Core.Rooms.CombatRoom)?.CombatState ?? cm.DebugOnlyGetState();
+        if (cs == null) return false;
+
+        unchecked
+        {
+            long h = 1469598103934665603L;
+            h = (h ^ rs.TotalFloor) * 1099511628211L;
+            h = (h ^ cs.RoundNumber) * 1099511628211L;
+            h = (h ^ (int)cs.CurrentSide) * 1099511628211L;
+            h = (h ^ (cm.IsEnemyTurnStarted ? 1 : 0)) * 1099511628211L;
+            for (int i = 0; i < 2; i++)
+            {
+                var p = rs.Players[i];
+                var pcs = p.PlayerCombatState;
+                h = (h ^ (p.Creature?.CurrentHp ?? 0)) * 1099511628211L;
+                h = (h ^ (p.Creature?.Block ?? 0)) * 1099511628211L;
+                h = (h ^ (pcs?.Energy ?? 0)) * 1099511628211L;
+                h = (h ^ (pcs?.Stars ?? 0)) * 1099511628211L;
+                h = (h ^ (cm.IsPlayerReadyToEndTurn(p) ? 1 : 0)) * 1099511628211L;
+                h = (h ^ (pcs?.DrawPile?.Cards?.Count ?? 0)) * 1099511628211L;
+                h = (h ^ (pcs?.DiscardPile?.Cards?.Count ?? 0)) * 1099511628211L;
+                var hand = pcs?.Hand?.Cards;
+                int nh = hand?.Count ?? 0;
+                h = (h ^ nh) * 1099511628211L;
+                if (hand != null)
+                {
+                    for (int k = 0; k < nh; k++)
+                    {
+                        var c = hand[k];
+                        h = (h ^ (c.Id?.Entry?.GetHashCode() ?? 0)) * 1099511628211L;
+                        h = (h ^ (c.IsUpgraded ? 1 : 0)) * 1099511628211L;
+                        h = (h ^ (c.EnergyCost?.GetWithModifiers(MegaCrit.Sts2.Core.Entities.Cards.CostModifiers.Local) ?? -9)) * 1099511628211L;
+                    }
+                }
+                int np = p.PotionSlots.Count;
+                for (int k = 0; k < np; k++)
+                {
+                    var pot = p.PotionSlots[k];
+                    h = (h ^ (pot?.Id?.Entry?.GetHashCode() ?? 0)) * 1099511628211L;
+                }
+            }
+            var enemies = cs.Enemies;
+            int ne = enemies.Count;
+            h = (h ^ ne) * 1099511628211L;
+            for (int i = 0; i < ne && i < 8; i++)
+            {
+                var e = enemies[i];
+                h = (h ^ (e.IsAlive ? 1 : 0)) * 1099511628211L;
+                h = (h ^ e.CurrentHp) * 1099511628211L;
+                h = (h ^ e.Block) * 1099511628211L;
+            }
+
+            if (h != _lastCombatFp)
+            {
+                _lastCombatFp = h;
+                Interlocked.Increment(ref _combatEpoch);
+                LatestDecision = null;
+                if (_evalBusy)
+                {
+                    _pendingReeval = true;
+                    return false;
+                }
+                _pendingReeval = false;
+                return true;
+            }
+            if (_pendingReeval && !_evalBusy)
+            {
+                _pendingReeval = false;
+                return true;
+            }
+        }
+        return false;
+    }
+
     public void TickOnMainThread()
     {
         if (_evalBusy || _disposed) return;
@@ -228,9 +326,11 @@ public sealed class CoopHostServer : IDisposable
                     foreach (var p in rs.Players)
                         if (p.NetId == gInfo.PlayerNetId) { guestPlayer = p; break; }
                 }
-                var mk = new StringBuilder(160);
+                var mk = new StringBuilder(192);
                 mk.Append(gKind).Append('|').Append(rs.TotalFloor).Append('|').Append(rs.CurrentRoom?.GetType().Name)
-                  .Append('|').Append(guestPlayer.Creature?.CurrentHp ?? 0).Append('|').Append(guestPlayer.Gold)
+                  .Append('|').Append(rs.Players[0].Creature?.CurrentHp ?? 0).Append('/').Append(rs.Players[0].Creature?.MaxHp ?? 0)
+                  .Append('|').Append(guestPlayer.Creature?.CurrentHp ?? 0).Append('/').Append(guestPlayer.Creature?.MaxHp ?? 0)
+                  .Append('|').Append(guestPlayer.Gold)
                   .Append('|').Append(guestPlayer.Deck?.Cards?.Count ?? 0)
                   .Append('|').Append(gInfo.HasProceed ? 1 : 0).Append('|').Append(gInfo.CanSkip ? 1 : 0)
                   .Append('|').Append(gInfo.CanReroll ? 1 : 0).Append('|').Append(gInfo.RemainingPicks)
@@ -325,7 +425,8 @@ public sealed class CoopHostServer : IDisposable
 
         _evalBusy = true;
         bool suppressGuestCombatSend = guestNeedsMacro;
-        _ = Task.Run(() => QueryInferenceAndDispatchAsync(snap, suppressGuestCombatSend));
+        long evalEpoch = Volatile.Read(ref _combatEpoch);
+        _ = Task.Run(() => QueryInferenceAndDispatchAsync(snap, suppressGuestCombatSend, evalEpoch));
     }
 
     void CloseInferenceLocked()
@@ -364,7 +465,7 @@ public sealed class CoopHostServer : IDisposable
         }
     }
 
-    async Task QueryInferenceAndDispatchAsync(CoopHostSnapshot snap, bool suppressGuestCombatSend)
+    async Task QueryInferenceAndDispatchAsync(CoopHostSnapshot snap, bool suppressGuestCombatSend, long evalEpoch)
     {
         CoopActionCmdMsg? cmdToSend = null;
         bool semHeld = false;
@@ -380,7 +481,7 @@ public sealed class CoopHostServer : IDisposable
             {
                 // Native in-process C++20 INT8 STSN-2P (zero Python, zero GPU, zero localhost TCP!)
                 var nativeCmd = CoopNativeCore.EvalLiveCombat(snap);
-                if (nativeCmd != null && !_disposed)
+                if (nativeCmd != null && !_disposed && Volatile.Read(ref _combatEpoch) == evalEpoch)
                 {
                     nativeCmd.CommandId = Interlocked.Increment(ref _cmdSeq);
                     nativeCmd.StateSeq = snap.StateSeq;
@@ -448,7 +549,7 @@ public sealed class CoopHostServer : IDisposable
                 else
                 {
                     var cmd = JsonSerializer.Deserialize<CoopActionCmdMsg>(respLine, CoopJson.Options);
-                    if (cmd != null)
+                    if (cmd != null && !_disposed && Volatile.Read(ref _combatEpoch) == evalEpoch)
                     {
                         cmd.CommandId = Interlocked.Increment(ref _cmdSeq);
                         cmd.StateSeq = snap.StateSeq;

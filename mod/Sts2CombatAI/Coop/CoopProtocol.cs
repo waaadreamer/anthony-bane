@@ -113,6 +113,7 @@ public sealed class CoopOptionSnap
     public int LocalActionId { get; set; }
     public string ActionKind { get; set; } = "wait";
     public int HandIndex { get; set; } = -1;
+    public int CardId { get; set; }
     public int TargetIndex { get; set; } = -1;
     public int OptionIndex { get; set; } = -1;
     public int MapCol { get; set; } = -1;
@@ -140,6 +141,7 @@ public sealed class CoopActionCmdMsg
     public int LocalActionId { get; set; }
     public string ActionKind { get; set; } = "wait";
     public int HandIndex { get; set; } = -1;
+    public int CardId { get; set; }
     public int TargetIndex { get; set; } = -1;     // -1=none, 0..5=enemy, 100+slot=ally
     public int OptionIndex { get; set; } = -1;
     public float WinProb { get; set; }

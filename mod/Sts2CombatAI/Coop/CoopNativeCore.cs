@@ -365,17 +365,164 @@ public static unsafe class CoopNativeCore
         out float outVWin,
         int useMt);
 
+    [DllImport(LibPath, CallingConvention = CallingConvention.Cdecl)]
+    static extern int coop_obs_flat_size();
+
+    [DllImport(LibPath, CallingConvention = CallingConvention.Cdecl)]
+    static extern int coop_encode_live_combat_ext_flat(
+        LiveCoopCombatSnap* snap,
+        LiveCoopCombatExtra* ext,
+        byte* outFlat);
+
+    [DllImport(LibPath, CallingConvention = CallingConvention.Cdecl)]
+    static extern int coop_encode_live_card_reward_flat(
+        LiveCoopCardRewardSnap* snap,
+        byte* outFlat);
+
+    [DllImport(LibPath, CallingConvention = CallingConvention.Cdecl)]
+    static extern int coop_encode_live_run_pair_flat(
+        IntPtr p0RunState,
+        IntPtr p1RunState,
+        int coopPhase,
+        int actorSlot,
+        int isSharedEvent,
+        int restDoneMask,
+        int treasureDoneMask,
+        int treasureRelicId0,
+        int treasureRelicId1,
+        byte* outFlat);
+
     static readonly object _lock = new();
     static IntPtr _netHandle = IntPtr.Zero;
     static string _loadedPath = "";
     static long _lastMismatchLogMs;
 
+    // Optional RTX 4090 PyTorch BF16 binary GPU server client (100% same C++ CoopObsFlat encoding!)
+    static System.Net.Sockets.TcpClient? _gpuClient;
+    static System.Net.Sockets.NetworkStream? _gpuStream;
+    static byte[]? _gpuReqBuf;
+    static byte[]? _gpuRespBuf;
+    static int _gpuFlatSize;
+
+    // Live bridge parity telemetry (for real-game sim-to-real auditing!)
+    public static long DiagCombatEvals;
+    public static long DiagCombatUnmatchedEvals;
+    public static long DiagCombatTotalUnmatched;
+    public static long DiagCombatFallbackZeroMatch;
+    public static Action<string>? DiagMismatchCallback;
+
     public readonly record struct CardRewardOfferInput(int CardId, bool Upgraded, byte EnchId, byte EnchAmt, byte Rarity);
     public readonly record struct CardRewardScoredItem(int OfferIdx, bool IsSkip, bool IsReroll, int LocalActId, float Logit, float Prob);
     public readonly record struct MapScoredItem(int Col, int PotionSlot, bool IsDiscard, int LocalActId, float Logit, float Prob);
 
-    public static bool IsLoaded => _netHandle != IntPtr.Zero;
-    public static string LoadedPath => _loadedPath;
+    public static bool IsGpuServerConnected => _gpuStream != null;
+    public static bool IsLoaded => _netHandle != IntPtr.Zero || _gpuStream != null;
+    public static string LoadedPath => _gpuStream != null ? "RTX4090_BF16_GPU" : _loadedPath;
+
+    public static bool ConnectGpuServer(string host = "127.0.0.1", int port = 28767)
+    {
+        lock (_lock)
+        {
+            DisconnectGpuServerLocked();
+            try
+            {
+                int flatSz = coop_obs_flat_size();
+                if (flatSz <= 0) return false;
+                var cli = new System.Net.Sockets.TcpClient { NoDelay = true };
+                cli.Connect(host, port);
+                _gpuClient = cli;
+                _gpuStream = cli.GetStream();
+                _gpuFlatSize = flatSz;
+                _gpuReqBuf = new byte[4 + flatSz];
+                _gpuReqBuf[0] = 1; // B = 1 (little-endian uint32)
+                _gpuRespBuf = new byte[133 * 4];
+                return true;
+            }
+            catch
+            {
+                DisconnectGpuServerLocked();
+                return false;
+            }
+        }
+    }
+
+    public static void DisconnectGpuServer()
+    {
+        lock (_lock) { DisconnectGpuServerLocked(); }
+    }
+
+    static void DisconnectGpuServerLocked()
+    {
+        try { _gpuStream?.Dispose(); } catch { }
+        try { _gpuClient?.Close(); } catch { }
+        _gpuStream = null;
+        _gpuClient = null;
+    }
+
+    static bool EvalFlatOnGpuLocked(
+        out int outNumCands,
+        int* outCandJointIds,
+        float* outCandLogits,
+        out float outVWin,
+        out float outVMile,
+        out float outVCombat,
+        out float outAuxHp0,
+        out float outAuxHp1)
+    {
+        outNumCands = 0;
+        outVWin = 0.5f; outVMile = 0f; outVCombat = 0f; outAuxHp0 = 0.5f; outAuxHp1 = 0.5f;
+        if (_gpuStream == null || _gpuReqBuf == null || _gpuRespBuf == null) return false;
+        try
+        {
+            _gpuStream.Write(_gpuReqBuf, 0, _gpuReqBuf.Length);
+            int got = 0;
+            while (got < _gpuRespBuf.Length)
+            {
+                int r = _gpuStream.Read(_gpuRespBuf, got, _gpuRespBuf.Length - got);
+                if (r <= 0) { DisconnectGpuServerLocked(); return false; }
+                got += r;
+            }
+            // Extract cand_mask (offset: flatSz - 3 - 128 - 128) and cand_env_act_id (offset in CoopObsFlat)
+            // Exact byte offsets in CoopObsFlat:
+            //   globals_2p: 1280, relic_bits: 1664, p_ctx: 64, s_ctx: 32 -> 3040
+            //   act_types: 268, act_eids: 268, act_feats: 6432 -> 10008
+            //   deck_eids: 384, relic_eids: 320, cand_feats: 16384 -> 27096
+            //   cand_env_act_id[128]: offset 27096 (512 B)
+            //   cand_mask[128]: offset _gpuFlatSize - 259 (128 B)
+            const int offEnvActId = 27096;
+            int offCandMask = _gpuFlatSize - 3 - 128 - 128;
+            fixed (byte* reqPtr = _gpuReqBuf)
+            fixed (byte* respPtr = _gpuRespBuf)
+            {
+                byte* flatPtr = reqPtr + 4;
+                int* envIds = (int*)(flatPtr + offEnvActId);
+                byte* maskPtr = flatPtr + offCandMask;
+                float* respF = (float*)respPtr;
+                int n = 0;
+                for (int i = 0; i < 128; i++)
+                {
+                    if (maskPtr[i] != 0)
+                    {
+                        outCandJointIds[n] = envIds[i];
+                        outCandLogits[n] = respF[i];
+                        n++;
+                    }
+                }
+                outNumCands = n;
+                outVWin = respF[128];
+                outVMile = respF[129];
+                outVCombat = respF[130];
+                outAuxHp0 = respF[131];
+                outAuxHp1 = respF[132];
+            }
+            return outNumCands > 0;
+        }
+        catch
+        {
+            DisconnectGpuServerLocked();
+            return false;
+        }
+    }
 
     public static bool Init(string binPath, int useInt8 = 1)
     {
@@ -722,8 +869,7 @@ public static unsafe class CoopNativeCore
 
     public static CoopActionCmdMsg? EvalLiveCombat(CoopHostSnapshot snap)
     {
-        IntPtr handle = _netHandle;
-        if (handle == IntPtr.Zero || snap == null) return null;
+        if (!IsLoaded || snap == null) return null;
 
         var liveCands = snap.LegalCandidates;
         if (liveCands == null || liveCands.Length == 0)
@@ -794,17 +940,30 @@ public static unsafe class CoopNativeCore
         int* cJointIds = stackalloc int[MaxCoopCands];
         float* cLogits = stackalloc float[MaxCoopCands];
 
-        int ok;
-        int nEncCands;
-        float vWin, vMile, vCombat, auxHp0, auxHp1;
+        int ok = 0;
+        int nEncCands = 0;
+        float vWin = 0.5f, vMile = 0f, vCombat = 0f, auxHp0 = 0.5f, auxHp1 = 0.5f;
         lock (_lock)
         {
-            if (_netHandle == IntPtr.Zero) return null;
-            ok = coop_net_eval_live_combat_ext(
-                _netHandle, &cs, &ext,
-                out nEncCands, cJointIds, cLogits,
-                out vWin, out vMile, out vCombat, out auxHp0, out auxHp1,
-                useMt: 1);
+            if (_gpuStream != null && _gpuReqBuf != null)
+            {
+                fixed (byte* reqPtr = _gpuReqBuf)
+                {
+                    if (coop_encode_live_combat_ext_flat(&cs, &ext, reqPtr + 4) != 0 &&
+                        EvalFlatOnGpuLocked(out nEncCands, cJointIds, cLogits, out vWin, out vMile, out vCombat, out auxHp0, out auxHp1))
+                    {
+                        ok = 1;
+                    }
+                }
+            }
+            if (ok == 0 && _netHandle != IntPtr.Zero)
+            {
+                ok = coop_net_eval_live_combat_ext(
+                    _netHandle, &cs, &ext,
+                    out nEncCands, cJointIds, cLogits,
+                    out vWin, out vMile, out vCombat, out auxHp0, out auxHp1,
+                    useMt: 1);
+            }
         }
 
         if (ok == 0)
@@ -835,20 +994,27 @@ public static unsafe class CoopNativeCore
         var matched = new List<(CoopLegalCandidateSnap Cand, float Logit)>(liveCands.Length);
         int unmatchedNonDup = 0;
         var seenCardGroup = new HashSet<(int slot, int cardId, bool upg, int cost, int star, int tgt)>();
+        var seenPotionGroup = new HashSet<(int slot, int potId, string kind, int tgt)>();
         foreach (var lc in liveCands)
         {
             bool lcUpg = false;
-            if (snap.Players != null && lc.Slot >= 0 && lc.Slot < snap.Players.Length &&
-                lc.HandIndex >= 0 && snap.Players[lc.Slot].HandUpgraded != null &&
-                lc.HandIndex < snap.Players[lc.Slot].HandUpgraded.Length)
+            int lcPotId = 0;
+            if (snap.Players != null && lc.Slot >= 0 && lc.Slot < snap.Players.Length)
             {
-                lcUpg = snap.Players[lc.Slot].HandUpgraded[lc.HandIndex];
+                var psCur = snap.Players[lc.Slot];
+                if (lc.HandIndex >= 0 && psCur.HandUpgraded != null && lc.HandIndex < psCur.HandUpgraded.Length)
+                    lcUpg = psCur.HandUpgraded[lc.HandIndex];
+                if ((lc.ActionKind == "use_potion" || lc.ActionKind == "use_potion_ally") &&
+                    lc.OptionIndex >= 0 && psCur.PotionIds != null && lc.OptionIndex < psCur.PotionIds.Length)
+                    lcPotId = psCur.PotionIds[lc.OptionIndex];
             }
             var groupKey = (lc.Slot, lc.CardId, lcUpg, lc.EnergyCost, lc.StarCost, lc.TargetIndex);
+            var potKey = (lc.Slot, lcPotId, lc.ActionKind, lc.TargetIndex);
             if (logitByJoint.TryGetValue(lc.JointActionId, out float lg))
             {
                 matched.Add((lc, lg));
                 if (lc.CardId > 0) seenCardGroup.Add(groupKey);
+                if (lcPotId > 0) seenPotionGroup.Add(potKey);
             }
             else if ((lc.ActionKind == "play_card" || lc.ActionKind == "play_card_ally") &&
                      lc.HandIndex > 0 && snap.Players != null && lc.Slot >= 0 && lc.Slot < snap.Players.Length)
@@ -859,13 +1025,21 @@ public static unsafe class CoopNativeCore
                 bool foundDup = false;
                 if (ps.HandCardIds != null && lc.HandIndex < ps.HandCardIds.Length)
                 {
-                    for (int j = 0; j < lc.HandIndex; j++)
+                    int hi = lc.HandIndex;
+                    int ovHi = (ps.HandCosts != null && hi < ps.HandCosts.Length) ? ps.HandCosts[hi] : -1;
+                    sbyte dupHi = (ps.HandCostDeltaUntilPlayed != null && hi < ps.HandCostDeltaUntilPlayed.Length) ? ps.HandCostDeltaUntilPlayed[hi] : (sbyte)0;
+                    sbyte dcHi = (ps.HandCostDeltaCombat != null && hi < ps.HandCostDeltaCombat.Length) ? ps.HandCostDeltaCombat[hi] : (sbyte)0;
+                    int freeHi = (ps.HandExtraFlags != null && hi < ps.HandExtraFlags.Length) ? (ps.HandExtraFlags[hi] & 0x30) : 0;
+                    for (int j = 0; j < hi; j++)
                     {
                         if (ps.HandCardIds[j] != lc.CardId) continue;
                         bool upgJ = ps.HandUpgraded != null && j < ps.HandUpgraded.Length && ps.HandUpgraded[j];
-                        int costJ = (ps.HandCosts != null && j < ps.HandCosts.Length) ? ps.HandCosts[j] : lc.EnergyCost;
+                        int ovJ = (ps.HandCosts != null && j < ps.HandCosts.Length) ? ps.HandCosts[j] : -1;
+                        sbyte dupJ = (ps.HandCostDeltaUntilPlayed != null && j < ps.HandCostDeltaUntilPlayed.Length) ? ps.HandCostDeltaUntilPlayed[j] : (sbyte)0;
+                        sbyte dcJ = (ps.HandCostDeltaCombat != null && j < ps.HandCostDeltaCombat.Length) ? ps.HandCostDeltaCombat[j] : (sbyte)0;
+                        int freeJ = (ps.HandExtraFlags != null && j < ps.HandExtraFlags.Length) ? (ps.HandExtraFlags[j] & 0x30) : 0;
                         int starJ = (ps.HandStarCosts != null && j < ps.HandStarCosts.Length) ? ps.HandStarCosts[j] : lc.StarCost;
-                        if (upgJ != lcUpg || costJ != lc.EnergyCost || starJ != lc.StarCost) continue;
+                        if (upgJ != lcUpg || ovJ != ovHi || dupJ != dupHi || dcJ != dcHi || freeJ != freeHi || starJ != lc.StarCost) continue;
                         int altTarget = (lc.TargetIndex >= 0 && lc.TargetIndex < 6) ? lc.TargetIndex : 0;
                         int altLocal = 1 + j * 6 + altTarget;
                         int altJoint = lc.Slot * 512 + altLocal;
@@ -886,13 +1060,66 @@ public static unsafe class CoopNativeCore
                     unmatchedNonDup++;
                 }
             }
-            else if (lc.CardId == 0 || !seenCardGroup.Contains(groupKey))
+            else if ((lc.ActionKind == "use_potion" || lc.ActionKind == "use_potion_ally") &&
+                     lcPotId > 0 && lc.OptionIndex > 0 && snap.Players != null && lc.Slot >= 0 && lc.Slot < snap.Players.Length)
+            {
+                // P1 FIX: Duplicate potion fallback (C++ deduplicates identical potions in later slots!)
+                var ps = snap.Players[lc.Slot];
+                bool foundDup = false;
+                if (ps.PotionIds != null && lc.OptionIndex < ps.PotionIds.Length)
+                {
+                    for (int j = 0; j < lc.OptionIndex; j++)
+                    {
+                        if (ps.PotionIds[j] != lcPotId) continue;
+                        int altLocal;
+                        if (lc.ActionKind == "use_potion_ally")
+                        {
+                            altLocal = 480 + j;
+                        }
+                        else
+                        {
+                            int t = (lc.TargetIndex >= 0 && lc.TargetIndex < 6) ? lc.TargetIndex : 0;
+                            altLocal = j < 3 ? (61 + j * 6 + t) : j < 5 ? (100 + (j - 3) * 6 + t) : (420 + (j - 5) * 6 + t);
+                        }
+                        int altJoint = lc.Slot * 512 + altLocal;
+                        if (logitByJoint.TryGetValue(altJoint, out float dupLg))
+                        {
+                            if (!seenPotionGroup.Contains(potKey))
+                            {
+                                matched.Add((lc, dupLg));
+                                seenPotionGroup.Add(potKey);
+                            }
+                            foundDup = true;
+                            break;
+                        }
+                    }
+                }
+                if (!foundDup && !seenPotionGroup.Contains(potKey))
+                {
+                    unmatchedNonDup++;
+                }
+            }
+            else if ((lc.CardId == 0 || !seenCardGroup.Contains(groupKey)) &&
+                     (lcPotId == 0 || !seenPotionGroup.Contains(potKey)))
             {
                 unmatchedNonDup++;
             }
         }
+        System.Threading.Interlocked.Increment(ref DiagCombatEvals);
         if (unmatchedNonDup > 0)
         {
+            System.Threading.Interlocked.Increment(ref DiagCombatUnmatchedEvals);
+            System.Threading.Interlocked.Add(ref DiagCombatTotalUnmatched, unmatchedNonDup);
+            if (DiagMismatchCallback != null)
+            {
+                var missing = new List<string>();
+                foreach (var lc in liveCands)
+                {
+                    if (!logitByJoint.ContainsKey(lc.JointActionId))
+                        missing.Add($"P{lc.Slot}:{lc.ActionKind}(j={lc.JointActionId},l={lc.LocalActionId},cid={lc.CardId},h={lc.HandIndex},t={lc.TargetIndex},e={lc.EnergyCost},lbl={lc.Label})");
+                }
+                DiagMismatchCallback($"act={snap.Act} f={snap.Floor} t={snap.Turn} matched={matched.Count}/{liveCands.Length} enc={nEncCands} unmatched={unmatchedNonDup} | {string.Join(", ", missing.Take(5))}");
+            }
             long nowMs = System.Environment.TickCount64;
             if (nowMs - _lastMismatchLogMs >= 4000)
             {
@@ -903,6 +1130,7 @@ public static unsafe class CoopNativeCore
 
         if (matched.Count == 0)
         {
+            System.Threading.Interlocked.Increment(ref DiagCombatFallbackZeroMatch);
             var fb = liveCands[0];
             return new CoopActionCmdMsg
             {
@@ -914,6 +1142,7 @@ public static unsafe class CoopNativeCore
                 LocalActionId = fb.LocalActionId,
                 ActionKind = fb.ActionKind,
                 HandIndex = fb.HandIndex,
+                CardId = fb.CardId,
                 TargetIndex = fb.TargetIndex,
                 OptionIndex = fb.OptionIndex,
                 WinProb = Math.Clamp(vWin, 0f, 1f),
@@ -928,6 +1157,7 @@ public static unsafe class CoopNativeCore
                         LocalActionId = fb.LocalActionId,
                         ActionKind = fb.ActionKind,
                         HandIndex = fb.HandIndex,
+                        CardId = fb.CardId,
                         TargetIndex = fb.TargetIndex,
                         OptionIndex = fb.OptionIndex,
                         ActionProb = 1.0f,
@@ -955,7 +1185,7 @@ public static unsafe class CoopNativeCore
 
         var order = new int[matched.Count];
         for (int i = 0; i < matched.Count; i++) order[i] = i;
-        Array.Sort(order, (a, b) => probs[b].CompareTo(probs[a]));
+        Array.Sort(order, (a, b) => matched[b].Logit.CompareTo(matched[a].Logit));
 
         static CoopOptionSnap ToOptSnap(CoopLegalCandidateSnap c, float p) => new()
         {
@@ -964,6 +1194,7 @@ public static unsafe class CoopNativeCore
             LocalActionId = c.LocalActionId,
             ActionKind = c.ActionKind,
             HandIndex = c.HandIndex,
+            CardId = c.CardId,
             TargetIndex = c.TargetIndex,
             OptionIndex = c.OptionIndex,
             ActionProb = p,
@@ -978,27 +1209,29 @@ public static unsafe class CoopNativeCore
             topOpts[k] = ToOptSnap(matched[idx].Cand, probs[idx]);
         }
 
-        // Per-slot ranked lists (top-3 strictly for Host slot 0 and top-3 strictly for Guest slot 1)
+        // P1 FIX: Per-slot ranked lists via numerically stable logit softmax over that slot's candidates
+        // (never underflows to 0% even when teammate holds 99.9999% of global joint probability!)
         CoopOptionSnap[] BuildSlotOptions(int slot)
         {
-            var slotIdx = new List<int>(4);
-            double slotProbSum = 0.0;
+            var slotAll = new List<int>(8);
             for (int k = 0; k < order.Length; k++)
             {
                 int idx = order[k];
                 if (matched[idx].Cand.Slot == slot)
-                {
-                    slotProbSum += probs[idx];
-                    if (slotIdx.Count < 3) slotIdx.Add(idx);
-                }
+                    slotAll.Add(idx);
             }
-            if (slotIdx.Count == 0) return Array.Empty<CoopOptionSnap>();
-            float norm = slotProbSum > 1e-6 ? (float)(1.0 / slotProbSum) : 1f;
-            var res = new CoopOptionSnap[slotIdx.Count];
-            for (int i = 0; i < slotIdx.Count; i++)
+            if (slotAll.Count == 0) return Array.Empty<CoopOptionSnap>();
+            float maxSlotLg = matched[slotAll[0]].Logit;
+            double sumSlotExp = 0.0;
+            for (int i = 0; i < slotAll.Count; i++)
+                sumSlotExp += Math.Exp(matched[slotAll[i]].Logit - maxSlotLg);
+            int take = Math.Min(3, slotAll.Count);
+            var res = new CoopOptionSnap[take];
+            for (int i = 0; i < take; i++)
             {
-                int idx = slotIdx[i];
-                res[i] = ToOptSnap(matched[idx].Cand, Math.Clamp(probs[idx] * norm, 0f, 1f));
+                int idx = slotAll[i];
+                float sp = sumSlotExp > 0.0 ? (float)(Math.Exp(matched[idx].Logit - maxSlotLg) / sumSlotExp) : 1.0f / slotAll.Count;
+                res[i] = ToOptSnap(matched[idx].Cand, Math.Clamp(sp, 0f, 1f));
             }
             return res;
         }
@@ -1018,6 +1251,7 @@ public static unsafe class CoopNativeCore
             LocalActionId = best.LocalActionId,
             ActionKind = best.ActionKind,
             HandIndex = best.HandIndex,
+            CardId = best.CardId,
             TargetIndex = best.TargetIndex,
             OptionIndex = best.OptionIndex,
             WinProb = Math.Clamp(vWin, 0f, 1f),
@@ -1045,7 +1279,7 @@ public static unsafe class CoopNativeCore
     {
         vWin = -1f;
         results = new List<CardRewardScoredItem>();
-        if (_netHandle == IntPtr.Zero || rs == null || rs.Players.Count != 2 || offers == null || offers.Count == 0)
+        if (!IsLoaded || rs == null || rs.Players.Count != 2 || offers == null || offers.Count == 0)
             return false;
 
         int slot = (actorSlot == 1) ? 1 : 0;
@@ -1112,13 +1346,22 @@ public static unsafe class CoopNativeCore
                 snap.offer_rarity[j] = o.Rarity > 0 ? o.Rarity : (byte)2;
             }
 
-            int ok;
-            int nc;
-            float vw;
+            int ok = 0;
+            int nc = 0;
+            float vw = 0.5f;
             lock (_lock)
             {
-                if (_netHandle == IntPtr.Zero) return false;
-                ok = coop_net_eval_live_card_reward(_netHandle, &snap, out nc, cJointIds, cLogits, out vw, out _, out _, useMt: 1);
+                if (_gpuStream != null && _gpuReqBuf != null)
+                {
+                    fixed (byte* reqPtr = _gpuReqBuf)
+                    {
+                        if (coop_encode_live_card_reward_flat(&snap, reqPtr + 4) != 0 &&
+                            EvalFlatOnGpuLocked(out nc, cJointIds, cLogits, out vw, out _, out _, out _, out _))
+                            ok = 1;
+                    }
+                }
+                if (ok == 0 && _netHandle != IntPtr.Zero)
+                    ok = coop_net_eval_live_card_reward(_netHandle, &snap, out nc, cJointIds, cLogits, out vw, out _, out _, useMt: 1);
             }
             if (ok == 0 || nc <= 0) return false;
             vWin = Math.Clamp(vw, 0f, 1f);
@@ -1157,13 +1400,22 @@ public static unsafe class CoopNativeCore
                     snap.offer_ench_amt[j] = o.EnchAmt;
                     snap.offer_rarity[j] = o.Rarity > 0 ? o.Rarity : (byte)2;
                 }
-                int ok;
-                int nc;
-                float vw;
+                int ok = 0;
+                int nc = 0;
+                float vw = 0.5f;
                 lock (_lock)
                 {
-                    if (_netHandle == IntPtr.Zero) return false;
-                    ok = coop_net_eval_live_card_reward(_netHandle, &snap, out nc, cJointIds, cLogits, out vw, out _, out _, useMt: 1);
+                    if (_gpuStream != null && _gpuReqBuf != null)
+                    {
+                        fixed (byte* reqPtr = _gpuReqBuf)
+                        {
+                            if (coop_encode_live_card_reward_flat(&snap, reqPtr + 4) != 0 &&
+                                EvalFlatOnGpuLocked(out nc, cJointIds, cLogits, out vw, out _, out _, out _, out _))
+                                ok = 1;
+                        }
+                    }
+                    if (ok == 0 && _netHandle != IntPtr.Zero)
+                        ok = coop_net_eval_live_card_reward(_netHandle, &snap, out nc, cJointIds, cLogits, out vw, out _, out _, useMt: 1);
                 }
                 if (ok == 0 || nc <= 0) return false;
                 vWin = Math.Clamp(vw, 0f, 1f);
@@ -1320,10 +1572,90 @@ public static unsafe class CoopNativeCore
         bestAct = -1;
         numCands = 0;
         vWin = -1f;
-        if (_netHandle == IntPtr.Zero || p0RunState == IntPtr.Zero || p1RunState == IntPtr.Zero)
+        if (!IsLoaded || p0RunState == IntPtr.Zero || p1RunState == IntPtr.Zero)
             return false;
         lock (_lock)
         {
+            if (_gpuStream != null && _gpuReqBuf != null)
+            {
+                int* rawJids = stackalloc int[MaxCoopCands];
+                float* rawLgs = stackalloc float[MaxCoopCands];
+                int rawNc = 0;
+                float vw = 0.5f;
+                bool gpuOk = false;
+                fixed (byte* reqPtr = _gpuReqBuf)
+                {
+                    if (coop_encode_live_run_pair_flat(
+                            p0RunState, p1RunState,
+                            coopPhase, actorSlot, isSharedEvent ? 1 : 0,
+                            restDoneMask, treasureDoneMask, treasureRelicId0, treasureRelicId1,
+                            reqPtr + 4) != 0 &&
+                        EvalFlatOnGpuLocked(out rawNc, rawJids, rawLgs, out vw, out _, out _, out _, out _))
+                    {
+                        gpuOk = true;
+                    }
+                }
+                if (gpuOk && rawNc > 0)
+                {
+                    int slot = actorSlot & 1;
+                    int stride = slot * 512;
+                    bool singleTreasCompat = (coopPhase == 7 && treasureRelicId1 <= 0);
+                    int n = 0;
+                    float maxLg = -1e30f;
+                    for (int i = 0; i < rawNc && n < 64; i++)
+                    {
+                        int jid = rawJids[i];
+                        int lact = -1;
+                        if (coopPhase == 1)
+                        {
+                            if (jid >= 112 && jid <= 118) lact = jid;
+                            else if (jid >= stride + 400 && jid <= stride + 409) lact = jid - stride;
+                            else if (jid >= stride + 450 && jid <= stride + 459) lact = jid - stride;
+                        }
+                        else if (coopPhase == 6 && isSharedEvent)
+                        {
+                            if (jid >= 119 && jid <= 124) lact = jid;
+                        }
+                        else
+                        {
+                            if (jid >= stride && jid < stride + 512)
+                            {
+                                lact = jid - stride;
+                                if (singleTreasCompat)
+                                {
+                                    if (lact == 490) lact = 119;
+                                    else if (lact == 492) lact = 120;
+                                    else continue;
+                                }
+                            }
+                        }
+                        if (lact < 0) continue;
+                        candActs64[n] = lact;
+                        candLogits64[n] = rawLgs[i];
+                        if (rawLgs[i] > maxLg) maxLg = rawLgs[i];
+                        n++;
+                    }
+                    if (n > 0)
+                    {
+                        double sumE = 0.0;
+                        int bAct = candActs64[0];
+                        float bLg = -1e30f;
+                        for (int i = 0; i < n; i++)
+                        {
+                            double e = Math.Exp(candLogits64[i] - maxLg);
+                            candProbs64[i] = (float)e;
+                            sumE += e;
+                            if (candLogits64[i] > bLg) { bLg = candLogits64[i]; bAct = candActs64[i]; }
+                        }
+                        float inv = sumE > 0.0 ? (float)(1.0 / sumE) : 1f / n;
+                        for (int i = 0; i < n; i++) candProbs64[i] *= inv;
+                        bestAct = bAct;
+                        numCands = n;
+                        vWin = vw;
+                        return true;
+                    }
+                }
+            }
             if (_netHandle == IntPtr.Zero) return false;
             int ok = coop_net_eval_live_run_pair(
                 _netHandle, p0RunState, p1RunState,
