@@ -7,6 +7,72 @@ inline void deal_damage_to_player(CombatState& s, int32_t dmg, bool unblockable,
                                   EnemyState* attacker, int16_t* rupture_deferred) noexcept;
 inline bool check_combat_end(CombatState& s) noexcept;
 
+// Exact STS2 v0.115.0 Multiplayer Scaling helpers (MultiplayerScalingModel.GetMultiplayerScaling)
+inline bool is_boss_encounter_mp(const CombatState& s) noexcept {
+    if (s.player.relic_flags & RRF_IS_BOSS_ROOM) return true;
+    if (s.num_players > 1 && (s.ally.relic_flags & RRF_IS_BOSS_ROOM)) return true;
+    if (s.use_extracted_enc && s.extracted_enc_idx < kNumExactEncounters) {
+        return kExactEncounters[s.extracted_enc_idx].room_type == 3;
+    }
+    return false;
+}
+
+inline int16_t scale_hp_mp(const CombatState& s, int32_t base_hp) noexcept {
+    if (s.num_players <= 1 || base_hp <= 0) return static_cast<int16_t>(std::clamp<int32_t>(base_hp, 1, 30000));
+    const int32_t p = static_cast<int32_t>(s.num_players);
+    // Exact Decimal scaling: Act 1 -> 1.1, Act 2 -> 1.2, Act 3 non-Boss -> 1.2, Act 3 Boss -> 1.3
+    int32_t mult10 = 12;
+    if (s.act_num <= 1) mult10 = 11;
+    else if (s.act_num >= 3 && is_boss_encounter_mp(s)) mult10 = 13;
+    int32_t scaled = (base_hp * p * mult10) / 10;
+    return static_cast<int16_t>(std::clamp<int32_t>(scaled, 1, 30000));
+}
+
+// Exact STS2 v0.115.0 PowerCmd.Apply initial-application MP scaling (all 12 ShouldScaleInMultiplayer powers)
+inline int16_t scale_enemy_power_mp(const CombatState& s, PowerId pid, int16_t amount) noexcept {
+    if (s.num_players <= 1 || amount <= 0) return amount;
+    const int32_t p = static_cast<int32_t>(s.num_players);
+    const int32_t a = static_cast<int32_t>(amount);
+    switch (pid) {
+        case PowerId::CURL_UP_POWER:
+        case PowerId::FLUTTER_POWER:
+        case PowerId::HARDENED_SHELL_POWER:
+        case PowerId::PLOW_POWER:
+        case PowerId::RAMPART_POWER:
+        case PowerId::REATTACH_POWER:
+        case PowerId::REGEN_POWER:
+        case PowerId::SHRIEK_POWER:
+            return scale_hp_mp(s, a);
+        case PowerId::ARTIFACT_POWER:
+            return static_cast<int16_t>(std::min<int32_t>(30000, a + (p - 1)));
+        case PowerId::PLATING_POWER:
+            return static_cast<int16_t>(std::min<int32_t>(30000, a * (2 * (p - 1) + 1)));
+        case PowerId::SKITTISH_POWER:
+            return static_cast<int16_t>(std::min<int32_t>(30000, (a * (2 + (p - 1))) / 2));
+        case PowerId::SLIPPERY_POWER:
+            return static_cast<int16_t>(std::min<int32_t>(30000, a * p));
+        default:
+            return amount;
+    }
+}
+
+template <typename Fn>
+inline void for_each_alive_player_combat(CombatState& s, Fn&& fn) noexcept {
+    if (s.num_players <= 1) {
+        if (s.player.hp > 0 && !s.player.is_downed) fn();
+        return;
+    }
+    const uint8_t saved_slot = s.actor_slot;
+    for (uint8_t ps = 0; ps < s.num_players; ++ps) {
+        set_active_player(s, ps);
+        if (s.player.hp > 0 && !s.player.is_downed) {
+            fn();
+        }
+        if (s.done) break;
+    }
+    set_active_player(s, saved_slot);
+}
+
 // Helper: insert status card at random position in Draw or Discard pile (CardPileCmd.cs:509 uses RunState.Rng.Shuffle!)
 inline void insert_card_into_draw_random(CombatState& s, CardInstance c) noexcept {
     auto& d = s.player.draw;
@@ -141,10 +207,11 @@ inline int16_t roll_unique_monster_hp(CombatState& s, MonsterId mid, int exclude
     int16_t pool[64];
     int pcnt = 0;
     for (int16_t v = md->min_hp; v <= md->max_hp && pcnt < 64; ++v) {
+        const int16_t scaled_v = scale_hp_mp(s, v);
         bool used = false;
         for (int k = 0; k < s.num_enemies; ++k) {
             if (k == exclude_idx) continue;
-            if ((s.enemies[k].alive || (s.enemies[k].flags & EF_REVIVING)) && s.enemies[k].max_hp == v) {
+            if ((s.enemies[k].alive || (s.enemies[k].flags & EF_REVIVING)) && s.enemies[k].max_hp == scaled_v) {
                 used = true;
                 break;
             }
@@ -211,9 +278,14 @@ inline int spawn_exact_enemy(
 
     // Roll HP via SetUniqueMonsterHpValue BEFORE setting alive=1 (excluding `idx` itself!)
     int16_t hp = (hp_override > 0) ? hp_override : roll_unique_monster_hp(s, mid, idx);
+    if (s.num_players > 1) {
+        hp = scale_hp_mp(s, hp);
+    }
 
     EnemyState& e = s.enemies[idx];
     std::memset(&e, 0, sizeof(EnemyState));
+    e.knockdown_flanking_mult[0] = 1;
+    e.knockdown_flanking_mult[1] = 1;
     const ExactMonsterDef* md = get_exact_monster_def(mid, s.ascension);
     e.alive = 1;
     e.id = mid;
@@ -229,23 +301,32 @@ inline int spawn_exact_enemy(
     if (md) {
         for (int pk = 0; pk < md->num_init_powers; ++pk) {
             if (md->init_powers[pk].power_id > 0 && md->init_powers[pk].amount != 0) {
-                e.powers.set(static_cast<PowerId>(md->init_powers[pk].power_id), md->init_powers[pk].amount);
+                const PowerId pid = static_cast<PowerId>(md->init_powers[pk].power_id);
+                const int16_t amt = (s.num_players > 1)
+                    ? scale_enemy_power_mp(s, pid, md->init_powers[pk].amount)
+                    : md->init_powers[pk].amount;
+                e.powers.set(pid, amt);
             }
         }
     }
     if (add_minion_power) {
         e.powers.set(PowerId::MINION_POWER, 1);
     }
-    if (s.round_num > 0 && (s.player.relic_mask2 & RF2_PHILOSOPHERS_STONE)) {
-        // PhilosophersStone.cs: AfterCreatureAddedToCombat grants +1 STR to mid-combat spawned enemies too!
-        apply_power(e.powers, PowerId::STRENGTH_POWER, 1);
+    if (s.round_num > 0) {
+        // R6 P2-1: On Round 1, only apply PhilosophersStone for players who have ALREADY started Turn 1
+        // (prevents double +1 STR when P0's FestivePopper spawns an enemy before P1's Turn-1 begin_player_turn)!
+        int16_t philo_str = 0;
+        if ((s.player.relic_mask2 & RF2_PHILOSOPHERS_STONE) && (s.round_num > 1 || s.player.turn_num > 0)) philo_str++;
+        if (s.num_players > 1 && (s.ally.relic_mask2 & RF2_PHILOSOPHERS_STONE) && (s.round_num > 1 || s.ally.turn_num > 0)) philo_str++;
+        if (philo_str > 0) apply_power(e.powers, PowerId::STRENGTH_POWER, philo_str);
     }
     if (grant_t1_plating_block) {
         int16_t plt = e.powers.get(PowerId::PLATING_POWER);
         if (plt > 0) e.block = plt;
     }
     if (mid == MonsterId::CUBEX_CONSTRUCT) {
-        e.block = static_cast<int16_t>(std::min<int32_t>(999, e.block + 13));
+        int32_t cb = (s.num_players > 1) ? (13 * static_cast<int32_t>(s.num_players)) : 13;
+        e.block = static_cast<int16_t>(std::min<int32_t>(999, e.block + cb));
     }
     if (mid == MonsterId::GREMLIN_MERC && e.powers.get(PowerId::THIEVERY_POWER) <= 0) {
         e.powers.set(PowerId::THIEVERY_POWER, 20);
@@ -263,10 +344,10 @@ inline int spawn_exact_enemy(
     }
     // Check combat-start enemy powers that immediately afflict player cards!
     if (e.powers.get(PowerId::VITAL_SPARK_POWER) > 0) {
-        afflict_all_piles(s, AFF_TAINTED, CT_SKILL);
+        for_each_alive_player_combat(s, [&]() { afflict_all_piles(s, AFF_TAINTED, CT_SKILL); });
     }
     if (e.powers.get(PowerId::GALVANIC_POWER) > 0) {
-        afflict_all_piles(s, AFF_GALVANIZED, CT_POWER);
+        for_each_alive_player_combat(s, [&]() { afflict_all_piles(s, AFF_GALVANIZED, CT_POWER); });
     }
     return idx;
 }
@@ -282,8 +363,10 @@ inline void spawn_exact_encounter(CombatState& s, int enc_idx) noexcept {
     s.num_enemies = 0;
 
     if (ed.player_surrounded) {
-        apply_power(s.player.powers, PowerId::SURROUNDED_POWER, 1);
-        s.player.facing_enemy = 1; // Right (Rocket) per SurroundedPower.cs:3007!
+        for_each_alive_player_combat(s, [&]() {
+            apply_power(s.player.powers, PowerId::SURROUNDED_POWER, 1);
+            s.player.facing_enemy = 1; // Right (Rocket) per SurroundedPower.cs:3007!
+        });
     }
 
     auto add_mon = [&](MonsterId mid, uint8_t slot_idx, int16_t hp_ov = -1) -> int {
@@ -681,7 +764,7 @@ inline bool exact_execute_enemy_move(CombatState& s, int enemy_idx) noexcept {
                 e.alive = 1;
                 e.phase++;
                 e.block = 0;
-                e.max_hp = static_cast<int16_t>(e.phase == 1 ? (tough ? 212 : 200) : (tough ? 313 : 300));
+                e.max_hp = scale_hp_mp(s, e.phase == 1 ? (tough ? 212 : 200) : (tough ? 313 : 300));
                 e.hp = e.max_hp;
                 if (e.phase == 1) {
                     e.powers.set(PowerId::PAINFUL_STABS_POWER, 1);
@@ -747,33 +830,95 @@ inline bool exact_execute_enemy_move(CombatState& s, int enemy_idx) noexcept {
     const ExactMoveDef& m = md->moves[e.move_state];
 
     // Helper for powered enemy attacks (handles BackAttack inside single floor, Vigor across ALL hits,
-    // PainfulStabs, SuckPower, PaperCuts, Imbalanced!)
+    // PainfulStabs, SuckPower, PaperCuts, Imbalanced, AND 2P TargetingAllOpponents hitting ALL alive players!)
     auto do_attack = [&](int32_t base_dmg, int hits) {
-        bool back_atk = false;
-        if (s.player.powers.get(PowerId::SURROUNDED_POWER) > 0) {
-            back_atk = (surrounded_enemy_side(e, enemy_idx) != s.player.facing_enemy);
-        }
-        int32_t hp_before_atk = s.player.hp;
-        int32_t osty_hp_before_atk = s.player.osty_hp;
-        int player_unblocked_hits = 0;
-        for (int h = 0; h < hits && s.player.hp > 0 && e.alive; ++h) {
-            const int16_t e_doom = e.powers.get(PowerId::DOOM_POWER);
-            const bool undying_half = ((s.player.necro_relic_mask & NRF_UNDYING_SIGIL) != 0) && (e_doom > 0) && (e.hp <= e_doom);
-            int32_t dmg = calc_attack_damage(base_dmg, e.powers, s.player.powers, false, true, 0, back_atk, false, false, false, (s.player.silent_relic_mask & SRF_PAPER_KRANE) != 0, undying_half);
-            int32_t hp_pre_hit = s.player.hp;
-            deal_damage_to_player(s, dmg, false, true, &e, nullptr);
-            if (s.player.hp < hp_pre_hit) {
-                player_unblocked_hits++;
-                int16_t pc = e.powers.get(PowerId::PAPER_CUTS_POWER);
-                if (pc > 0 && s.player.max_hp > 1) {
-                    s.player.max_hp = static_cast<int16_t>(std::max<int32_t>(1, s.player.max_hp - pc));
-                    if (s.player.hp > s.player.max_hp) s.player.hp = s.player.max_hp;
-                }
-                int16_t ps = e.powers.get(PowerId::PAINFUL_STABS_POWER);
-                for (int k = 0; k < ps; ++k) {
-                    s.player.discard.push_back(make_status_card(s, CardId::WOUND));
+        int total_unblocked_hits = 0;
+        bool all_players_blocked = true;
+        if (s.num_players <= 1) {
+            if (!e.alive || s.done) return;
+            bool back_atk = false;
+            if (s.player.powers.get(PowerId::SURROUNDED_POWER) > 0) {
+                back_atk = (surrounded_enemy_side(e, enemy_idx) != s.player.facing_enemy);
+            }
+            int32_t hp_before_atk = s.player.hp;
+            int32_t osty_hp_before_atk = s.player.osty_hp;
+            for (int h = 0; h < hits && s.player.hp > 0 && !s.player.is_downed && e.alive; ++h) {
+                const int16_t e_doom = e.powers.get(PowerId::DOOM_POWER);
+                const bool undying_half = ((s.player.necro_relic_mask & NRF_UNDYING_SIGIL) != 0) && (e_doom > 0) && (e.hp <= e_doom);
+                int32_t dmg = calc_attack_damage(base_dmg, e.powers, s.player.powers, false, true, 0, back_atk, false, false, false, (s.player.silent_relic_mask & SRF_PAPER_KRANE) != 0, undying_half);
+                int32_t hp_pre_hit = s.player.hp;
+                deal_damage_to_player(s, dmg, false, true, &e, nullptr);
+                if (s.player.hp < hp_pre_hit) {
+                    total_unblocked_hits++;
+                    int16_t pc = e.powers.get(PowerId::PAPER_CUTS_POWER);
+                    if (pc > 0 && s.player.max_hp > 1) {
+                        s.player.max_hp = static_cast<int16_t>(std::max<int32_t>(1, s.player.max_hp - pc));
+                        if (s.player.hp > s.player.max_hp) s.player.hp = s.player.max_hp;
+                    }
+                    int16_t ps = e.powers.get(PowerId::PAINFUL_STABS_POWER);
+                    for (int k = 0; k < ps; ++k) {
+                        s.player.discard.push_back(make_status_card(s, CardId::WOUND));
+                    }
                 }
             }
+            if (s.player.hp != hp_before_atk || s.player.osty_hp != osty_hp_before_atk) {
+                all_players_blocked = false;
+            }
+        } else {
+            // R7 P1-1 (Exact CIL AttackCommand + CreatureCmd.Damage):
+            // Outer loop over hits, inner loop over alive players, with per-hit check_combat_end(s) at end of each hit
+            // so CoveredPower/GuardedPower AfterDeath strips before hit h+1 and Thorns on P0 kills enemy AFTER hit h hits P1!
+            const uint8_t saved = s.actor_slot;
+            int32_t hp_before[2], osty_before[2];
+            for (uint8_t ps = 0; ps < 2; ++ps) {
+                const PlayerState& lp = get_logical_player(s, ps);
+                hp_before[ps] = lp.hp;
+                osty_before[ps] = lp.osty_hp;
+            }
+            for (int h = 0; h < hits && !s.done && e.alive && !(e.flags & EF_REVIVING); ++h) {
+                uint8_t alive_this_hit = 0;
+                for (uint8_t ps = 0; ps < 2; ++ps) {
+                    const PlayerState& lp = get_logical_player(s, ps);
+                    if (!lp.is_downed && lp.hp > 0) alive_this_hit |= static_cast<uint8_t>(1u << ps);
+                }
+                if (alive_this_hit == 0) break;
+                // P1-4 FIX: Snapshot attacker powers & HP before inner 2P player loop so ps=0 Thorns/FlameBarrier/Reflect
+                // killing e (which clears e.powers) does NOT corrupt ps=1's same-hit damage/PaperCuts/PainfulStabs!
+                const PowerMap e_powers_snap = e.powers;
+                const int16_t e_hp_snap = e.hp;
+                for (uint8_t ps = 0; ps < 2 && !s.done; ++ps) {
+                    if (!(alive_this_hit & (1u << ps))) continue;
+                    set_active_player(s, ps);
+                    if (s.player.is_downed || s.player.hp <= 0) continue;
+                    bool back_atk = false;
+                    if (s.player.powers.get(PowerId::SURROUNDED_POWER) > 0) {
+                        back_atk = (surrounded_enemy_side(e, enemy_idx) != s.player.facing_enemy);
+                    }
+                    const int16_t e_doom = e_powers_snap.get(PowerId::DOOM_POWER);
+                    const bool undying_half = ((s.player.necro_relic_mask & NRF_UNDYING_SIGIL) != 0) && (e_doom > 0) && (e_hp_snap <= e_doom);
+                    int32_t dmg = calc_attack_damage(base_dmg, e_powers_snap, s.player.powers, false, true, 0, back_atk, false, false, false, (s.player.silent_relic_mask & SRF_PAPER_KRANE) != 0, undying_half);
+                    int32_t hp_pre_hit = s.player.hp;
+                    deal_damage_to_player(s, dmg, false, true, &e, nullptr);
+                    if (s.player.hp < hp_pre_hit) {
+                        total_unblocked_hits++;
+                        int16_t pc = e_powers_snap.get(PowerId::PAPER_CUTS_POWER);
+                        if (pc > 0 && s.player.max_hp > 1) {
+                            s.player.max_hp = static_cast<int16_t>(std::max<int32_t>(1, s.player.max_hp - pc));
+                            if (s.player.hp > s.player.max_hp) s.player.hp = s.player.max_hp;
+                        }
+                        int16_t ps_stabs = e_powers_snap.get(PowerId::PAINFUL_STABS_POWER);
+                        for (int k = 0; k < ps_stabs; ++k) {
+                            s.player.discard.push_back(make_status_card(s, CardId::WOUND));
+                        }
+                    }
+                }
+                if (check_combat_end(s)) break;
+            }
+            for (uint8_t ps = 0; ps < 2; ++ps) {
+                const PlayerState& lp = get_logical_player(s, ps);
+                if (lp.hp != hp_before[ps] || lp.osty_hp != osty_before[ps]) all_players_blocked = false;
+            }
+            set_active_player(s, saved);
         }
         // VigorPower clears AFTER the full multi-hit AttackCommand (VigorPower.cs:3759-3816)!
         if (e.powers.get(PowerId::VIGOR_POWER) > 0) {
@@ -781,12 +926,11 @@ inline bool exact_execute_enemy_move(CombatState& s, int enemy_idx) noexcept {
         }
         // SuckPower (FossilStalker, v0.115.0): +amount STR per unblocked hit to Player ONLY (not Osty/Wuppy)!
         int16_t suck = e.powers.get(PowerId::SUCK_POWER);
-        if (suck > 0 && player_unblocked_hits > 0 && e.alive) {
-            apply_power(e.powers, PowerId::STRENGTH_POWER, static_cast<int16_t>(suck * player_unblocked_hits));
+        if (suck > 0 && total_unblocked_hits > 0 && e.alive) {
+            apply_power(e.powers, PowerId::STRENGTH_POWER, static_cast<int16_t>(suck * total_unblocked_hits));
         }
         // ImbalancedPower (BowlbugRock): if attacks are fully blocked (0 HP lost by Player or Osty), sets off-balance!
-        if (hits > 0 && e.alive && e.powers.get(PowerId::IMBALANCED_POWER) > 0 &&
-            s.player.hp == hp_before_atk && s.player.osty_hp == osty_hp_before_atk) {
+        if (hits > 0 && e.alive && e.powers.get(PowerId::IMBALANCED_POWER) > 0 && all_players_blocked) {
             e.flags2 |= EF2_OFF_BALANCE;
         }
     };
@@ -806,6 +950,7 @@ inline bool exact_execute_enemy_move(CombatState& s, int enemy_idx) noexcept {
             e.hp = 0;
             e.block = 0;
             e.powers.clear();
+            clear_enemy_2p_debuff_arrays(e);
             on_any_creature_died_melancholy(s);
             return false;
         }
@@ -819,28 +964,44 @@ inline bool exact_execute_enemy_move(CombatState& s, int enemy_idx) noexcept {
         }
 
         case MS_AEONGLASS_INTENSITY: {
-            // IncreasingIntensity (Aeonglass.cs:143-166): WitherUpgradeCount++, WitherAmount (1 A0 / 2 A9+) to Discard (Random!), +STR!
-            if (s.player.aeonglass_intensity < 20) s.player.aeonglass_intensity++;
-            const int wither_cnt = deadly ? 2 : 1;
-            for (int wk = 0; wk < wither_cnt; ++wk) {
-                CardInstance wc = make_status_card(s, CardId::WITHER);
-                wc.misc = static_cast<int16_t>(s.player.aeonglass_intensity);
-                insert_card_into_discard_random(s, wc);
-            }
-            apply_power(e.powers, PowerId::STRENGTH_POWER, static_cast<int16_t>((deadly ? 4 : 3) + (s.player.aeonglass_intensity - 1)));
+            // IncreasingIntensity (Aeonglass.cs:143-166, R4 P2-2): store WitherUpgradeCount on Aeonglass e.counter!
+            if (e.counter < 20) e.counter++;
+            const uint8_t next_int = e.counter;
+            for_each_alive_player_combat(s, [&]() {
+                s.player.aeonglass_intensity = next_int;
+                const int wither_cnt = deadly ? 2 : 1;
+                for (int wk = 0; wk < wither_cnt; ++wk) {
+                    CardInstance wc = make_status_card(s, CardId::WITHER);
+                    wc.misc = static_cast<int16_t>(next_int);
+                    insert_card_into_discard_random(s, wc);
+                }
+            });
+            apply_power(e.powers, PowerId::STRENGTH_POWER, static_cast<int16_t>((deadly ? 4 : 3) + (next_int - 1)));
             return false;
         }
 
         case MS_KNOWLEDGE_CURSE: {
-            if (e.counter < 3 && s.player.hp > 0) {
-                s.choice.mode = CHOICE_KNOWLEDGE_CURSE;
-                s.choice.pending_enemy_idx = static_cast<int8_t>(enemy_idx);
-                s.choice.pending_curse_rank = e.counter;
-                s.choice.num_candidates = 2;
-                s.choice.candidates[0] = 0; // Disintegration(6+k)
-                s.choice.candidates[1] = 1; // MindRot(1) / Sloth(3) / WasteAway(1)
-                e.counter++;
-                return true; // Pause enemy turn for player choice!
+            if (e.counter < 3) {
+                uint8_t alive_mask = 0;
+                if (s.num_players > 1) {
+                    if (!get_logical_player(s, 0).is_downed && get_logical_player(s, 0).hp > 0) alive_mask |= 1u;
+                    if (!get_logical_player(s, 1).is_downed && get_logical_player(s, 1).hp > 0) alive_mask |= 2u;
+                } else if (s.player.hp > 0) {
+                    alive_mask = 1u;
+                }
+                if (alive_mask != 0) {
+                    const uint8_t first_slot = (alive_mask & 1u) ? 0 : 1;
+                    s.choice.mode = CHOICE_KNOWLEDGE_CURSE;
+                    s.choice.pending_enemy_idx = static_cast<int8_t>(enemy_idx);
+                    s.choice.pending_curse_rank = e.counter;
+                    s.choice.pending_draw = static_cast<uint8_t>(alive_mask & ~(1u << first_slot)); // remaining players to curse!
+                    s.choice.num_candidates = 2;
+                    s.choice.candidates[0] = 0; // Disintegration(6+k)
+                    s.choice.candidates[1] = 1; // MindRot(1) / Sloth(3) / WasteAway(1)
+                    s.choice_actor_slot = first_slot;
+                    e.counter++;
+                    return true; // Pause enemy turn for player choice!
+                }
             }
             return false;
         }
@@ -870,64 +1031,94 @@ inline bool exact_execute_enemy_move(CombatState& s, int enemy_idx) noexcept {
         }
 
         case MS_FORGOTTEN_MIASMA: {
-            // TheForgotten.cs:57-59: -2 DEX to player, GainBlock(8) BEFORE +2 DEX to self!
-            int16_t before_dex = s.player.powers.get(PowerId::DEXTERITY_POWER);
-            apply_power(s.player.powers, PowerId::DEXTERITY_POWER, -2, false);
-            int16_t drained = static_cast<int16_t>(before_dex - s.player.powers.get(PowerId::DEXTERITY_POWER));
-            if (drained > 0) e.stolen_stat = static_cast<int16_t>(e.stolen_stat + drained);
-            int16_t blk = static_cast<int16_t>(8 + e.powers.get(PowerId::DEXTERITY_POWER));
+            // TheForgotten.cs:57-59: -2 DEX to ALL alive players, GainBlock(8 * mp_mult) BEFORE +2 DEX to self!
+            for_each_alive_player_combat(s, [&]() {
+                int16_t before_dex = s.player.powers.get(PowerId::DEXTERITY_POWER);
+                apply_power(s.player.powers, PowerId::DEXTERITY_POWER, -2, false);
+                int16_t drained = static_cast<int16_t>(before_dex - s.player.powers.get(PowerId::DEXTERITY_POWER));
+                if (drained > 0) {
+                    if (s.num_players > 1 && s.actor_slot == 1) e.stolen_stat_p1 = static_cast<int16_t>(e.stolen_stat_p1 + drained);
+                    else e.stolen_stat = static_cast<int16_t>(e.stolen_stat + drained);
+                }
+            });
+            int32_t blk = static_cast<int32_t>(8 + e.powers.get(PowerId::DEXTERITY_POWER)) * (s.num_players > 1 ? 2 : 1);
             if (blk > 0) e.block = static_cast<int16_t>(std::min<int32_t>(999, e.block + blk));
             apply_power(e.powers, PowerId::DEXTERITY_POWER, 2);
             return false;
         }
 
         case MS_LOST_DEBILITATE: {
-            // TheLost.cs:51-52: -2 STR to player, +2 STR to self!
-            if (s.player.hp > 0) {
+            // TheLost.cs:51-52: -2 STR to ALL alive players, +2 STR to self!
+            for_each_alive_player_combat(s, [&]() {
                 int16_t before_str = s.player.powers.get(PowerId::STRENGTH_POWER);
                 apply_power(s.player.powers, PowerId::STRENGTH_POWER, -2, false);
                 int16_t drained = static_cast<int16_t>(before_str - s.player.powers.get(PowerId::STRENGTH_POWER));
-                if (drained > 0) e.stolen_stat = static_cast<int16_t>(e.stolen_stat + drained);
-            }
+                if (drained > 0) {
+                    if (s.num_players > 1 && s.actor_slot == 1) e.stolen_stat_p1 = static_cast<int16_t>(e.stolen_stat_p1 + drained);
+                    else e.stolen_stat = static_cast<int16_t>(e.stolen_stat + drained);
+                }
+            });
             if (e.alive) apply_power(e.powers, PowerId::STRENGTH_POWER, 2);
             return false;
         }
 
         case MS_SOUL_FYSH_BECKON: {
-            // 1 Beckon to Draw (Random) + 1 Beckon to Discard!
-            insert_card_into_draw_random(s, make_status_card(s, CardId::BECKON));
-            s.player.discard.push_back(make_status_card(s, CardId::BECKON));
+            // 1 Beckon to Draw (Random) + 1 Beckon to Discard for ALL alive players!
+            for_each_alive_player_combat(s, [&]() {
+                insert_card_into_draw_random(s, make_status_card(s, CardId::BECKON));
+                s.player.discard.push_back(make_status_card(s, CardId::BECKON));
+            });
             return false;
         }
 
         case MS_INSATIABLE_LIQUIFY: {
-            // TheInsatiable.cs:143-149: Sandpit(4) + 3 FranticEscape to Draw (Random) + 3 to Discard (Random)!
-            if (e.powers.get(PowerId::SANDPIT_POWER) <= 0) e.powers.set(PowerId::SANDPIT_POWER, 4);
-            for (int k = 0; k < 3; ++k) insert_card_into_draw_random(s, make_status_card(s, CardId::FRANTIC_ESCAPE));
-            for (int k = 0; k < 3; ++k) insert_card_into_discard_random(s, make_status_card(s, CardId::FRANTIC_ESCAPE));
+            // TheInsatiable.cs:143-149 (R4 P1-4): per-player Sandpit(4) + 3 FranticEscape to Draw + 3 to Discard for ALL alive players!
+            if (s.num_players > 1) {
+                for (uint8_t ps = 0; ps < 2; ++ps) {
+                    const PlayerState& lp = get_logical_player(s, ps);
+                    if (!lp.is_downed && lp.hp > 0 && e.sandpit_by_slot[ps] <= 0) {
+                        e.sandpit_by_slot[ps] = 4;
+                    }
+                }
+                int16_t min_sp = 0;
+                for (uint8_t ps = 0; ps < 2; ++ps) {
+                    if (e.sandpit_by_slot[ps] > 0 && (min_sp == 0 || e.sandpit_by_slot[ps] < min_sp)) {
+                        min_sp = e.sandpit_by_slot[ps];
+                    }
+                }
+                e.powers.set(PowerId::SANDPIT_POWER, min_sp);
+            } else {
+                if (e.powers.get(PowerId::SANDPIT_POWER) <= 0) e.powers.set(PowerId::SANDPIT_POWER, 4);
+            }
+            for_each_alive_player_combat(s, [&]() {
+                for (int k = 0; k < 3; ++k) insert_card_into_draw_random(s, make_status_card(s, CardId::FRANTIC_ESCAPE));
+                for (int k = 0; k < 3; ++k) insert_card_into_discard_random(s, make_status_card(s, CardId::FRANTIC_ESCAPE));
+            });
             return false;
         }
 
         case MS_NOISEBOT_NOISE: {
-            // 1 Dazed to Discard + 1 Dazed to Draw (Random)
-            s.player.discard.push_back(make_status_card(s, CardId::DAZED));
-            insert_card_into_draw_random(s, make_status_card(s, CardId::DAZED));
+            // 1 Dazed to Discard + 1 Dazed to Draw (Random) for ALL alive players!
+            for_each_alive_player_combat(s, [&]() {
+                s.player.discard.push_back(make_status_card(s, CardId::DAZED));
+                insert_card_into_draw_random(s, make_status_card(s, CardId::DAZED));
+            });
             return false;
         }
 
         case MS_QUEEN_BURN_BRIGHT: {
-            // +1 STR to all living teammates (TorchHeadAmalgam), +20 Block to Queen!
+            // +1 STR to all living teammates (TorchHeadAmalgam), +20 (*2 in 2P) Block to Queen!
             for (int j = 0; j < s.num_enemies; ++j) {
                 if (j != enemy_idx && s.enemies[j].alive) {
                     apply_power(s.enemies[j].powers, PowerId::STRENGTH_POWER, 1);
                 }
             }
-            e.block = static_cast<int16_t>(std::min<int32_t>(999, e.block + 20));
+            e.block = static_cast<int16_t>(std::min<int32_t>(999, e.block + (s.num_players > 1 ? 40 : 20)));
             return false;
         }
 
         case MS_GUARDBOT_GUARD: {
-            // Gives Fabricator (+15 Block to teammate)!
+            // Exact v0.115.0 CIL: Guardbot.GuardMove uses ValueProp.Unpowered (4), NOT ValueProp.Move (8) -> 15 Block (1.0x in 2P)!
             for (int j = 0; j < s.num_enemies; ++j) {
                 if (j != enemy_idx && s.enemies[j].alive && s.enemies[j].id == MonsterId::FABRICATOR) {
                     s.enemies[j].block = static_cast<int16_t>(std::min<int32_t>(999, s.enemies[j].block + 15));
@@ -972,6 +1163,7 @@ inline bool exact_execute_enemy_move(CombatState& s, int enemy_idx) noexcept {
             e.hp = 0;
             e.block = 0;
             e.powers.clear();
+            clear_enemy_2p_debuff_arrays(e);
             on_any_creature_died_melancholy(s);
             return false;
         }
@@ -1006,16 +1198,17 @@ inline bool exact_execute_enemy_move(CombatState& s, int enemy_idx) noexcept {
                 }
                 if (ord == 255) break;
                 used_ord[ord] = true;
-                // Exact SetUniqueMonsterHpValue
+                // Exact SetUniqueMonsterHpValue (R3 P2-1: compare MP-scaled HP against used_hps!)
                 int16_t pool[16]; int pcnt = 0;
                 for (int16_t v = emin; v <= emax && pcnt < 16; ++v) {
+                    const int16_t sv = scale_hp_mp(s, v);
                     bool taken = false;
-                    for (int u = 0; u < n_used; ++u) if (used_hps[u] == v) { taken = true; break; }
+                    for (int u = 0; u < n_used; ++u) if (used_hps[u] == sv) { taken = true; break; }
                     if (!taken) pool[pcnt++] = v;
                 }
                 int16_t hp = (pcnt > 0) ? pool[s.combat_rng.next_int(pcnt)]
                                         : static_cast<int16_t>(s.combat_rng.next_int(emin, emax + 1));
-                if (n_used < 12) used_hps[n_used++] = hp;
+                if (n_used < 12) used_hps[n_used++] = scale_hp_mp(s, hp);
                 chosen_ords[n_spawn] = ord;
                 chosen_hps[n_spawn] = hp;
                 n_spawn++;
@@ -1031,10 +1224,12 @@ inline bool exact_execute_enemy_move(CombatState& s, int enemy_idx) noexcept {
             // ToughEgg.cs:161-174: clear all powers except MinionPower, roll Hatchling HP 19..22 (A0) / 20..23 (A8+) via Niche!
             int16_t nhp = tough ? static_cast<int16_t>(s.combat_rng.next_int(20, 24))
                                 : static_cast<int16_t>(s.combat_rng.next_int(19, 23));
+            if (s.num_players > 1) nhp = scale_hp_mp(s, nhp);
             e.max_hp = nhp;
             e.hp = nhp;
             int16_t minp = e.powers.get(PowerId::MINION_POWER);
             e.powers.clear();
+            clear_enemy_2p_debuff_arrays(e);
             if (minp > 0) e.powers.set(PowerId::MINION_POWER, minp);
             return false;
         }
@@ -1045,7 +1240,8 @@ inline bool exact_execute_enemy_move(CombatState& s, int enemy_idx) noexcept {
             if (m.dmg > 0 && m.hits > 0) do_attack(m.dmg, m.hits);
             static constexpr uint8_t bot_ords[4] = {0, 1, 3, 4};
             auto spawn_bot = [&](MonsterId a, uint8_t code_a, MonsterId b, uint8_t code_b) {
-                if (!e.alive || s.player.hp <= 0) return;
+                if (!e.alive || s.done) return;
+                if (s.num_players <= 1 && s.player.hp <= 0) return;
                 uint8_t ord = pick_free_turn_order(s, bot_ords, 4, 255);
                 if (ord == 255) return; // All 4 bot slots occupied!
                 MonsterId opts[2]; uint8_t codes[2]; int n = 0;
@@ -1087,7 +1283,7 @@ inline bool exact_execute_enemy_move(CombatState& s, int enemy_idx) noexcept {
         }
 
         case MS_AXEBOT_BOOT_UP: {
-            int16_t blk_gain = deadly ? 15 : 10;
+            int16_t blk_gain = static_cast<int16_t>((deadly ? 15 : 10) * (s.num_players > 1 ? 2 : 1));
             int16_t str_per = deadly ? 4 : 3;
             e.block = static_cast<int16_t>(std::min<int32_t>(999, e.block + blk_gain));
             apply_power(e.powers, PowerId::STRENGTH_POWER, static_cast<int16_t>(str_per * std::max<int>(1, e.counter)));
@@ -1135,13 +1331,19 @@ inline bool exact_execute_enemy_move(CombatState& s, int enemy_idx) noexcept {
                        cid == CardId::STRIKE_REGENT || cid == CardId::DEFEND_REGENT ||
                        cid == CardId::FALLING_STAR || cid == CardId::VENERATE ||
                        cid == CardId::STRIKE_DEFECT || cid == CardId::DEFEND_DEFECT ||
-                       cid == CardId::ZAP || cid == CardId::DUALCAST;
+                       cid == CardId::ZAP || cid == CardId::DUALCAST ||
+                       cid == CardId::STRIKE_FOOL || cid == CardId::DEFEND_FOOL ||
+                       cid == CardId::FOOLISH_SHOT;
             };
             auto is_uncommon = [](CardId cid) {
                 if (is_silent_uncommon_card(cid)) return true;
                 if (is_necro_uncommon_card(cid)) return true;
                 if (is_regent_uncommon_card(cid)) return true;
                 if (is_defect_uncommon_card(cid)) return true;
+                for (int i = 0; i < kNum_kDraftFoolUncommon; ++i) {
+                    if (kDraftFoolUncommon[i] == cid) return true;
+                }
+                if (is_mp_only_card(cid) && !is_mp_rare_card(cid)) return true;
                 switch (cid) {
                     case CardId::ASHEN_STRIKE: case CardId::BATTLE_TRANCE: case CardId::BLOODLETTING:
                     case CardId::BLUDGEON: case CardId::BULLY: case CardId::BURNING_PACT:
@@ -1174,44 +1376,48 @@ inline bool exact_execute_enemy_move(CombatState& s, int enemy_idx) noexcept {
             };
             // Exact SwipePower.cs priority: 0=Uncommon, 1=Common/Rare, 2=Basic, 3=Ancient/Imbued; master-deck cards only (deck_slot != 0xFF)!
             struct Cand { uint8_t pile; uint8_t idx; uint8_t prio; };
-            Cand cands[MAX_PILE * 2];
-            int cnt = 0;
-            uint8_t best_prio = 9;
-            auto collect = [&](const CardPile<MAX_PILE>& pl, uint8_t pid) {
-                for (uint8_t i = 0; i < pl.count; ++i) {
-                    const CardInstance& ci = pl.cards[i];
-                    if (ci.deck_slot == 0xFF) continue;
-                    CardMeta cm = get_card_meta(ci.id);
-                    if (cm.type == CT_STATUS || cm.type == CT_CURSE) continue;
-                    uint8_t pr = 1;
-                    if (is_ancient_card(ci.id) || ci.enchant_id == static_cast<uint8_t>(EnchantId::IMBUED)) pr = 3;
-                    else if (is_basic(ci.id)) pr = 2;
-                    else if (is_uncommon(ci.id)) pr = 0;
-                    if (pr < best_prio) best_prio = pr;
-                    cands[cnt++] = {pid, i, pr};
+            for_each_alive_player_combat(s, [&]() {
+                Cand cands[MAX_PILE * 2];
+                int cnt = 0;
+                uint8_t best_prio = 9;
+                auto collect = [&](const CardPile<MAX_PILE>& pl, uint8_t pid) {
+                    for (uint8_t i = 0; i < pl.count; ++i) {
+                        const CardInstance& ci = pl.cards[i];
+                        if (ci.deck_slot == 0xFF) continue;
+                        CardMeta cm = get_card_meta(ci.id);
+                        if (cm.type == CT_STATUS || cm.type == CT_CURSE) continue;
+                        uint8_t pr = 1;
+                        if (is_ancient_card(ci.id) || ci.enchant_id == static_cast<uint8_t>(EnchantId::IMBUED)) pr = 3;
+                        else if (is_basic(ci.id)) pr = 2;
+                        else if (is_uncommon(ci.id)) pr = 0;
+                        if (pr < best_prio) best_prio = pr;
+                        cands[cnt++] = {pid, i, pr};
+                    }
+                };
+                collect(s.player.draw, 0);
+                collect(s.player.discard, 1);
+                int filt[MAX_PILE * 2]; int fc = 0;
+                for (int i = 0; i < cnt; ++i) if (cands[i].prio == best_prio) filt[fc++] = i;
+                if (fc > 0) {
+                    int pick = filt[s.card_select_rng.next_int(fc)];
+                    CardInstance stolen = (cands[pick].pile == 0)
+                        ? s.player.draw.remove_at(cands[pick].idx)
+                        : s.player.discard.remove_at(cands[pick].idx);
+                    if (e.alive) {
+                        if (s.actor_slot == 0) e.stolen_card = stolen;
+                        else e.stolen_card_p1 = stolen;
+                        s.stolen_deck_slot = stolen.deck_slot;
+                        apply_power(e.powers, PowerId::SWIPE_POWER, 1);
+                    }
                 }
-            };
-            collect(s.player.draw, 0);
-            collect(s.player.discard, 1);
-            int filt[MAX_PILE * 2]; int fc = 0;
-            for (int i = 0; i < cnt; ++i) if (cands[i].prio == best_prio) filt[fc++] = i;
-            if (fc > 0) {
-                int pick = filt[s.card_select_rng.next_int(fc)];
-                CardInstance stolen = (cands[pick].pile == 0)
-                    ? s.player.draw.remove_at(cands[pick].idx)
-                    : s.player.discard.remove_at(cands[pick].idx);
-                if (e.alive) {
-                    e.stolen_card = stolen;
-                    s.stolen_deck_slot = stolen.deck_slot;
-                    apply_power(e.powers, PowerId::SWIPE_POWER, 1);
-                }
-            }
+            });
             do_attack(m.dmg, m.hits);
             return false;
         }
 
         case MS_CEREMONIAL_STAMP: {
             int16_t plow_amt = deadly ? 160 : 150;
+            if (s.num_players > 1) plow_amt = scale_enemy_power_mp(s, PowerId::PLOW_POWER, plow_amt);
             if (e.powers.get(PowerId::PLOW_POWER) <= 0) e.powers.set(PowerId::PLOW_POWER, plow_amt);
             return false;
         }
@@ -1225,43 +1431,71 @@ inline bool exact_execute_enemy_move(CombatState& s, int enemy_idx) noexcept {
     if (m.dmg > 0 && m.hits > 0) {
         do_attack(m.dmg, m.hits);
     }
-    if (e.alive && e.id == MonsterId::GREMLIN_MERC && s.player.hp > 0) {
+    if (e.alive && e.id == MonsterId::GREMLIN_MERC) {
         int16_t th = e.powers.get(PowerId::THIEVERY_POWER);
-        if (th > 0 && s.player_gold > 0) {
-            int32_t st = std::min<int32_t>(th, s.player_gold);
-            s.player_gold -= st;
-            e.stolen_stat = static_cast<int16_t>(std::min<int32_t>(30000, e.stolen_stat + st));
-            s.stolen_gold_lost = static_cast<uint16_t>(std::min<int32_t>(60000, static_cast<int32_t>(s.stolen_gold_lost) + st));
+        if (th > 0) {
+            for_each_alive_player_combat(s, [&]() {
+                if (s.player_gold > 0) {
+                    int32_t st = std::min<int32_t>(th, s.player_gold);
+                    s.player_gold -= st;
+                    e.stolen_stat = static_cast<int16_t>(std::min<int32_t>(30000, e.stolen_stat + st));
+                    s.stolen_gold_lost = static_cast<uint16_t>(std::min<int32_t>(60000, static_cast<int32_t>(s.stolen_gold_lost) + st));
+                }
+            });
         }
     }
     if (e.alive) {
         if (m.blk > 0) {
             int32_t b = m.blk + e.powers.get(PowerId::DEXTERITY_POWER);
+            if (s.num_players > 1) b *= static_cast<int32_t>(s.num_players); // Exact 2.0x in 2P!
             if (b > 0) e.block = static_cast<int16_t>(std::min<int32_t>(999, e.block + b));
         }
-        if (m.heal > 0) e.hp = static_cast<int16_t>(std::min<int32_t>(e.max_hp, e.hp + m.heal));
+        if (m.heal > 0) {
+            int32_t h_amt = m.heal;
+            if (s.num_players > 1 && (e.id == MonsterId::KNOWLEDGE_DEMON || e.id == MonsterId::WATERFALL_GIANT)) {
+                h_amt *= static_cast<int32_t>(s.num_players);
+            }
+            e.hp = static_cast<int16_t>(std::min<int32_t>(e.max_hp, static_cast<int32_t>(e.hp) + h_amt));
+        }
         // CeremonialBeast.cs:133-145: PLOW_MOVE (move_state==0) only grants +2 STR if PlowPower was NOT broken during attack!
         if (m.self_str != 0 && !(e.id == MonsterId::CEREMONIAL_BEAST && e.move_state == 0 && e.powers.get(PowerId::PLOW_POWER) <= 0)) {
             apply_power(e.powers, PowerId::STRENGTH_POWER, m.self_str);
         }
         if (m.self_dex != 0) apply_power(e.powers, PowerId::DEXTERITY_POWER, m.self_dex);
-        if (m.self_plating != 0) apply_power(e.powers, PowerId::PLATING_POWER, m.self_plating);
+        if (m.self_plating != 0) {
+            int16_t sp_amt = (s.num_players > 1 && e.powers.get(PowerId::PLATING_POWER) <= 0)
+                ? scale_enemy_power_mp(s, PowerId::PLATING_POWER, m.self_plating)
+                : m.self_plating;
+            apply_power(e.powers, PowerId::PLATING_POWER, sp_amt);
+        }
         if (m.self_thorns != 0) apply_power(e.powers, PowerId::THORNS_POWER, m.self_thorns); // signed! removes Thorns on Toadpole/SpinyToad!
-        if (m.self_artifact != 0) apply_power(e.powers, PowerId::ARTIFACT_POWER, m.self_artifact);
+        if (m.self_artifact != 0) {
+            int16_t sa_amt = (s.num_players > 1 && e.powers.get(PowerId::ARTIFACT_POWER) <= 0)
+                ? scale_enemy_power_mp(s, PowerId::ARTIFACT_POWER, m.self_artifact)
+                : m.self_artifact;
+            apply_power(e.powers, PowerId::ARTIFACT_POWER, sa_amt);
+        }
 
         auto apply_self_spec = [&](uint16_t sp_u16, int16_t amt) {
             if (sp_u16 == 0 || amt == 0) return;
             PowerId sp = static_cast<PowerId>(sp_u16);
+            int16_t scaled_amt = (s.num_players > 1 && e.powers.get(sp) <= 0)
+                ? scale_enemy_power_mp(s, sp, amt)
+                : amt;
             if (sp == PowerId::RITUAL_POWER) {
                 // RitualPower.cs:41-44: skip trigger on the same Enemy turn it was applied!
-                e.powers.add(sp, amt, /*set_skip_next_tick=*/true);
+                e.powers.add(sp, scaled_amt, /*set_skip_next_tick=*/true);
             } else if (sp == PowerId::PLOW_POWER || sp == PowerId::SANDPIT_POWER) {
-                if (e.powers.get(sp) <= 0) e.powers.set(sp, amt);
+                if (e.powers.get(sp) <= 0) e.powers.set(sp, scaled_amt);
             } else {
-                apply_power(e.powers, sp, amt);
+                apply_power(e.powers, sp, scaled_amt);
             }
-            if (sp == PowerId::VITAL_SPARK_POWER) afflict_all_piles(s, AFF_TAINTED, CT_SKILL);
-            if (sp == PowerId::GALVANIC_POWER) afflict_all_piles(s, AFF_GALVANIZED, CT_POWER);
+            if (sp == PowerId::VITAL_SPARK_POWER) {
+                for_each_alive_player_combat(s, [&]() { afflict_all_piles(s, AFF_TAINTED, CT_SKILL); });
+            }
+            if (sp == PowerId::GALVANIC_POWER) {
+                for_each_alive_player_combat(s, [&]() { afflict_all_piles(s, AFF_GALVANIZED, CT_POWER); });
+            }
         };
         apply_self_spec(m.special_self_power, m.special_self_amt);
         apply_self_spec(m.special_self_power2, m.special_self_amt2);
@@ -1270,22 +1504,41 @@ inline bool exact_execute_enemy_move(CombatState& s, int enemy_idx) noexcept {
         if (m.flags & (MF_ESCAPE | MF_SUICIDE)) {
             if (m.flags & MF_ESCAPE) {
                 e.flags2 |= EF2_ESCAPED;
-                if (e.powers.get(PowerId::SWIPE_POWER) > 0 && e.stolen_card.deck_slot != 0xFF) {
-                    s.stolen_card_escaped = 1;
+                if (e.powers.get(PowerId::SWIPE_POWER) > 0) {
+                    if (e.stolen_card.id != CardId::NONE && e.stolen_card.deck_slot != 0xFF) {
+                        if (s.num_players > 1) {
+                            const uint8_t saved = s.actor_slot;
+                            set_active_player(s, 0);
+                            s.stolen_card_escaped = 1;
+                            set_active_player(s, saved);
+                        } else {
+                            s.stolen_card_escaped = 1;
+                        }
+                    }
+                    if (s.num_players > 1 && e.stolen_card_p1.id != CardId::NONE && e.stolen_card_p1.deck_slot != 0xFF) {
+                        const uint8_t saved = s.actor_slot;
+                        set_active_player(s, 1);
+                        s.stolen_card_escaped = 1;
+                        set_active_player(s, saved);
+                    }
                 }
             }
             e.alive = 0;
             e.hp = 0;
             e.block = 0;
             e.powers.clear();
+            clear_enemy_2p_debuff_arrays(e);
             e.stolen_card = CardInstance{};
+            e.stolen_card_p1 = CardInstance{};
+            e.stolen_stat = 0;
+            e.stolen_stat_p1 = 0;
             if (m.flags & MF_SUICIDE) {
                 on_any_creature_died_melancholy(s);
             }
         }
     }
 
-    if (s.player.hp > 0) {
+    for_each_alive_player_combat(s, [&]() {
         if (e.id == MonsterId::QUEEN) {
             // Exact sts2.dll Queen.YoureMineMove: Frail(99) -> Weak(99) -> Vulnerable(99) (Artifact blocks Frail first!)
             if (m.p_frail > 0) apply_power(s.player.powers, PowerId::FRAIL_POWER, m.p_frail, true);
@@ -1364,6 +1617,6 @@ inline bool exact_execute_enemy_move(CombatState& s, int enemy_idx) noexcept {
                 s.player.discard.push_back(make_status_card(s, cid));
             }
         }
-    }
+    });
     return false;
 }

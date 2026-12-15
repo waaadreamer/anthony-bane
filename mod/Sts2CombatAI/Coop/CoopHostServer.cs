@@ -1,0 +1,435 @@
+using System;
+using System.IO;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+using Godot;
+
+namespace Sts2CombatAI.Coop;
+
+/// <summary>
+/// Host-side TCP server for 2-Player Co-op AI.
+/// Architecture (User Spec #4):
+///   - Host computes ALL centralized decisions for BOTH players via STSN-2P (`coop_live_server.py`).
+///   - Maintains a persistent TCP connection to the local STSN-2P inference server (auto-reconnecting).
+///   - Guest connects over TCP, sends lightweight ~100B `CoopGuestInfoMsg` UI/modal heartbeats,
+///     and receives `CoopActionCmdMsg` commands asynchronously (bounded timeout, never blocking Host AI).
+/// </summary>
+public sealed class CoopHostServer : IDisposable
+{
+    readonly CoopConfig _cfg;
+    readonly object _guestLock = new();
+    readonly SemaphoreSlim _writeSem = new(1, 1);
+    readonly SemaphoreSlim _inferSem = new(1, 1);
+    TcpListener? _listener;
+    TcpClient? _guestClient;
+    StreamWriter? _guestWriter;
+    TcpClient? _inferClient;
+    StreamReader? _inferReader;
+    StreamWriter? _inferWriter;
+    CancellationTokenSource? _cts;
+
+    long _stateSeq;
+    long _cmdSeq;
+    long _lastDispatchedSeq;
+    long _lastInferErrMs;
+    bool _sentWaitToGuest;
+    volatile bool _evalBusy;
+    volatile bool _disposed;
+
+    public CoopGuestInfoMsg? LatestGuestInfo { get; private set; }
+    public CoopActionCmdMsg? LatestDecision { get; private set; }
+    public bool GuestConnected { get { lock (_guestLock) { return _guestWriter != null; } } }
+
+    public CoopHostServer(CoopConfig cfg)
+    {
+        _cfg = cfg;
+    }
+
+    public void Start()
+    {
+        if (_cts != null || _disposed) return;
+        var cts = new CancellationTokenSource();
+        try
+        {
+            _listener = new TcpListener(IPAddress.Any, _cfg.Port);
+            _listener.Start();
+            _cts = cts;
+            _ = Task.Run(() => AcceptLoopAsync(cts.Token));
+            GD.Print($"[Sts2CombatAI.Coop] Host server listening on TCP port {_cfg.Port}");
+        }
+        catch (Exception ex)
+        {
+            cts.Dispose();
+            _listener = null;
+            GD.PrintErr($"[Sts2CombatAI.Coop] Failed to bind Host TCP port {_cfg.Port}: {ex.Message}");
+        }
+    }
+
+    async Task AcceptLoopAsync(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested && _listener != null)
+        {
+            try
+            {
+                var client = await _listener.AcceptTcpClientAsync(ct).ConfigureAwait(false);
+                client.NoDelay = true;
+                TcpClient? prevClient;
+                lock (_guestLock)
+                {
+                    prevClient = _guestClient;
+                    _guestClient = client;
+                    _guestWriter = null;
+                    _sentWaitToGuest = false;
+                }
+                if (prevClient != null)
+                {
+                    try { prevClient.Close(); } catch { }
+                }
+                GD.Print("[Sts2CombatAI.Coop] Guest connected to Host server.");
+                _ = Task.Run(() => HandleGuestAsync(client, ct), ct);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                GD.PrintErr($"[Sts2CombatAI.Coop] Accept error: {ex.Message}");
+                try { await Task.Delay(500, ct).ConfigureAwait(false); } catch { break; }
+            }
+        }
+    }
+
+    async Task HandleGuestAsync(TcpClient client, CancellationToken ct)
+    {
+        NetworkStream? stream = null;
+        StreamReader? reader = null;
+        StreamWriter? writer = null;
+        try
+        {
+            stream = client.GetStream();
+            reader = new StreamReader(stream, Encoding.UTF8);
+            writer = new StreamWriter(stream, new UTF8Encoding(false)) { AutoFlush = true };
+            // R2 L4 P1-6 FIX: Only publish _guestWriter if this client is still the active guest!
+            lock (_guestLock)
+            {
+                if (!ReferenceEquals(_guestClient, client)) return;
+                _guestWriter = writer;
+            }
+            while (!ct.IsCancellationRequested)
+            {
+                string? line = await reader.ReadLineAsync(ct).ConfigureAwait(false);
+                if (line == null) break;
+                if (string.IsNullOrWhiteSpace(line)) continue;
+                var msg = JsonSerializer.Deserialize<CoopGuestInfoMsg>(line, CoopJson.Options);
+                if (msg != null) LatestGuestInfo = msg;
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            GD.PrintErr($"[Sts2CombatAI.Coop] Guest stream closed: {ex.Message}");
+        }
+        finally
+        {
+            bool semHeld = false;
+            try
+            {
+                await _writeSem.WaitAsync().ConfigureAwait(false);
+                semHeld = true;
+                lock (_guestLock)
+                {
+                    if (writer != null && ReferenceEquals(_guestWriter, writer)) _guestWriter = null;
+                    if (ReferenceEquals(_guestClient, client)) _guestClient = null;
+                }
+            }
+            catch (ObjectDisposedException) { }
+            finally
+            {
+                if (semHeld) { try { _writeSem.Release(); } catch { } }
+            }
+            try { writer?.Dispose(); } catch { }
+            try { reader?.Dispose(); } catch { }
+            try { stream?.Dispose(); } catch { }
+            try { client.Close(); } catch { }
+        }
+    }
+
+    public void TickOnMainThread()
+    {
+        if (_evalBusy || _disposed) return;
+        long seq = Interlocked.Increment(ref _stateSeq);
+        if (!CoopStateExtractor.TryExtractSnapshot(seq, LatestGuestInfo, out var snap) ||
+            snap.LegalCandidates.Length == 0)
+        {
+            LatestDecision = null;
+            // R2 L4 P1-1 FIX: Clear stale combat command on Guest HUD during enemy turn / macro phases!
+            bool shouldNotifyWait = false;
+            lock (_guestLock)
+            {
+                if (_guestWriter != null && !_sentWaitToGuest)
+                {
+                    _sentWaitToGuest = true;
+                    shouldNotifyWait = true;
+                }
+            }
+            if (shouldNotifyWait)
+            {
+                var waitCmd = new CoopActionCmdMsg
+                {
+                    CommandId = Interlocked.Increment(ref _cmdSeq),
+                    StateSeq = seq,
+                    TargetSlot = -1,
+                    Phase = snap?.Phase ?? "wait",
+                    ActionKind = "wait",
+                    WinProb = 0.5f,
+                    DisplayLabel = "Waiting for player turn...",
+                };
+                _ = SendToGuestAsync(waitCmd);
+            }
+            return;
+        }
+
+        _evalBusy = true;
+        _ = Task.Run(() => QueryInferenceAndDispatchAsync(snap));
+    }
+
+    void CloseInferenceLocked()
+    {
+        try { _inferWriter?.Dispose(); } catch { }
+        try { _inferReader?.Dispose(); } catch { }
+        try { _inferClient?.Close(); } catch { }
+        _inferWriter = null;
+        _inferReader = null;
+        _inferClient = null;
+    }
+
+    async Task EnsureInferenceConnectedLocked(CancellationToken ct)
+    {
+        if (_inferClient != null && _inferClient.Connected && _inferWriter != null && _inferReader != null)
+            return;
+        CloseInferenceLocked();
+        var cli = new TcpClient { NoDelay = true };
+        try
+        {
+            await cli.ConnectAsync(_cfg.InferenceHost, _cfg.InferencePort, ct).ConfigureAwait(false);
+            if (_disposed)
+            {
+                cli.Close();
+                return;
+            }
+            var stream = cli.GetStream();
+            _inferClient = cli;
+            _inferReader = new StreamReader(stream, Encoding.UTF8);
+            _inferWriter = new StreamWriter(stream, new UTF8Encoding(false)) { AutoFlush = true };
+        }
+        catch
+        {
+            try { cli.Close(); } catch { }
+            throw;
+        }
+    }
+
+    async Task QueryInferenceAndDispatchAsync(CoopHostSnapshot snap)
+    {
+        CoopActionCmdMsg? cmdToSend = null;
+        bool semHeld = false;
+        try
+        {
+            var hostToken = _cts?.Token ?? CancellationToken.None;
+            await _inferSem.WaitAsync(hostToken).ConfigureAwait(false);
+            semHeld = true;
+            if (_disposed) return;
+
+            // R2 L4 P1-6 & R4 L4 P1-1/P2-1 FIX:
+            // Link timeoutCts with Host shutdown token, retry once on first stale-socket EOF,
+            // and fall through `finally` (no early `return;`!) so error commands ALWAYS reach Guest HUD!
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(hostToken);
+            timeoutCts.CancelAfter(TimeSpan.FromMilliseconds(1500));
+            string payload = JsonSerializer.Serialize(snap, CoopJson.Options);
+            string? respLine = null;
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                await EnsureInferenceConnectedLocked(timeoutCts.Token).ConfigureAwait(false);
+                if (_disposed || _inferWriter == null || _inferReader == null) return;
+                await _inferWriter.WriteLineAsync(payload.AsMemory(), timeoutCts.Token).ConfigureAwait(false);
+                respLine = await _inferReader.ReadLineAsync(timeoutCts.Token).ConfigureAwait(false);
+                if (!string.IsNullOrWhiteSpace(respLine)) break;
+                CloseInferenceLocked();
+            }
+
+            if (string.IsNullOrWhiteSpace(respLine))
+            {
+                if (!_disposed)
+                {
+                    var eofCmd = new CoopActionCmdMsg
+                    {
+                        CommandId = Interlocked.Increment(ref _cmdSeq),
+                        StateSeq = snap.StateSeq,
+                        TargetSlot = -1,
+                        Phase = snap.Phase,
+                        ActionKind = "error",
+                        WinProb = 0.5f,
+                        DisplayLabel = "AI server disconnected",
+                        StatusText = "Empty response from inference server",
+                    };
+                    LatestDecision = eofCmd;
+                    cmdToSend = eofCmd;
+                }
+            }
+            else
+            {
+                var cmd = JsonSerializer.Deserialize<CoopActionCmdMsg>(respLine, CoopJson.Options);
+                if (cmd != null)
+                {
+                    cmd.CommandId = Interlocked.Increment(ref _cmdSeq);
+                    cmd.StateSeq = snap.StateSeq;
+                    LatestDecision = cmd;
+
+                    if (cmd.ActionKind == "error")
+                    {
+                        LogInferErrorRateLimited($"Inference returned error: {cmd.StatusText}");
+                    }
+                    // R2 L4 P1-1: Forward BOTH normal decisions and errors to Guest (never leave Guest stale!).
+                    cmdToSend = cmd;
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            if (semHeld) CloseInferenceLocked();
+            if (!_disposed)
+            {
+                var errCmd = new CoopActionCmdMsg
+                {
+                    CommandId = Interlocked.Increment(ref _cmdSeq),
+                    StateSeq = snap.StateSeq,
+                    TargetSlot = -1,
+                    Phase = snap.Phase,
+                    ActionKind = "error",
+                    WinProb = 0.5f,
+                    DisplayLabel = "AI server timeout",
+                    StatusText = "Inference request timed out",
+                };
+                LatestDecision = errCmd;
+                cmdToSend = errCmd;
+            }
+        }
+        catch (Exception ex)
+        {
+            if (semHeld) CloseInferenceLocked();
+            LogInferErrorRateLimited($"Inference connection error ({_cfg.InferenceHost}:{_cfg.InferencePort}): {ex.Message}");
+            if (!_disposed)
+            {
+                var errCmd = new CoopActionCmdMsg
+                {
+                    CommandId = Interlocked.Increment(ref _cmdSeq),
+                    StateSeq = snap.StateSeq,
+                    TargetSlot = -1,
+                    Phase = snap.Phase,
+                    ActionKind = "error",
+                    WinProb = 0.5f,
+                    DisplayLabel = "AI server offline",
+                    StatusText = ex.Message,
+                };
+                LatestDecision = errCmd;
+                cmdToSend = errCmd;
+            }
+        }
+        finally
+        {
+            if (semHeld) { try { _inferSem.Release(); } catch { } }
+            _evalBusy = false;
+        }
+
+        // R2 L4 P1-2 FIX: Dispatch to Guest AFTER releasing _inferSem & _evalBusy so a stalled Guest NEVER freezes Host AI!
+        if (cmdToSend != null && !_disposed)
+        {
+            lock (_guestLock) { _sentWaitToGuest = false; }
+            _ = SendToGuestAsync(cmdToSend);
+        }
+    }
+
+    void LogInferErrorRateLimited(string msg)
+    {
+        long now = Environment.TickCount64;
+        if (now - _lastInferErrMs >= 5000)
+        {
+            _lastInferErrMs = now;
+            GD.PrintErr($"[Sts2CombatAI.Coop] {msg}");
+        }
+    }
+
+    async Task SendToGuestAsync(CoopActionCmdMsg cmd)
+    {
+        if (_disposed) return;
+        string line = JsonSerializer.Serialize(cmd, CoopJson.Options);
+        bool semHeld = false;
+        StreamWriter? w = null;
+        TcpClient? gc = null;
+        try
+        {
+            using var sendCts = CancellationTokenSource.CreateLinkedTokenSource(_cts?.Token ?? CancellationToken.None);
+            sendCts.CancelAfter(TimeSpan.FromMilliseconds(500));
+            await _writeSem.WaitAsync(sendCts.Token).ConfigureAwait(false);
+            semHeld = true;
+            // R3 L4 P2-1 FIX: Drop out-of-order commands so an older combat decision never overwrites a newer wait/decision!
+            if (cmd.StateSeq > 0 && cmd.StateSeq < _lastDispatchedSeq) return;
+            lock (_guestLock)
+            {
+                w = _guestWriter;
+                gc = _guestClient;
+            }
+            if (w == null) return;
+            if (cmd.StateSeq > _lastDispatchedSeq) _lastDispatchedSeq = cmd.StateSeq;
+            await w.WriteLineAsync(line.AsMemory(), sendCts.Token).ConfigureAwait(false);
+        }
+        catch
+        {
+            lock (_guestLock)
+            {
+                if (w != null && ReferenceEquals(_guestWriter, w)) _guestWriter = null;
+                if (gc != null && ReferenceEquals(_guestClient, gc)) _guestClient = null;
+            }
+            try { gc?.Close(); } catch { }
+        }
+        finally
+        {
+            if (semHeld) { try { _writeSem.Release(); } catch { } }
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        try { _cts?.Cancel(); } catch { }
+        try { _listener?.Stop(); } catch { }
+        TcpClient? gc;
+        lock (_guestLock)
+        {
+            gc = _guestClient;
+            _guestClient = null;
+            _guestWriter = null;
+        }
+        try { gc?.Close(); } catch { }
+        // R2 L4 P1-6: Serialize inference teardown under _inferSem so Dispose never races QueryInferenceAndDispatchAsync!
+        bool gotInfer = false;
+        try
+        {
+            gotInfer = _inferSem.Wait(200);
+            CloseInferenceLocked();
+        }
+        catch { }
+        finally
+        {
+            if (gotInfer) { try { _inferSem.Release(); } catch { } }
+        }
+        try { _cts?.Dispose(); } catch { }
+        _cts = null;
+    }
+}

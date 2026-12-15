@@ -618,18 +618,21 @@ inline void post_process_map(ActMapState& m) noexcept {
 
 } // namespace detail
 
-// Generate a complete, authentic STS2 v0.114.0 2D StandardActMap for the given biome & ascension!
+// Generate a complete, authentic STS2 v0.115.0 2D StandardActMap for the given biome, ascension & player mode!
+// Exact ActModel::GetNumberOfRooms(bool isMultiplayer): subtracts 1 room per Act in Multiplayer (14/14/13/12 vs 15/15/14/13).
 inline void generate_standard_act_map(
     ActMapState& m,
     ActBiome biome,
     uint8_t ascension,
-    Rng& map_rng) noexcept
+    Rng& map_rng,
+    bool is_multiplayer = false) noexcept
 {
     std::memset(&m, 0, sizeof(ActMapState));
     const ActMapSpec& spec = kActMapSpecs[static_cast<int>(biome)];
     m.biome = static_cast<uint8_t>(biome);
-    m.num_rooms = spec.base_rooms;
-    m.map_length = static_cast<uint8_t>(spec.base_rooms + 1);
+    const uint8_t rooms = static_cast<uint8_t>(std::max<int>(1, static_cast<int>(spec.base_rooms) - (is_multiplayer ? 1 : 0)));
+    m.num_rooms = rooms;
+    m.map_length = static_cast<uint8_t>(rooms + 1);
     m.has_second_boss = (biome == BIOME_GLORY && ascension >= 10) ? 1 : 0;
     m.cur_row = 0;
     m.cur_col = MAP_WIDTH / 2;
@@ -785,18 +788,19 @@ inline void generate_standard_act_map(
 }
 
 // Exact MegaCrit.Sts2.Core.Map.GoldenPathActMap (GoldenCompass Ancient relic):
-// Fixed 16-room single-lane path down column 3 straight to Boss (+ SecondBoss on Act 3 A10).
-inline void generate_golden_path_map(ActMapState& m, uint8_t biome, bool has_second_boss = false) noexcept {
+// Fixed 16-room (SP) / 15-room (MP: removes index 2 per GoldenPathActMap::.ctor) single-lane path down column 3.
+inline void generate_golden_path_map(ActMapState& m, uint8_t biome, bool has_second_boss = false, bool is_multiplayer = false) noexcept {
     static constexpr uint8_t kGoldenTypes[16] = {
         MPT_MONSTER, MPT_UNKNOWN, MPT_MONSTER, MPT_REST_SITE,
         MPT_MONSTER, MPT_REST_SITE, MPT_UNKNOWN, MPT_TREASURE,
         MPT_UNKNOWN, MPT_TREASURE, MPT_UNKNOWN, MPT_SHOP,
         MPT_ELITE, MPT_REST_SITE, MPT_ELITE, MPT_REST_SITE,
     };
+    const int n_rooms = is_multiplayer ? 15 : 16;
     std::memset(&m, 0, sizeof(ActMapState));
     m.biome = biome;
-    m.num_rooms = 16;
-    m.map_length = 17; // rows 1..16 = rooms, row 17 = Boss, row 18 = SecondBoss (< MAX_MAP_ROWS=19)
+    m.num_rooms = static_cast<uint8_t>(n_rooms);
+    m.map_length = static_cast<uint8_t>(n_rooms + 1); // SP: 17, MP: 16
     m.has_second_boss = has_second_boss ? 1 : 0;
     m.cur_row = 0;
     m.cur_col = MAP_WIDTH / 2;
@@ -806,12 +810,14 @@ inline void generate_golden_path_map(ActMapState& m, uint8_t biome, bool has_sec
     m.point_type[0][center] = MPT_ANCIENT;
     m.can_modify[0][center] = 0;
 
+    int out_r = 1;
     for (int i = 0; i < 16; ++i) {
-        const int r = i + 1;
-        m.exists[r][center] = 1;
-        m.point_type[r][center] = kGoldenTypes[i];
-        m.can_modify[r][center] = 0;
-        m.add_edge(r - 1, center, center);
+        if (is_multiplayer && i == 2) continue; // Exact GoldenPathActMap::.ctor: list.RemoveAt(2) when Players.Count > 1
+        m.exists[out_r][center] = 1;
+        m.point_type[out_r][center] = kGoldenTypes[i];
+        m.can_modify[out_r][center] = 0;
+        m.add_edge(out_r - 1, center, center);
+        out_r++;
     }
 
     const int b_row = m.boss_row();

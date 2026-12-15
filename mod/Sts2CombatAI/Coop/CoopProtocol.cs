@@ -1,0 +1,183 @@
+using System;
+using System.IO;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+namespace Sts2CombatAI.Coop;
+
+/// <summary>
+/// Configuration loaded from `coop_config.json` next to Sts2CombatAI.dll (all fields optional).
+/// Role: "auto" (detect from STS2 NetService host status), "host", or "guest".
+/// </summary>
+public sealed class CoopConfig
+{
+    public bool Enabled { get; set; } = true;
+    public string Role { get; set; } = "auto";
+    public string HostAddress { get; set; } = "127.0.0.1";
+    public int Port { get; set; } = 28765;
+    public string InferenceHost { get; set; } = "127.0.0.1";
+    public int InferencePort { get; set; } = 28766;
+    public int PollIntervalMs { get; set; } = 120;
+
+    public static CoopConfig Load(string modDir)
+    {
+        try
+        {
+            string path = Path.Combine(modDir, "coop_config.json");
+            if (File.Exists(path))
+            {
+                string txt = File.ReadAllText(path);
+                var cfg = JsonSerializer.Deserialize<CoopConfig>(txt, CoopJson.Options);
+                if (cfg != null) return cfg;
+            }
+        }
+        catch
+        {
+            // Fall back to default config cleanly.
+        }
+        return new CoopConfig();
+    }
+}
+
+public static class CoopJson
+{
+    public static readonly JsonSerializerOptions Options = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+        WriteIndented = false,
+    };
+}
+
+/// <summary>
+/// ~100B heartbeat / UI-state message sent from Guest MOD -> Host MOD Server.
+/// Because STS2 multiplayer runs deterministic lockstep, Host already holds ~99% of Guest's
+/// combat/deck/relic/potion/HP/gold state in memory; Guest only reports local UI focus &amp; modal prompts.
+/// </summary>
+public sealed class CoopGuestInfoMsg
+{
+    public string Type { get; set; } = "guest_info";
+    public ulong PlayerNetId { get; set; }
+    public long StateSeq { get; set; }
+    public string Phase { get; set; } = "unknown";
+    public string? ModalMethod { get; set; }
+    public string? ModalPromptKey { get; set; }
+    public bool ModalCancelable { get; set; }
+    public int[]? ModalCardIds { get; set; }
+    public bool ReadyForCommand { get; set; } = true;
+}
+
+/// <summary>
+/// Centralized decision emitted by Host MOD Server (computed by STSN-2P) and dispatched to Host or Guest.
+/// </summary>
+public sealed class CoopActionCmdMsg
+{
+    public string Type { get; set; } = "action_cmd";
+    public long CommandId { get; set; }
+    public long StateSeq { get; set; }
+    public int TargetSlot { get; set; }            // 0 = Host (P0), 1 = Guest (P1)
+    public string Phase { get; set; } = "combat";
+    public int JointActionId { get; set; }         // slot * 512 + local_action_id
+    public int LocalActionId { get; set; }
+    public string ActionKind { get; set; } = "wait";
+    public int HandIndex { get; set; } = -1;
+    public int TargetIndex { get; set; } = -1;     // -1=none, 0..5=enemy, 100+slot=ally
+    public int OptionIndex { get; set; } = -1;
+    public float WinProb { get; set; }
+    public float ActionProb { get; set; }
+    public string DisplayLabel { get; set; } = "";
+    public string? StatusText { get; set; }
+}
+
+/// <summary>
+/// Complete 2P lockstep snapshot extracted on Host and sent to local STSN-2P inference server.
+/// </summary>
+public sealed class CoopHostSnapshot
+{
+    public string Type { get; set; } = "eval_request";
+    public long StateSeq { get; set; }
+    public int Ascension { get; set; }
+    public int Act { get; set; }
+    public int Floor { get; set; }
+    public string Phase { get; set; } = "unknown";
+    public int Turn { get; set; }
+    public int RoomType { get; set; }              // 0=Monster, 1=Elite, 2=Boss
+    public int Biome { get; set; }                 // 0..3
+    public int[] ActBossIdx { get; set; } = new[] { 0, 0 };
+    public CoopPlayerSnap[] Players { get; set; } = Array.Empty<CoopPlayerSnap>();
+    public CoopEnemySnap[] Enemies { get; set; } = Array.Empty<CoopEnemySnap>();
+    public CoopLegalCandidateSnap[] LegalCandidates { get; set; } = Array.Empty<CoopLegalCandidateSnap>();
+    public CoopGuestInfoMsg? GuestUi { get; set; }
+}
+
+public sealed class CoopPlayerSnap
+{
+    public int Slot { get; set; }
+    public ulong NetId { get; set; }
+    public int CharId { get; set; }
+    public int Hp { get; set; }
+    public int MaxHp { get; set; }
+    public int Block { get; set; }
+    public int Gold { get; set; }
+    public int Energy { get; set; }
+    public int MaxEnergy { get; set; }
+    public int Stars { get; set; }
+    public bool OstyAlive { get; set; }
+    public int OstyHp { get; set; }
+    public int OstyMaxHp { get; set; }
+    public int ArrowSlotsTotal { get; set; }
+    public int ArrowSlotsAvail { get; set; }
+    public int OrbSlotCount { get; set; }
+    public int[] OrbTypes { get; set; } = Array.Empty<int>();
+    public int[] OrbCharges { get; set; } = Array.Empty<int>();
+    public bool IsDowned { get; set; }
+    public bool ReadyToEndTurn { get; set; }
+    public int[] HandCardIds { get; set; } = Array.Empty<int>();
+    public bool[] HandUpgraded { get; set; } = Array.Empty<bool>();
+    public int[] HandCosts { get; set; } = Array.Empty<int>();
+    public int[] HandStarCosts { get; set; } = Array.Empty<int>();
+    public int[] HandTargetTypes { get; set; } = Array.Empty<int>();
+    public bool[] HandPlayable { get; set; } = Array.Empty<bool>();
+    public int[] DrawCardIds { get; set; } = Array.Empty<int>();
+    public bool[] DrawUpgraded { get; set; } = Array.Empty<bool>();
+    public int[] DiscardCardIds { get; set; } = Array.Empty<int>();
+    public bool[] DiscardUpgraded { get; set; } = Array.Empty<bool>();
+    public int[] ExhaustCardIds { get; set; } = Array.Empty<int>();
+    public bool[] ExhaustUpgraded { get; set; } = Array.Empty<bool>();
+    public int[] DeckCardIds { get; set; } = Array.Empty<int>();
+    public bool[] DeckUpgraded { get; set; } = Array.Empty<bool>();
+    public int[] RelicIds { get; set; } = Array.Empty<int>();
+    public int[] PotionIds { get; set; } = Array.Empty<int>();
+    public int[] PowerIds { get; set; } = Array.Empty<int>();
+    public int[] PowerAmounts { get; set; } = Array.Empty<int>();
+}
+
+public sealed class CoopEnemySnap
+{
+    public int Slot { get; set; }
+    public int MonsterId { get; set; }
+    public int Hp { get; set; }
+    public int MaxHp { get; set; }
+    public int Block { get; set; }
+    public bool Alive { get; set; }
+    public int IntentType { get; set; }
+    public int IntentDamage { get; set; }
+    public int IntentHits { get; set; }
+    public int[] PowerIds { get; set; } = Array.Empty<int>();
+    public int[] PowerAmounts { get; set; } = Array.Empty<int>();
+}
+
+public sealed class CoopLegalCandidateSnap
+{
+    public int Slot { get; set; }                  // 0=P0, 1=P1, 2=Shared
+    public int JointActionId { get; set; }
+    public int LocalActionId { get; set; }
+    public string ActionKind { get; set; } = "";
+    public int HandIndex { get; set; } = -1;
+    public int TargetIndex { get; set; } = -1;
+    public int OptionIndex { get; set; } = -1;
+    public int CardId { get; set; }
+    public int EnergyCost { get; set; }
+    public int StarCost { get; set; }
+    public string Label { get; set; } = "";
+}

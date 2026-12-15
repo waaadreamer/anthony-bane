@@ -583,16 +583,20 @@ public sealed class AdvisorOverlay
         bool f9 = Input.IsKeyPressed(Key.F9);
         bool f10 = Input.IsKeyPressed(Key.F10);
 
-        if (f4 && !_prevF4)
-            OnCycleAutoMode();
-        if (f5 && !_prevF5)
-            OnAutoSingleStep();
-        if (f6 && !_prevF6)
-            OnSelectAutoMode(_autoPlayer.Mode == AutoPlayMode.CombatAuto ? AutoPlayMode.Idle : AutoPlayMode.CombatAuto);
-        if (esc && !_prevEsc && _autoPlayer.Mode != AutoPlayMode.Idle)
+        bool is2P = Coop.CoopCoordinator.IsActive2P;
+        if (!is2P)
         {
-            _autoPlayer.Stop(E2Ev3Loc.T("已按 Esc 切回不接管", "Auto-play OFF (Esc)"));
-            RefreshButtonLabels();
+            if (f4 && !_prevF4)
+                OnCycleAutoMode();
+            if (f5 && !_prevF5)
+                OnAutoSingleStep();
+            if (f6 && !_prevF6)
+                OnSelectAutoMode(_autoPlayer.Mode == AutoPlayMode.CombatAuto ? AutoPlayMode.Idle : AutoPlayMode.CombatAuto);
+            if (esc && !_prevEsc && _autoPlayer.Mode != AutoPlayMode.Idle)
+            {
+                _autoPlayer.Stop(E2Ev3Loc.T("已按 Esc 切回不接管", "Auto-play OFF (Esc)"));
+                RefreshButtonLabels();
+            }
         }
 
         if (f7 && !_prevF7)
@@ -874,6 +878,50 @@ public sealed class AdvisorOverlay
         }
 
         PollHotkeys();
+        if (Coop.CoopCoordinator.IsActive2P)
+        {
+            if (_autoPlayer.Mode != AutoPlayMode.Idle)
+            {
+                _autoPlayer.Stop("");
+                RefreshButtonLabels();
+            }
+            Coop.CoopCoordinator.Tick();
+            if (!_visible)
+            {
+                if (_panel != null && GodotObject.IsInstanceValid(_panel)) _panel.Visible = false;
+                _winChart.HideTooltip();
+                _highlighter.Clear();
+                return;
+            }
+            EnsureDefaultRightPosition();
+            HideAllRows();
+            _highlighter.Clear();
+            if (_winChart.RootControl != null && GodotObject.IsInstanceValid(_winChart.RootControl))
+                _winChart.RootControl.Visible = false;
+            if (_autoBar != null && GodotObject.IsInstanceValid(_autoBar))
+                _autoBar.Visible = false;
+            if (_autoStatusLbl != null && GodotObject.IsInstanceValid(_autoStatusLbl))
+                _autoStatusLbl.Visible = false;
+            if (_hlBtn != null && GodotObject.IsInstanceValid(_hlBtn)) _hlBtn.Visible = false;
+            if (_mctsBtn != null && GodotObject.IsInstanceValid(_mctsBtn)) _mctsBtn.Visible = false;
+            if (_expandBtn != null && GodotObject.IsInstanceValid(_expandBtn)) _expandBtn.Visible = false;
+            if (_titleLbl != null && GodotObject.IsInstanceValid(_titleLbl))
+                _titleLbl.Text = E2Ev3Loc.T("双人协同 AI (STSN-2P)", "2P Co-op AI (STSN-2P)");
+            string coopSummary = Coop.CoopCoordinator.GetStatusSummary();
+            if (_statusLbl != null && GodotObject.IsInstanceValid(_statusLbl))
+            {
+                _statusLbl.Visible = true;
+                if (!string.IsNullOrEmpty(coopSummary)) _statusLbl.Text = coopSummary;
+            }
+            if (_panel != null && GodotObject.IsInstanceValid(_panel))
+                _panel.Visible = true;
+            return; // A4 P0-2: Clean 2P Co-op HUD respecting F8 visibility, positioning, and hiding 1P widgets!
+        }
+        else if (Coop.CoopCoordinator.HasRunningSession)
+        {
+            // A4 P1-1: Tear down HostServer / GuestClient immediately upon leaving a 2P run!
+            Coop.CoopCoordinator.Shutdown();
+        }
 
         ulong nowMs = Time.GetTicksMsec();
         double dt = _lastFrameMs == 0 ? 0.016 : Math.Clamp((nowMs - _lastFrameMs) / 1000.0, 0.0, 0.25);
@@ -939,10 +987,23 @@ public sealed class AdvisorOverlay
 
         try
         {
+            // Restore 1P header buttons if returning from a 2P run
+            if (_hlBtn != null && GodotObject.IsInstanceValid(_hlBtn)) _hlBtn.Visible = true;
+            if (_mctsBtn != null && GodotObject.IsInstanceValid(_mctsBtn)) _mctsBtn.Visible = true;
+            if (_expandBtn != null && GodotObject.IsInstanceValid(_expandBtn)) _expandBtn.Visible = true;
             RefreshButtonLabels();
 
             if (!E2Ev3ModAdvisor.IsReady)
             {
+                // R2 L4 P2-1: Thin 2P Guest intentionally skips local 1P weights; stay hidden outside 2P runs!
+                if (Coop.CoopCoordinator.ConfiguredRole == "guest")
+                {
+                    _panel.Visible = false;
+                    _winChart.HideTooltip();
+                    _highlighter.Clear();
+                    return;
+                }
+                EnsureDefaultRightPosition();
                 _panel.Visible = true;
                 _winChart.RootControl.Visible = false;
                 _winChart.HideTooltip();

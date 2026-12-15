@@ -1,5 +1,6 @@
 #pragma once
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <type_traits>
@@ -16,7 +17,7 @@ constexpr int MAX_RELICS        = 16;
 constexpr int MAX_POTIONS       = 10;
 constexpr int MAX_COMBAT_ACTIONS = 112; // 0=EndTurn, 1..60=Play, 61..78=Pot0..2, 79..99=Choice, 100..111=Pot3..4 (Pot5..9 via ACT_EXT_COMBAT_POT_START)
 constexpr int MAX_CHOICE_CANDS  = 48;
-constexpr int NUM_CHOICE_MODES  = 35;   // ChoiceMode 0..34
+constexpr int NUM_CHOICE_MODES  = 36;   // ChoiceMode 0..35 (incl. CHOICE_TUTOR)
 constexpr int MAX_NIGHTMARE_SLOTS = 8;
 constexpr int MAX_SHOWOFF_SLOTS   = 4;
 constexpr int MAX_ORBS            = 10;
@@ -265,11 +266,14 @@ enum CardType : uint8_t {
 };
 
 enum TargetType : uint8_t {
-    TT_NONE      = 0,
-    TT_SELF      = 1,
-    TT_ANY_ENEMY = 2,
-    TT_ALL_ENEMY = 3,
-    TT_RANDOM    = 4,
+    TT_NONE       = 0,
+    TT_SELF       = 1,
+    TT_ANY_ENEMY  = 2,
+    TT_ALL_ENEMY  = 3,
+    TT_RANDOM     = 4,
+    TT_ANY_PLAYER = 5,
+    TT_ANY_ALLY   = 6,
+    TT_ALL_ALLIES = 7,
 };
 
 enum IntentType : uint8_t {
@@ -321,6 +325,7 @@ enum ChoiceMode : uint8_t {
     CHOICE_FOREGONE_CONCLUSION = 32, // ForegoneConclusionPower: BeforeHandDraw pick Amount draw cards -> hand
     CHOICE_SCAVENGE            = 33, // Scavenge: pick 1 hand card -> exhaust, then gain EnergyNextTurnPower(2/3)
     CHOICE_HOLOGRAM            = 34, // Hologram: pick 1 discard card -> hand
+    CHOICE_TUTOR               = 35, // Tutor (2P): target ally picks 1 card from their draw pile -> hand
 };
 
 inline bool is_hand_choice_mode(uint8_t mode) noexcept {
@@ -560,11 +565,26 @@ struct EnemyState {
     int16_t   stolen_stat = 0;      // TheLost PossessStrength / TheForgotten PossessSpeed
     uint8_t   intent_hits = 0;
     uint8_t   move_log_len = 0;
-    uint8_t   impaled_arrows = 0;   // Fool ImpaledPower: count of owner's arrows currently impaled (FIFO)
-    uint8_t   impaled_hit_ctr = 0;  // Fool ImpaledPower: hits remaining before next arrow dislodges (3 -> 2 -> 1 -> 0)
+    uint8_t   impaled_arrows = 0;   // Fool ImpaledPower: total arrows currently impaled (FIFO)
+    uint8_t   impaled_hit_ctr = 0;  // Fool ImpaledPower: hits remaining before next arrow dislodges (1P / obs)
+    uint8_t   impaled_arrows_by_slot[2] = {}; // Per-slot impaled arrow counts in 2P (supports Fool+Fool mirror!)
+    uint8_t   impaled_hit_ctr_by_slot[2] = {}; // Per-applier ImpaledPower hit counters in 2P (R4 P1-3)
+    uint16_t  impaled_fifo_bits = 0; // Bit k = owner slot (0/1) of k-th impaled arrow in FIFO order (up to 16)
     uint8_t   atk_hits_taken_turn = 0; // Powered player attack hits received this turn (Regent BeatIntoShape)
+    uint8_t   atk_hits_taken_by_slot[2] = {}; // Per-slot non-Osty powered attack hits this turn (2P GangUp)
+    uint8_t   osty_atk_hits_turn = 0;  // Osty powered attack hits this turn (counts as non-owner ally hit for GangUp, R4 P2-3)
+    int16_t   strangle_by_slot[2] = {}; // Per-applier StranglePower stacks in 2P (R4 P1-2)
+    int16_t   oblivion_by_slot[2] = {}; // Per-applier OblivionPower stacks in 2P (R4 P1-2)
+    int16_t   sic_em_by_slot[2] = {};   // Per-applier SicEmPower stacks in 2P (R4 P1-3)
+    int16_t   sandpit_by_slot[2] = {};  // Per-target SandpitPower stacks in 2P (R4 P1-4)
+    uint16_t  knockdown_flanking_mult[2] = {}; // 0 or 1 => 1x; >1 => product of max(1, kd) * max(1, fl) benefiting slot 0/1
+    uint8_t   knockdown_by_slot[2] = {}; // Exact Counter stacks of KnockdownPower benefiting slot 0/1 (additive per power!)
+    uint8_t   flanking_by_slot[2] = {};  // Exact Counter stacks of FlankingPower benefiting slot 0/1 (additive per power!)
+    uint8_t   tag_team_extra[2] = {};  // Stacked TagTeam extra play counts benefiting logical slot 0/1
     uint8_t   move_log[16] = {};
-    CardInstance stolen_card = {};  // ThievingHopper SwipePower stolen card (returned on death, lost on escape)
+    CardInstance stolen_card = {};     // ThievingHopper SwipePower stolen card (slot 0 in 2P)
+    CardInstance stolen_card_p1 = {};  // ThievingHopper SwipePower stolen card for logical slot 1 in 2P
+    int16_t   stolen_stat_p1 = 0;      // TheLost/TheForgotten stolen stat for logical slot 1 in 2P
     PowerMap  powers;
     Rng       ai_rng;
 };
@@ -770,6 +790,7 @@ enum RelicRuntimeFlags : uint16_t {
 };
 
 struct PlayerState {
+    PlayerState() noexcept {}
     int16_t  hp = 80;
     int16_t  max_hp = 80;
     int16_t  block = 0;
@@ -905,6 +926,34 @@ struct PlayerState {
     uint8_t  potions_used_combat = 0;   // Count of potions consumed in combat (manual + Fairy auto-trigger)
     uint8_t  seal_gold_charges = 0;     // SealOfGold remaining 3-gold turns available (0 = unlimited/untracked legacy)
     float    potion_costs[MAX_POTIONS] = {}; // Dynamic per-slot opportunity cost in combat reward units [0.0, 1.5]
+    // 2P Co-op per-player combat fields (swapped seamlessly with PlayerState!)
+    uint8_t  is_downed = 0;               // 1 if dead/downed in 2P while partner still fights
+    uint8_t  ready_to_end_turn = 0;       // 1 if already marked ReadyToEndTurn this round
+    uint8_t  cacophony_cnt = 0;           // Active instanced CacophonyPower count (0..4)
+    uint8_t  cacophony_rem[4] = {};       // Remaining draws before next trigger (starts at 33)
+    uint8_t  cacophony_dmg[4] = {};       // Trigger damage per instance (66 or 99)
+    uint8_t  mp_guard_flags = 0;          // bit0=BeaconOfHope recursing, bit1=Soulbound recursing
+    int16_t  coop_start_hp = 80;
+    int16_t  coop_hp_lost_raw = 0;
+    int32_t  coop_gold = 0;
+    uint8_t  coop_stolen_deck_slot = 0xFF;
+    uint8_t  coop_stolen_card_escaped = 0;
+    uint16_t coop_stolen_gold_lost = 0;
+    uint8_t  coop_seal_gold_spent = 0;
+    uint16_t coop_debt_gold_lost = 0;
+    uint16_t coop_hand_of_greed_gold = 0;
+    // 2P turn-start Phase-A snapshot of DRAW_CARDS_NEXT_TURN_POWER (prevents P0 Plot from being consumed by P1 in same round)
+    int16_t  pending_draw_next_turn_snap = 0;
+    // Persistent cross-combat card scaling (Goopy/ShowOff/TheScythe/GeneticAlgorithm) preserved when downed in 2P
+    struct DownedPersistEntry {
+        CardId  id = CardId::NONE;
+        uint8_t deck_slot = 0xFF;
+        uint8_t enchant_id = 0;
+        int8_t  enchant_amt = 0;
+        int16_t misc = 0;
+    };
+    uint8_t  downed_persist_cnt = 0;
+    DownedPersistEntry downed_persist[16] = {};
     CardPile<MAX_HAND> hand;
     CardPile<MAX_PILE> draw;
     CardPile<MAX_PILE> discard;
@@ -961,6 +1010,7 @@ struct ChoiceState {
 };
 
 struct CombatState {
+    CombatState() noexcept {}
     PlayerState player;
     EnemyState  enemies[MAX_ENEMIES];
     uint8_t     num_enemies = 0;
@@ -1001,6 +1051,7 @@ struct CombatState {
     Rng         card_select_rng;
     uint8_t     eidolon_rem_cnt = 0;   // Remaining snapshotted Ethereal cards across active Eidolon frames (LIFO stack)
     uint8_t     eidolon_fin_cnt = 0;   // Active nested Eidolon deferred-finish stack depth (0..4)
+    uint8_t     eidolon_owner_slot = 0;// Logical player slot owning active Eidolon/Decisions deferred-finish stack in 2P (R4 P0-2)
     uint8_t     combat_death_seq = 0;  // Increments on any creature death (lets Melancholy in Play pile self-discount)
     uint8_t     end_turn_flags = 0;    // bit0=in_end_turn (re-entrancy guard), bit1=pending_end_turn (VoidForm deferred EndTurn)
     uint16_t    eidolon_rem_keys[MAX_PILE] = {};
@@ -1035,9 +1086,94 @@ struct CombatState {
         CardInstance card{};
     } eidolon_fin_stack[4];
     ChoiceState choice;
+    // 2P Co-op multiplayer fields (num_players == 1 keeps 100% legacy 1P behavior!)
+    uint8_t     num_players = 1;
+    uint8_t     actor_slot = 0;        // Logical player slot (0 or 1) currently loaded in `player`
+    uint8_t     choice_actor_slot = 0; // Logical player slot owning active `choice`
+    uint8_t     pending_turn_start_p1 = 0; // 1 if logical P1 turn start is queued after P0 turn-start choice
+    uint8_t     active_turn_mask = 3;  // Bitmask of players participating in current round / extra turn (P0-3)
+    uint32_t    turn_epoch = 0;        // Monotonic turn/extra-turn epoch for 2P re-entrancy guards (R3 P0-2)
+    uint8_t     imitation_q_cnt = 0;
+    uint8_t     imitation_q_owner[4] = {};
+    CardInstance imitation_q_cards[4] = {};
+    uint16_t    total_cards_exhausted_combat = 0; // All players' exhausted cards this combat (Midnight)
+    uint16_t    slow_cards_played_since_enemy = 0; // Total cards played by all players since Enemy turn start (2P SlowPower, R7 P1-3)
+    PlayerState ally;                  // Holds logical player `actor_slot ^ 1` when num_players == 2
 };
 
 static_assert(std::is_trivially_copyable_v<CombatState>, "CombatState MUST be trivially copyable POD for memcpy Clone!");
+
+// Ultra-fast active-element swap of PlayerState (swaps scalar header + only live cards in hand/draw/discard/exhaust!)
+inline void swap_player_states(PlayerState& a, PlayerState& b) noexcept {
+    constexpr size_t kHeaderBytes = offsetof(PlayerState, hand);
+    uint8_t hdr_tmp[kHeaderBytes];
+    std::memcpy(hdr_tmp, &a, kHeaderBytes);
+    std::memcpy(&a, &b, kHeaderBytes);
+    std::memcpy(&b, hdr_tmp, kHeaderBytes);
+
+    auto swap_pile = [](auto& pa, auto& pb) noexcept {
+        const uint8_t na = pa.count;
+        const uint8_t nb = pb.count;
+        const int nmax = static_cast<int>(na > nb ? na : nb);
+        for (int i = 0; i < nmax; ++i) {
+            CardInstance tmp = pa.cards[i];
+            pa.cards[i] = pb.cards[i];
+            pb.cards[i] = tmp;
+        }
+        pa.count = nb;
+        pb.count = na;
+    };
+    swap_pile(a.hand, b.hand);
+    swap_pile(a.draw, b.draw);
+    swap_pile(a.discard, b.discard);
+    swap_pile(a.exhaust, b.exhaust);
+}
+
+inline void sync_combat_actor_scalars_out(CombatState& s) noexcept {
+    if (s.num_players <= 1) return;
+    s.player.coop_start_hp = s.start_hp;
+    s.player.coop_hp_lost_raw = s.hp_lost_raw;
+    s.player.coop_gold = s.player_gold;
+    s.player.coop_stolen_deck_slot = s.stolen_deck_slot;
+    s.player.coop_stolen_card_escaped = s.stolen_card_escaped;
+    s.player.coop_stolen_gold_lost = s.stolen_gold_lost;
+    s.player.coop_seal_gold_spent = s.seal_gold_spent;
+    s.player.coop_debt_gold_lost = s.debt_gold_lost;
+    s.player.coop_hand_of_greed_gold = s.hand_of_greed_gold;
+}
+
+inline void sync_combat_actor_scalars_in(CombatState& s) noexcept {
+    if (s.num_players <= 1) return;
+    s.start_hp = s.player.coop_start_hp;
+    s.hp_lost_raw = s.player.coop_hp_lost_raw;
+    s.player_gold = s.player.coop_gold;
+    s.stolen_deck_slot = s.player.coop_stolen_deck_slot;
+    s.stolen_card_escaped = s.player.coop_stolen_card_escaped;
+    s.stolen_gold_lost = s.player.coop_stolen_gold_lost;
+    s.seal_gold_spent = s.player.coop_seal_gold_spent;
+    s.debt_gold_lost = s.player.coop_debt_gold_lost;
+    s.hand_of_greed_gold = s.player.coop_hand_of_greed_gold;
+}
+
+inline void set_active_player(CombatState& s, uint8_t target_slot) noexcept {
+    if (s.num_players <= 1) return;
+    target_slot &= 1u;
+    if (s.actor_slot == target_slot) return;
+    sync_combat_actor_scalars_out(s);
+    swap_player_states(s.player, s.ally);
+    s.actor_slot = target_slot;
+    sync_combat_actor_scalars_in(s);
+}
+
+inline const PlayerState& get_logical_player(const CombatState& s, uint8_t slot) noexcept {
+    if (s.num_players <= 1 || (slot & 1u) == s.actor_slot) return s.player;
+    return s.ally;
+}
+
+inline PlayerState& get_logical_player(CombatState& s, uint8_t slot) noexcept {
+    if (s.num_players <= 1 || (slot & 1u) == s.actor_slot) return s.player;
+    return s.ally;
+}
 
 inline bool card_instance_canonical_less(const CardInstance& a, const CardInstance& b) noexcept {
     if (a.id != b.id) return static_cast<uint16_t>(a.id) < static_cast<uint16_t>(b.id);
@@ -1069,45 +1205,58 @@ inline void clone_determinized(const CombatState& src, CombatState& dst, uint64_
     for (int e = 0; e < MAX_ENEMIES; ++e) {
         dst.enemies[e].ai_rng.seed(new_seed ^ (0x517CC1B727220A95ULL + static_cast<uint64_t>(e) * 0x9E3779B97F4A7C15ULL));
     }
-    auto& draw = dst.player.draw;
-    const int n = static_cast<int>(draw.count);
-    if (n > 1) {
-        if (dst.choice.mode == CHOICE_DROPLET_PRECOG || dst.choice.mode == CHOICE_LOCKED_IN ||
-            dst.choice.mode == CHOICE_CLEANSE || dst.choice.mode == CHOICE_SEANCE ||
-            dst.choice.mode == CHOICE_CHARGE || dst.choice.mode == CHOICE_FOREGONE_CONCLUSION) {
-            uint8_t order[MAX_PILE];
-            uint8_t inv_perm[MAX_PILE];
-            for (int i = 0; i < n; ++i) order[i] = static_cast<uint8_t>(i);
-            std::sort(order, order + n, [&](uint8_t a, uint8_t b) {
-                return card_instance_canonical_less(draw.cards[a], draw.cards[b]);
-            });
-            dst.shuffle_rng.unstable_shuffle(order, n);
-            CardInstance tmp[MAX_PILE];
-            for (int i = 0; i < n; ++i) {
-                tmp[i] = draw.cards[order[i]];
-                inv_perm[order[i]] = static_cast<uint8_t>(i);
-            }
-            std::memcpy(draw.cards, tmp, static_cast<size_t>(n) * sizeof(CardInstance));
-            for (int k = 0; k < dst.choice.num_candidates && k < MAX_CHOICE_CANDS; ++k) {
-                uint8_t old_idx = dst.choice.candidates[k];
-                if (old_idx < n) {
-                    dst.choice.candidates[k] = inv_perm[old_idx];
+    auto determinize_pile_for_choice = [&](CardPile<MAX_PILE>& pile, bool remap_cands, bool kichant_mode) {
+        const int pn = static_cast<int>(pile.count);
+        if (pn > 1) {
+            if (remap_cands) {
+                uint8_t order[MAX_PILE];
+                uint8_t inv_perm[MAX_PILE];
+                for (int i = 0; i < pn; ++i) order[i] = static_cast<uint8_t>(i);
+                std::sort(order, order + pn, [&](uint8_t a, uint8_t b) {
+                    return card_instance_canonical_less(pile.cards[a], pile.cards[b]);
+                });
+                dst.shuffle_rng.unstable_shuffle(order, pn);
+                CardInstance tmp[MAX_PILE];
+                for (int i = 0; i < pn; ++i) {
+                    tmp[i] = pile.cards[order[i]];
+                    inv_perm[order[i]] = static_cast<uint8_t>(i);
                 }
+                std::memcpy(pile.cards, tmp, static_cast<size_t>(pn) * sizeof(CardInstance));
+                for (int k = 0; k < dst.choice.num_candidates && k < MAX_CHOICE_CANDS; ++k) {
+                    uint8_t old_idx = dst.choice.candidates[k];
+                    if (old_idx < pn) dst.choice.candidates[k] = inv_perm[old_idx];
+                }
+            } else if (kichant_mode) {
+                const int k = std::min<int>(pn, static_cast<int>(dst.choice.pending_draw));
+                if (pn - k > 1) {
+                    std::sort(pile.cards + k, pile.cards + pn, card_instance_canonical_less);
+                    dst.shuffle_rng.unstable_shuffle(pile.cards + k, pn - k);
+                }
+            } else {
+                std::sort(pile.cards, pile.cards + pn, card_instance_canonical_less);
+                dst.shuffle_rng.unstable_shuffle(pile.cards, pn);
             }
-        } else if (dst.choice.mode == CHOICE_KICHANT) {
-            // Top `k` draw cards are publicly revealed by KiChant; only sort & shuffle hidden cards [k..n-1]!
-            const int k = std::min<int>(n, static_cast<int>(dst.choice.pending_draw));
-            if (n - k > 1) {
-                std::sort(draw.cards + k, draw.cards + n, card_instance_canonical_less);
-                dst.shuffle_rng.unstable_shuffle(draw.cards + k, n - k);
-            }
-        } else {
-            std::sort(draw.cards, draw.cards + n, card_instance_canonical_less);
-            dst.shuffle_rng.unstable_shuffle(draw.cards, n);
         }
-    }
-    if (n < MAX_PILE) {
-        std::memset(draw.cards + n, 0, static_cast<size_t>(MAX_PILE - n) * sizeof(CardInstance));
+        if (pn < MAX_PILE) {
+            std::memset(pile.cards + pn, 0, static_cast<size_t>(MAX_PILE - pn) * sizeof(CardInstance));
+        }
+    };
+    const bool is_draw_choice =
+        (dst.choice.mode == CHOICE_DROPLET_PRECOG || dst.choice.mode == CHOICE_LOCKED_IN ||
+         dst.choice.mode == CHOICE_CLEANSE || dst.choice.mode == CHOICE_SEANCE ||
+         dst.choice.mode == CHOICE_CHARGE || dst.choice.mode == CHOICE_FOREGONE_CONCLUSION);
+    const bool is_tutor_choice = (dst.choice.mode == CHOICE_TUTOR);
+    const uint8_t choice_owner_slot = (dst.num_players > 1) ? (dst.choice_actor_slot & 1u) : dst.actor_slot;
+    const bool player_owns_choice = (dst.num_players <= 1) || (dst.actor_slot == choice_owner_slot);
+    determinize_pile_for_choice(
+        dst.player.draw,
+        (is_draw_choice || is_tutor_choice) && player_owns_choice,
+        (dst.choice.mode == CHOICE_KICHANT) && player_owns_choice);
+    if (dst.num_players > 1) {
+        determinize_pile_for_choice(
+            dst.ally.draw,
+            (is_draw_choice || is_tutor_choice) && !player_owns_choice,
+            (dst.choice.mode == CHOICE_KICHANT) && !player_owns_choice);
     }
 }
 

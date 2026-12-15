@@ -27,9 +27,13 @@ PYTHON ?= python3
 
 all: libs
 
-libs: build/libsts2_env.so build/libsts2_search.so build/libsts2_infer.so build/libsts2_mcts_live.so
+libs: build/libsts2_env.so build/libsts2_coop_env.so build/libsts2_search.so build/libsts2_infer.so build/libsts2_mcts_live.so
 
 build/libsts2_env.so: cpp/src/env_c_api.cpp $(HEADERS)
+	@mkdir -p build
+	$(CXX) $(SO_FLAGS) $< -o $@.tmp && mv -f $@.tmp $@
+
+build/libsts2_coop_env.so: cpp/src/coop_env_c_api.cpp $(HEADERS)
 	@mkdir -p build
 	$(CXX) $(SO_FLAGS) $< -o $@.tmp && mv -f $@.tmp $@
 
@@ -45,7 +49,7 @@ build/libsts2_mcts_live.so: mod/native/src/live_sync_c_api.cpp $(HEADERS)
 	@mkdir -p build
 	$(CXX) $(SO_FLAGS) $< -o $@.tmp && mv -f $@.tmp $@
 
-tests: build/test_sim_audit build/test_env_and_pools build/test_env_unit build/test_search_unit build/test_mcts_v4 build/test_live_mod_mcts build/test_silent build/test_fool build/test_necrobinder build/test_regent build/test_defect build/test_wiki_audit_fixes build/test_events_v115
+tests: build/test_sim_audit build/test_env_and_pools build/test_env_unit build/test_search_unit build/test_mcts_v4 build/test_live_mod_mcts build/test_silent build/test_fool build/test_necrobinder build/test_regent build/test_defect build/test_wiki_audit_fixes build/test_events_v115 build/test_coop_2p
 
 build/test_sim_audit: cpp/tests/test_sim_audit.cpp $(HEADERS)
 	@mkdir -p build
@@ -103,6 +107,10 @@ build/test_events_v115: cpp/tests/test_events_v115.cpp $(HEADERS)
 	@mkdir -p build
 	$(CXX) $(BASE_FLAGS) $< -o $@.tmp && mv -f $@.tmp $@
 
+build/test_coop_2p: cpp/tests/test_coop_2p.cpp $(HEADERS)
+	@mkdir -p build
+	$(CXX) $(BASE_FLAGS) $< -o $@.tmp && mv -f $@.tmp $@
+
 test: tests
 	./build/test_sim_audit
 	./build/test_env_and_pools
@@ -117,6 +125,7 @@ test: tests
 	./build/test_defect
 	./build/test_wiki_audit_fixes
 	./build/test_events_v115
+	./build/test_coop_2p
 
 test-py: libs tests
 	$(PYTHON) tests/test_e2e_stack.py
@@ -127,6 +136,7 @@ test-py: libs tests
 	$(PYTHON) tests/test_necrobinder_e2e.py
 	$(PYTHON) tests/test_regent_e2e.py
 	$(PYTHON) tests/test_defect_e2e.py
+	$(PYTHON) tests/test_coop_2p_stack.py
 
 test-all: test test-py
 
