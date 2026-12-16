@@ -335,8 +335,8 @@ public static class CoopCoordinator
             {
                 if (!CoopNativeCore.IsLoaded && (_cfg.InferenceBackend ?? "auto").Trim().ToLowerInvariant() != "tcp")
                     return E2Ev3Loc.T(
-                        $"房主 · {g} | 缺少 coop_2p_a10_v1_stsn27_int8.bin",
-                        $"Host · {g} | Missing coop_2p_a10_v1_stsn27_int8.bin");
+                        $"房主 · {g} | 缺少 coop_2p*.bin 权重",
+                        $"Host · {g} | Missing coop_2p*.bin");
                 return E2Ev3Loc.T(
                     $"房主 · {g} | 未连推理服 ({_cfg.InferenceHost}:{_cfg.InferencePort})",
                     $"Host · {g} | Inference offline ({_cfg.InferenceHost}:{_cfg.InferencePort})");

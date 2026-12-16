@@ -113,14 +113,15 @@ public static class ModEntry
                 GD.Print($"[Sts2CombatAI] No local 1P model files in {modDir} (OK for 2P-only / Thin Guest mode).");
             }
 
-            string? coopBin = Path.Combine(modDir, "coop_2p_a10_v1_stsn27_int8.bin");
+            string? coopBin = Path.Combine(modDir, "coop_2p_a10_v3_43f_bppo_sota_140m_stsn27.bin");
             if (!File.Exists(coopBin))
             {
                 coopBin = null;
                 try
                 {
                     var found = Directory.GetFiles(modDir, "coop_2p*.bin");
-                    if (found.Length > 0) coopBin = found[0];
+                    Array.Sort(found, StringComparer.OrdinalIgnoreCase);
+                    if (found.Length > 0) coopBin = found[^1];
                 }
                 catch { }
             }
