@@ -144,9 +144,17 @@ public static class CoopCoordinator
     /// </summary>
     public static void Tick()
     {
+        if (AiRoleSwapper.IsSwapping) return;
+
         var rs = RunManager.Instance?.DebugOnlyGetState();
         bool botInRun = VirtualAiPeer.IsBotInRun(rs);
         if (!_cfg.Enabled && !botInRun) return;
+
+        if (botInRun)
+        {
+            AiRoleSwapper.Tick();
+            if (AiRoleSwapper.IsSwapping) return;
+        }
 
         // Flush STS2 P2P outbound queue on every call (60 FPS from AdvisorOverlay) for ~1-frame latency!
         CoopSts2Transport.FlushOnMainThread();
@@ -208,7 +216,7 @@ public static class CoopCoordinator
         }
 
         // Drive local AI Teammate smoothly AFTER CheckCombatStateChanged() + HostServer tick!
-        if (botInRun)
+        if (botInRun && !AiRoleSwapper.ShouldPauseBot)
             AiTeammateDriver.Tick();
     }
 
@@ -574,5 +582,6 @@ public static class CoopCoordinator
         VirtualAiPeer.ResetRunTracking();
         AiTeammateChoiceResponder.Reset();
         AiTeammateDriver.Reset();
+        AiRoleSwapper.Reset(preserveInFlightSwap: true);
     }
 }

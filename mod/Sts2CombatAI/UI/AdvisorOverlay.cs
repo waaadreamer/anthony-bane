@@ -54,6 +54,8 @@ public sealed class AdvisorOverlay
     HBoxContainer? _aiMateBar;
     Button? _aiVoteBtn;
     Button? _aiPaceBtn;
+    Button? _aiSwapBtn;
+    int _lastSwapEpoch;
     Label? _autoStatusLbl;
     Label? _statusLbl;
     readonly OptionRowUi[] _rows = new OptionRowUi[MaxRows];
@@ -230,7 +232,7 @@ public sealed class AdvisorOverlay
         _autoBar.AddChild(_autoLoopBtn);
         mainVbox.AddChild(_autoBar);
 
-        // --- Solo + AI Teammate Control Bar (Vote Mode: Follow Host / AI Auto + Play Pacing) ---
+        // --- Solo + AI Teammate Control Bar (Vote Mode: Follow Host / AI Auto + Play Pacing + Role Swap) ---
         _aiMateBar = new HBoxContainer
         {
             MouseFilter = Control.MouseFilterEnum.Ignore,
@@ -239,10 +241,13 @@ public sealed class AdvisorOverlay
         _aiMateBar.AddThemeConstantOverride("separation", 5);
         _aiVoteBtn = CreatePillButton(E2Ev3Loc.T("投票:跟随房主", "Vote:Follow"), OnToggleAiFollowHost);
         _aiPaceBtn = CreatePillButton(E2Ev3Loc.T("节奏:正常", "Pace:Norm"), OnCycleAiPace);
+        _aiSwapBtn = CreatePillButton(E2Ev3Loc.T("⇄ 换角色", "⇄ Swap"), OnSwapAiRole);
         _aiVoteBtn.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
         _aiPaceBtn.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+        _aiSwapBtn.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
         _aiMateBar.AddChild(_aiVoteBtn);
         _aiMateBar.AddChild(_aiPaceBtn);
+        _aiMateBar.AddChild(_aiSwapBtn);
         mainVbox.AddChild(_aiMateBar);
 
         // Fixed-position win-rate curve directly under the static header + mode bar (never shifts!)
@@ -456,6 +461,14 @@ public sealed class AdvisorOverlay
         RefreshButtonLabels();
     }
 
+    void OnSwapAiRole()
+    {
+        Coop.AiRoleSwapper.OnSwapButtonPressed();
+        _forceRefresh = true;
+        _lastPollMs = 0;
+        RefreshButtonLabels();
+    }
+
     void OnToggleExpand()
     {
         _expanded = !_expanded;
@@ -517,6 +530,8 @@ public sealed class AdvisorOverlay
 
     void RefreshButtonLabels()
     {
+        var swapUiState = Coop.AiRoleSwapper.GetUiState();
+        bool canSwapNow = Coop.AiRoleSwapper.CanSwapNow;
         int styleHash = HashCode.Combine(
             E2Ev3Loc.CurrentLanguage,
             _highlighter.Enabled,
@@ -525,11 +540,13 @@ public sealed class AdvisorOverlay
             Coop.CoopCoordinator.ConfiguredRole,
             Coop.CoopCoordinator.IsHostRole,
             Coop.CoopCoordinator.Config.AiFollowHost,
-            HashCode.Combine(Coop.CoopCoordinator.Config.AiPaceMs, _autoPlayer.Mode, _autoPlayer.ContinuousLoop));
+            HashCode.Combine(Coop.CoopCoordinator.Config.AiPaceMs, _autoPlayer.Mode, _autoPlayer.ContinuousLoop, swapUiState, canSwapNow));
 
         if (_autoStatusLbl != null && GodotObject.IsInstanceValid(_autoStatusLbl))
         {
-            string stTxt = _autoPlayer.ContinuousLoop ? _autoPlayer.FormatLoopSummary() : "";
+            string stTxt = Coop.VirtualAiPeer.IsBotInActiveRun
+                ? Coop.AiRoleSwapper.ActiveNoticeText
+                : (_autoPlayer.ContinuousLoop ? _autoPlayer.FormatLoopSummary() : "");
             bool showSt = !string.IsNullOrEmpty(stTxt);
             _autoStatusLbl.Visible = showSt;
             if (showSt) _autoStatusLbl.Text = stTxt;
@@ -562,6 +579,41 @@ public sealed class AdvisorOverlay
                 new Color(0.16f, 0.22f, 0.34f, 0.90f),
                 new Color(0.35f, 0.62f, 0.88f, 0.55f),
                 new Color(0.88f, 0.94f, 1.0f));
+        }
+        if (_aiSwapBtn != null && GodotObject.IsInstanceValid(_aiSwapBtn))
+        {
+            _aiSwapBtn.Disabled = !canSwapNow && swapUiState != Coop.AiRoleSwapper.SwapUiState.QueuedNextRoom;
+            switch (swapUiState)
+            {
+                case Coop.AiRoleSwapper.SwapUiState.Swapping:
+                    _aiSwapBtn.Text = E2Ev3Loc.T("切换中...", "Swapping...");
+                    ApplyModePillStyle(_aiSwapBtn, true,
+                        new Color(0.24f, 0.22f, 0.36f, 0.92f),
+                        new Color(0.65f, 0.60f, 0.95f, 0.85f),
+                        new Color(0.88f, 0.86f, 1.0f));
+                    break;
+                case Coop.AiRoleSwapper.SwapUiState.ConfirmCombatRestart:
+                    _aiSwapBtn.Text = E2Ev3Loc.T("确认?(重开本战)", "Confirm?(Restart)");
+                    ApplyModePillStyle(_aiSwapBtn, true,
+                        new Color(0.45f, 0.20f, 0.10f, 0.96f),
+                        new Color(1.0f, 0.56f, 0.24f, 0.98f),
+                        new Color(1.0f, 0.92f, 0.72f));
+                    break;
+                case Coop.AiRoleSwapper.SwapUiState.QueuedNextRoom:
+                    _aiSwapBtn.Text = E2Ev3Loc.T("下房换角 ✓", "Next Room ✓");
+                    ApplyModePillStyle(_aiSwapBtn, true,
+                        new Color(0.12f, 0.34f, 0.26f, 0.96f),
+                        new Color(0.40f, 0.95f, 0.68f, 0.95f),
+                        new Color(0.82f, 1.0f, 0.90f));
+                    break;
+                default:
+                    _aiSwapBtn.Text = E2Ev3Loc.T("⇄ 换角色", "⇄ Swap");
+                    ApplyModePillStyle(_aiSwapBtn, false,
+                        new Color(0.22f, 0.18f, 0.36f, 0.92f),
+                        new Color(0.68f, 0.54f, 0.98f, 0.72f),
+                        new Color(0.92f, 0.88f, 1.0f));
+                    break;
+            }
         }
         if (_mctsBtn != null)
             _mctsBtn.Text = _mctsSims switch
@@ -612,7 +664,9 @@ public sealed class AdvisorOverlay
         }
         if (_autoStatusLbl != null && GodotObject.IsInstanceValid(_autoStatusLbl))
         {
-            string stTxt = _autoPlayer.ContinuousLoop ? _autoPlayer.FormatLoopSummary() : "";
+            string stTxt = Coop.VirtualAiPeer.IsBotInActiveRun
+                ? Coop.AiRoleSwapper.ActiveNoticeText
+                : (_autoPlayer.ContinuousLoop ? _autoPlayer.FormatLoopSummary() : "");
             bool showSt = !string.IsNullOrEmpty(stTxt);
             _autoStatusLbl.Visible = showSt;
             if (showSt) _autoStatusLbl.Text = stTxt;
@@ -993,6 +1047,22 @@ public sealed class AdvisorOverlay
         }
 
         PollHotkeys();
+        if (Coop.AiRoleSwapper.IsSwapping)
+        {
+            _highlighter.Clear();
+            RefreshButtonLabels();
+            return;
+        }
+        if (Coop.AiRoleSwapper.SwapEpoch != _lastSwapEpoch)
+        {
+            _lastSwapEpoch = Coop.AiRoleSwapper.SwapEpoch;
+            _cached2pMacroRes = null;
+            _last2pMacroFp = long.MinValue;
+            _last2pCombatHudFp = long.MinValue;
+            _lastPollMs = 0;
+            _forceRefresh = true;
+            _highlighter.Clear();
+        }
         if (Coop.CoopCoordinator.IsActive2P)
         {
             _wasActive2P = true;
@@ -1002,6 +1072,12 @@ public sealed class AdvisorOverlay
                 RefreshButtonLabels();
             }
             Coop.CoopCoordinator.Tick();
+            if (Coop.AiRoleSwapper.IsSwapping)
+            {
+                _highlighter.Clear();
+                RefreshButtonLabels();
+                return;
+            }
             if (!_visible)
             {
                 if (_panel != null && GodotObject.IsInstanceValid(_panel)) _panel.Visible = false;
@@ -1015,7 +1091,13 @@ public sealed class AdvisorOverlay
             bool isAiMate2p = Coop.VirtualAiPeer.IsBotInActiveRun;
             if (_autoBar != null && GodotObject.IsInstanceValid(_autoBar)) _autoBar.Visible = false;
             if (_aiMateBar != null && GodotObject.IsInstanceValid(_aiMateBar)) _aiMateBar.Visible = isAiMate2p;
-            if (_autoStatusLbl != null && GodotObject.IsInstanceValid(_autoStatusLbl)) _autoStatusLbl.Visible = false;
+            if (_autoStatusLbl != null && GodotObject.IsInstanceValid(_autoStatusLbl))
+            {
+                string swapNotice = isAiMate2p ? Coop.AiRoleSwapper.ActiveNoticeText : "";
+                bool showNotice = !string.IsNullOrEmpty(swapNotice);
+                _autoStatusLbl.Visible = showNotice;
+                if (showNotice) _autoStatusLbl.Text = swapNotice;
+            }
             if (_hlBtn != null && GodotObject.IsInstanceValid(_hlBtn)) _hlBtn.Visible = true;
             if (_mctsBtn != null && GodotObject.IsInstanceValid(_mctsBtn)) _mctsBtn.Visible = false;
             if (_coopRoleBtn != null && GodotObject.IsInstanceValid(_coopRoleBtn)) _coopRoleBtn.Visible = !isAiMate2p;
