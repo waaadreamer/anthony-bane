@@ -1,18 +1,18 @@
 using System;
 using System.Collections.Generic;
-using System.Reflection;
 using Godot;
+using MegaCrit.Sts2.Core.Entities.Multiplayer;
 using MegaCrit.Sts2.Core.Multiplayer;
 using MegaCrit.Sts2.Core.Multiplayer.Game.Lobby;
-using MegaCrit.Sts2.Core.Nodes.Multiplayer;
 using MegaCrit.Sts2.Core.Nodes.Screens.CharacterSelect;
 
 namespace Sts2CombatAI.Coop;
 
 /// <summary>
-/// Clean, lightweight Godot panel injected onto STS2's Multiplayer Host `NCharacterSelectScreen`.
-/// Lets the user invite/remove a local AI Teammate and choose its character (default: Random,
-/// or any of the 6 STS2 characters), all inside the unified Sts2CombatAI MOD.
+/// Clean, lightweight Godot panel anchored in the top-right safe zone of STS2's Multiplayer Host
+/// `NCharacterSelectScreen` (clear of left `_infoPanel`, top-left `_remotePlayerContainer`,
+/// bottom-center character buttons, and bottom-right Embark button).
+/// Subscribes live to lobby PlayerConnected/PlayerDisconnected events and detaches immediately on BeginRun / CleanUp.
 /// </summary>
 public static class AiLobbyPanel
 {
@@ -27,16 +27,16 @@ public static class AiLobbyPanel
         ("FOOL", "愚者", "Fool"),
     };
 
-    static readonly FieldInfo? FRemoteContainer =
-        typeof(NCharacterSelectScreen).GetField("_remotePlayerContainer", BindingFlags.Instance | BindingFlags.NonPublic);
-
     sealed class AttachedUi
     {
         public NCharacterSelectScreen Screen = null!;
+        public StartRunLobby Lobby = null!;
         public PanelContainer Panel = null!;
         public Button InviteBtn = null!;
         public Button RerollBtn = null!;
         public Label StatusLbl = null!;
+        public Action<StartRunLobbyPlayer>? OnConnectedHandler;
+        public Action<StartRunLobbyPlayer>? OnDisconnectedHandler;
         public readonly List<(string Key, Button Btn)> CharBtns = new();
     }
 
@@ -48,16 +48,25 @@ public static class AiLobbyPanel
         var lobby = screen.Lobby;
         if (lobby?.NetService is not NetHostGameService) return;
 
-        DetachFromScreen(screen);
+        // Unconditionally detach any stale instance (even across ReturnToMainMenu screen recreation)
+        DetachFromScreen(null);
 
-        var ui = new AttachedUi { Screen = screen };
+        var ui = new AttachedUi { Screen = screen, Lobby = lobby };
 
         var panel = new PanelContainer
         {
             Name = "Sts2AiLobbyPanel",
             MouseFilter = Control.MouseFilterEnum.Stop,
-            CustomMinimumSize = new Vector2(280, 0),
+            CustomMinimumSize = new Vector2(292, 0),
             ZIndex = 50,
+            AnchorLeft = 1f,
+            AnchorRight = 1f,
+            AnchorTop = 0f,
+            AnchorBottom = 0f,
+            OffsetLeft = -316f,
+            OffsetRight = -24f,
+            OffsetTop = 96f,
+            OffsetBottom = 96f,
         };
         var sb = new StyleBoxFlat
         {
@@ -83,7 +92,6 @@ public static class AiLobbyPanel
         vbox.AddThemeConstantOverride("separation", 7);
         panel.AddChild(vbox);
 
-        // Header row
         var titleLbl = new Label
         {
             Text = E2Ev3Loc.T("AI 队友联机 (本地 2P)", "AI Teammate Co-op (Local 2P)"),
@@ -93,7 +101,6 @@ public static class AiLobbyPanel
         titleLbl.AddThemeFontSizeOverride("font_size", 15);
         vbox.AddChild(titleLbl);
 
-        // Invite / Remove + Reroll row
         var actionRow = new HBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
         actionRow.AddThemeConstantOverride("separation", 6);
         vbox.AddChild(actionRow);
@@ -106,7 +113,6 @@ public static class AiLobbyPanel
         ui.RerollBtn.Visible = false;
         actionRow.AddChild(ui.RerollBtn);
 
-        // Character selector label
         var charTitle = new Label
         {
             Text = E2Ev3Loc.T("AI 角色（默认随机）:", "AI Character (Default: Random):"),
@@ -116,7 +122,6 @@ public static class AiLobbyPanel
         charTitle.AddThemeFontSizeOverride("font_size", 12);
         vbox.AddChild(charTitle);
 
-        // 2 neat rows of character buttons
         var row1 = new HBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
         row1.AddThemeConstantOverride("separation", 4);
         vbox.AddChild(row1);
@@ -134,7 +139,6 @@ public static class AiLobbyPanel
             ui.CharBtns.Add((key, btn));
         }
 
-        // Status line
         ui.StatusLbl = new Label
         {
             Text = "",
@@ -145,18 +149,34 @@ public static class AiLobbyPanel
         ui.StatusLbl.AddThemeFontSizeOverride("font_size", 12);
         vbox.AddChild(ui.StatusLbl);
 
+        // Live refresh when any player joins or leaves the lobby
+        ui.OnConnectedHandler = _ => RefreshUi(ui);
+        ui.OnDisconnectedHandler = _ => RefreshUi(ui);
+        try
+        {
+            lobby.PlayerConnected += ui.OnConnectedHandler;
+            lobby.PlayerDisconnected += ui.OnDisconnectedHandler;
+        }
+        catch { }
+
         screen.AddChild(panel);
         _current = ui;
-
-        PositionPanel(ui);
         RefreshUi(ui);
-        panel.CallDeferred(Control.MethodName.SetPosition, ComputePreferredPosition(ui));
     }
 
     public static void DetachFromScreen(NCharacterSelectScreen? screen)
     {
         if (_current == null) return;
         if (screen != null && _current.Screen != screen) return;
+        try
+        {
+            if (_current.Lobby != null)
+            {
+                if (_current.OnConnectedHandler != null) _current.Lobby.PlayerConnected -= _current.OnConnectedHandler;
+                if (_current.OnDisconnectedHandler != null) _current.Lobby.PlayerDisconnected -= _current.OnDisconnectedHandler;
+            }
+        }
+        catch { }
         try
         {
             if (_current.Panel != null && GodotObject.IsInstanceValid(_current.Panel))
@@ -166,52 +186,22 @@ public static class AiLobbyPanel
         _current = null;
     }
 
-    static Vector2 ComputePreferredPosition(AttachedUi ui)
-    {
-        // Place cleanly on the top-right (above Embark button, below top bar) or below remote player container
-        try
-        {
-            if (FRemoteContainer?.GetValue(ui.Screen) is Control remoteCtrl && GodotObject.IsInstanceValid(remoteCtrl))
-            {
-                var pos = remoteCtrl.Position;
-                var size = remoteCtrl.Size;
-                if (size.Y > 20f && pos.X < 600f)
-                    return new Vector2(Math.Max(24f, pos.X), Math.Clamp(pos.Y + size.Y + 14f, 120f, 520f));
-            }
-            var vp = ui.Screen.GetViewportRect().Size;
-            if (vp.X > 600f)
-                return new Vector2(vp.X - 310f, 120f);
-        }
-        catch { }
-        return new Vector2(28f, 260f);
-    }
-
-    static void PositionPanel(AttachedUi ui)
-    {
-        if (ui.Panel != null && GodotObject.IsInstanceValid(ui.Panel))
-            ui.Panel.Position = ComputePreferredPosition(ui);
-    }
-
     static void OnInviteToggle(AttachedUi ui)
     {
         var lobby = ui.Screen?.Lobby;
-        if (lobby == null) return;
+        if (lobby == null || VirtualAiPeer.IsLobbyBeginningRun(lobby)) return;
 
         if (VirtualAiPeer.IsBotInLobby(lobby))
-        {
             VirtualAiPeer.RemoveFromStartLobby(lobby);
-        }
         else
-        {
             VirtualAiPeer.InviteToStartLobby(lobby, CoopCoordinator.Config.AiCharacter);
-        }
         RefreshUi(ui);
     }
 
     static void OnRerollPressed(AttachedUi ui)
     {
         var lobby = ui.Screen?.Lobby;
-        if (lobby == null || !VirtualAiPeer.IsBotInLobby(lobby)) return;
+        if (lobby == null || !VirtualAiPeer.IsBotInLobby(lobby) || VirtualAiPeer.IsLobbyBeginningRun(lobby)) return;
         VirtualAiPeer.ChangeLobbyCharacter(lobby, "RANDOM");
         RefreshUi(ui);
     }
@@ -220,7 +210,7 @@ public static class AiLobbyPanel
     {
         CoopCoordinator.SetAiCharacter(key);
         var lobby = ui.Screen?.Lobby;
-        if (lobby != null && VirtualAiPeer.IsBotInLobby(lobby))
+        if (lobby != null && VirtualAiPeer.IsBotInLobby(lobby) && !VirtualAiPeer.IsLobbyBeginningRun(lobby))
             VirtualAiPeer.ChangeLobbyCharacter(lobby, key);
         RefreshUi(ui);
     }
@@ -234,6 +224,7 @@ public static class AiLobbyPanel
 
         if (inLobby)
         {
+            ui.InviteBtn.Disabled = false;
             ui.InviteBtn.Text = E2Ev3Loc.T("✕ 移出 AI 队友", "✕ Remove AI");
             ApplyStyle(ui.InviteBtn, true,
                 new Color(0.42f, 0.14f, 0.16f, 0.95f),

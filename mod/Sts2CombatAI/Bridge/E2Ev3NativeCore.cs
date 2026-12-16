@@ -1062,6 +1062,12 @@ public static unsafe partial class E2Ev3ModAdvisor
         int cardRewardCanReroll = 0, int[]? evGiveRelicIds = null, IReadOnlyList<CardModel>? handCardsOverride = null,
         HashSet<CardModel>? skipDeckCards = null)
     {
+        if (rsPtr == IntPtr.Zero)
+        {
+            EnsureRunStatePtr();
+            rsPtr = _rsPtr;
+        }
+        if (rsPtr == IntPtr.Zero) return;
         e2e_v2_sync_live_run(rsPtr, ref r, cb, ext);
         try
         {

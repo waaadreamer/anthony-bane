@@ -30,7 +30,7 @@ public static class CoopCoordinator
         get
         {
             var rs = RunManager.Instance?.DebugOnlyGetState();
-            return _cfg.Enabled && rs != null && rs.Players.Count == 2;
+            return rs != null && rs.Players.Count == 2 && (_cfg.Enabled || VirtualAiPeer.IsBotInRun(rs));
         }
     }
 
@@ -61,6 +61,8 @@ public static class CoopCoordinator
             _ => "auto",
         };
         _cfg.Save(_modDir);
+        if (ConfiguredRole != "guest")
+            ModEntry.EnsureHostModelsLoaded();
         Shutdown();
         _lastTickMs = 0;
     }
@@ -142,65 +144,72 @@ public static class CoopCoordinator
     /// </summary>
     public static void Tick()
     {
-        if (!_cfg.Enabled) return;
+        var rs = RunManager.Instance?.DebugOnlyGetState();
+        bool botInRun = VirtualAiPeer.IsBotInRun(rs);
+        if (!_cfg.Enabled && !botInRun) return;
+
         // Flush STS2 P2P outbound queue on every call (60 FPS from AdvisorOverlay) for ~1-frame latency!
         CoopSts2Transport.FlushOnMainThread();
 
-        // Drive local AI Teammate smoothly every frame when BotNetId is in the active 2P run!
-        if (VirtualAiPeer.IsBotInActiveRun)
-            AiTeammateDriver.Tick();
-
         long nowMs = Environment.TickCount64;
-        // P0 FIX: Fast 0-alloc combat state change check on Host every frame!
-        // Immediately invalidates stale LatestDecision and bypasses PollIntervalMs so fast plays never bind shifted cards!
+        // P0 FIX: Run fast 0-alloc combat state change check BEFORE AiTeammateDriver.Tick()!
+        // Immediately invalidates stale LatestDecision so Bot NEVER acts on a pre-change decision!
         bool hostStateChanged = IsHostRole && _hostServer != null && _hostServer.CheckCombatStateChanged();
-        if (!hostStateChanged && nowMs - _lastTickMs < _cfg.PollIntervalMs) return;
-        _lastTickMs = nowMs;
 
-        var rs = RunManager.Instance?.DebugOnlyGetState();
-        if (rs == null || rs.Players.Count != 2)
+        bool runPoll = hostStateChanged || (nowMs - _lastTickMs >= _cfg.PollIntervalMs);
+        if (runPoll)
         {
-            if (HasRunningSession) Shutdown();
-            return;
+            _lastTickMs = nowMs;
+
+            if (rs == null || rs.Players.Count != 2)
+            {
+                if (HasRunningSession) Shutdown();
+                return;
+            }
+
+            // Wait until NetService is initialized in auto mode so Host never briefly starts as Guest during load!
+            if (!botInRun && ConfiguredRole == "auto" && RunManager.Instance?.NetService == null)
+                return;
+
+            // R2 L4 P2-3: Resolve IsHostRole BEFORE LocalSlot so fallback uses up-to-date role!
+            bool isHost = ResolveIsHost(rs);
+            IsHostRole = isHost;
+            LocalSlot = ResolveLocalSlot(rs);
+
+            if (isHost)
+            {
+                if (botInRun) ModEntry.EnsureHostModelsLoaded();
+                if (_guestClient != null)
+                {
+                    _guestClient.Dispose();
+                    _guestClient = null;
+                }
+                if (_hostServer == null)
+                {
+                    _hostServer = new CoopHostServer(_cfg);
+                    _hostServer.Start();
+                }
+                _hostServer.TickOnMainThread();
+            }
+            else
+            {
+                if (_hostServer != null)
+                {
+                    _hostServer.Dispose();
+                    _hostServer = null;
+                }
+                if (_guestClient == null)
+                {
+                    _guestClient = new CoopGuestClient(_cfg);
+                    _guestClient.Start();
+                }
+                _guestClient.TickOnMainThread();
+            }
         }
 
-        // Wait until NetService is initialized in auto mode so Host never briefly starts as Guest during load!
-        if (ConfiguredRole == "auto" && RunManager.Instance?.NetService == null)
-            return;
-
-        // R2 L4 P2-3: Resolve IsHostRole BEFORE LocalSlot so fallback uses up-to-date role!
-        bool isHost = ResolveIsHost(rs);
-        IsHostRole = isHost;
-        LocalSlot = ResolveLocalSlot(rs);
-
-        if (isHost)
-        {
-            if (_guestClient != null)
-            {
-                _guestClient.Dispose();
-                _guestClient = null;
-            }
-            if (_hostServer == null)
-            {
-                _hostServer = new CoopHostServer(_cfg);
-                _hostServer.Start();
-            }
-            _hostServer.TickOnMainThread();
-        }
-        else
-        {
-            if (_hostServer != null)
-            {
-                _hostServer.Dispose();
-                _hostServer = null;
-            }
-            if (_guestClient == null)
-            {
-                _guestClient = new CoopGuestClient(_cfg);
-                _guestClient.Start();
-            }
-            _guestClient.TickOnMainThread();
-        }
+        // Drive local AI Teammate smoothly AFTER CheckCombatStateChanged() + HostServer tick!
+        if (botInRun)
+            AiTeammateDriver.Tick();
     }
 
     public static CoopActionCmdMsg? GetLatestDecision() =>

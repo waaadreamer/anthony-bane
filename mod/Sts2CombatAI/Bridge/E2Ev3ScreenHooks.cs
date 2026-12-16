@@ -33,6 +33,23 @@ public static class E2Ev3ScreenHooks
     public static PotionModel? ActivePotion { get; private set; }
     public static RelicModel? ActiveRelic { get; private set; }
 
+    static readonly System.Collections.Generic.Dictionary<ulong, PotionModel> _activePotionByPlayer = new();
+    static readonly System.Collections.Generic.Dictionary<ulong, RelicModel> _activeRelicByPlayer = new();
+
+    public static PotionModel? GetActivePotion(Player? p)
+    {
+        if (p != null && _activePotionByPlayer.TryGetValue(p.NetId, out var pot)) return pot;
+        if (p == null || !LocalContext.NetId.HasValue || LocalContext.IsMe(p)) return ActivePotion;
+        return null;
+    }
+
+    public static RelicModel? GetActiveRelic(Player? p)
+    {
+        if (p != null && _activeRelicByPlayer.TryGetValue(p.NetId, out var rel)) return rel;
+        if (p == null || !LocalContext.NetId.HasValue || LocalContext.IsMe(p)) return ActiveRelic;
+        return null;
+    }
+
     public static void Install(Harmony harmony)
     {
         var hookFlags = BindingFlags.Static | BindingFlags.NonPublic;
@@ -169,33 +186,47 @@ public static class E2Ev3ScreenHooks
 
     static void OnPotionStart(PotionModel __instance)
     {
-        if (IsMineOrSingleplayer(__instance))
+        if (__instance?.Owner != null)
+            _activePotionByPlayer[__instance.Owner.NetId] = __instance;
+        if (IsMineOrSingleplayer(__instance!))
             ActivePotion = __instance;
     }
     static void OnPotionWrap(PotionModel __instance, ref Task __result)
     {
-        if (IsMineOrSingleplayer(__instance))
+        if (__instance != null && (__instance.Owner != null || IsMineOrSingleplayer(__instance)))
             __result = PotionDone(__instance, __result);
     }
     static async Task PotionDone(PotionModel p, Task t)
     {
         try { await t; }
-        finally { if (ReferenceEquals(ActivePotion, p)) ActivePotion = null; }
+        finally
+        {
+            if (p.Owner != null && _activePotionByPlayer.TryGetValue(p.Owner.NetId, out var cur) && ReferenceEquals(cur, p))
+                _activePotionByPlayer.Remove(p.Owner.NetId);
+            if (ReferenceEquals(ActivePotion, p)) ActivePotion = null;
+        }
     }
 
     static void OnRelicStart(RelicModel __instance)
     {
-        if (IsMineOrSingleplayer(__instance))
+        if (__instance?.Owner != null)
+            _activeRelicByPlayer[__instance.Owner.NetId] = __instance;
+        if (IsMineOrSingleplayer(__instance!))
             ActiveRelic = __instance;
     }
     static void OnRelicWrap(RelicModel __instance, ref Task __result)
     {
-        if (IsMineOrSingleplayer(__instance))
+        if (__instance != null && (__instance.Owner != null || IsMineOrSingleplayer(__instance)))
             __result = RelicDone(__instance, __result);
     }
     static async Task RelicDone(RelicModel r, Task t)
     {
         try { await t; }
-        finally { if (ReferenceEquals(ActiveRelic, r)) ActiveRelic = null; }
+        finally
+        {
+            if (r.Owner != null && _activeRelicByPlayer.TryGetValue(r.Owner.NetId, out var cur) && ReferenceEquals(cur, r))
+                _activeRelicByPlayer.Remove(r.Owner.NetId);
+            if (ReferenceEquals(ActiveRelic, r)) ActiveRelic = null;
+        }
     }
 }

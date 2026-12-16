@@ -961,7 +961,7 @@ public static unsafe partial class E2Ev3ModAdvisor
                 E2Ev3Loc.T($"前往 {startName}", $"Go to {startName}"),
                 new List<RankedOption> { new(E2Ev3Loc.T($"前往 {startName}", $"Go to {startName}"), 100f, 1.0f, MapPoint: startNode.Point) });
         }
-        if (!isLocal && s.CurrentMapCoord == null && s.CurrentActIndex > 0 && s.Map?.StartingMapPoint != null)
+        if (!isLocal && s.CurrentMapCoord == null && s.Map?.StartingMapPoint != null)
         {
             var sp = s.Map.StartingMapPoint;
             string startName = E2Ev3Loc.MapPointName(sp.PointType);
@@ -1069,8 +1069,9 @@ public static unsafe partial class E2Ev3ModAdvisor
         LiveRunSyncState r = default;
         FillRunBase(s, me, ref r, 4);
         var actLabels = new Dictionary<int, (string label, CardModel? card, MerchantEntry? entry)>();
+        bool isLocalShop = s.Players.Count <= 1 || MegaCrit.Sts2.Core.Context.LocalContext.IsMe(me);
         var inv = RunManager.Instance.MerchantSynchronizer?.GetInventoryFor(me)
-            ?? RunManager.Instance.MerchantSynchronizer?.GetLocalInventory();
+            ?? (isLocalShop ? RunManager.Instance.MerchantSynchronizer?.GetLocalInventory() : null);
         int clsSlot = 0, clessSlot = 5, relSlot = 0, potSlot = 0;
 
         if (inv != null)
@@ -1216,11 +1217,11 @@ public static unsafe partial class E2Ev3ModAdvisor
         FillRunBase(s, me, ref r, 5);
         var actLabels = new Dictionary<int, (string label, RestSiteOption? opt)>();
         // RestSiteRoom.EnterInternal populates RestSiteRoom.Options BEFORE NRestSiteRoom.Instance finishes async preload!
+        bool isLocalRest = s.Players.Count <= 1 || MegaCrit.Sts2.Core.Context.LocalContext.IsMe(me);
         var opts = optionsOverride
             ?? RunManager.Instance?.RestSiteSynchronizer?.GetOptionsForPlayer(me)
-            ?? (s.CurrentRoom as RestSiteRoom)?.Options
-            ?? NRestSiteRoom.Instance?.Options;
-        bool proceedEnabled = hasLeaveOverride || (NRestSiteRoom.Instance?.ProceedButton?.IsEnabled == true);
+            ?? (isLocalRest ? ((s.CurrentRoom as RestSiteRoom)?.Options ?? NRestSiteRoom.Instance?.Options) : null);
+        bool proceedEnabled = hasLeaveOverride || (isLocalRest && NRestSiteRoom.Instance?.ProceedButton?.IsEnabled == true);
 
         if ((opts == null || opts.Count == 0) && !proceedEnabled)
             return null;

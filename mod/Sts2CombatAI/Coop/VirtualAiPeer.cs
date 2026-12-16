@@ -6,8 +6,10 @@ using System.Threading.Tasks;
 using Godot;
 using HarmonyLib;
 using MegaCrit.Sts2.Core.Entities.Actions;
+using MegaCrit.Sts2.Core.Entities.Merchant;
 using MegaCrit.Sts2.Core.Entities.Multiplayer;
 using MegaCrit.Sts2.Core.Entities.Players;
+using MegaCrit.Sts2.Core.Events.Custom.CrystalSphereEvent;
 using MegaCrit.Sts2.Core.GameActions;
 using MegaCrit.Sts2.Core.GameActions.Multiplayer;
 using MegaCrit.Sts2.Core.Models;
@@ -24,6 +26,7 @@ using MegaCrit.Sts2.Core.Multiplayer.Transport.ENet;
 using MegaCrit.Sts2.Core.Multiplayer.Transport.Steam;
 using MegaCrit.Sts2.Core.Nodes.Screens.CharacterSelect;
 using MegaCrit.Sts2.Core.Platform;
+using MegaCrit.Sts2.Core.Rewards;
 using MegaCrit.Sts2.Core.Runs;
 using MegaCrit.Sts2.Core.Saves;
 using MegaCrit.Sts2.Core.Saves.Runs;
@@ -47,23 +50,22 @@ public static class VirtualAiPeer
     static bool _hooksInstalled;
     static readonly System.Random _rng = new();
 
+    // Re-entrancy trampoline for NetMessageBus.SendMessageToAllHandlers (which reuses a single _cachedPairList!).
+    static int _injectDepth;
+    static readonly Queue<(NetHostGameService Svc, INetMessage Msg)> _injectQueue = new();
+
     static readonly FieldInfo? FMessageBus =
         typeof(NetHostGameService).GetField("_messageBus", BindingFlags.Instance | BindingFlags.NonPublic);
     static readonly FieldInfo? FNetHostHandler =
         typeof(NetHost).GetField("_handler", BindingFlags.Instance | BindingFlags.NonPublic);
-    static readonly FieldInfo? FRunLocBuffer =
-        typeof(RunManager).GetField("<RunLocationTargetedBuffer>k__BackingField", BindingFlags.Instance | BindingFlags.NonPublic)
-        ?? typeof(RunManager).GetField("_runLocationTargetedBuffer", BindingFlags.Instance | BindingFlags.NonPublic);
-    static readonly PropertyInfo? PRunLocBuffer =
-        typeof(RunManager).GetProperty("RunLocationTargetedBuffer", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
     static readonly FieldInfo? FHookPausedTcs =
         typeof(HookPlayerChoiceContext).GetField("_pausedCompletionSource", BindingFlags.Instance | BindingFlags.NonPublic);
     static readonly FieldInfo? FLoadScreenLobby =
         typeof(NMultiplayerLoadGameScreen).GetField("_runLobby", BindingFlags.Instance | BindingFlags.NonPublic);
-
-    // Tracks which HookAction IDs we already enqueued so we never double-enqueue
-    static readonly HashSet<uint> _enqueuedBotHookIds = new();
-    static readonly HashSet<uint> _resumedBotActionIds = new();
+    static readonly FieldInfo? FStartLobbyBeginning =
+        typeof(StartRunLobby).GetField("_isBeginningRun", BindingFlags.Instance | BindingFlags.NonPublic);
+    static readonly FieldInfo? FCsRevealed =
+        typeof(CrystalSphereMinigame).GetField("_revealed", BindingFlags.Instance | BindingFlags.NonPublic);
 
     public static bool IsBotId(ulong netId) => netId == BotNetId;
 
@@ -117,6 +119,18 @@ public static class VirtualAiPeer
         return null;
     }
 
+    public static bool IsLobbyBeginningRun(StartRunLobby? lobby)
+    {
+        if (lobby == null) return false;
+        try
+        {
+            if (FStartLobbyBeginning?.GetValue(lobby) is bool b && b) return true;
+            if (lobby.IsAboutToBeginGame()) return true;
+        }
+        catch { }
+        return false;
+    }
+
     public static RunLocation GetCurrentRunLocation()
     {
         try
@@ -133,28 +147,59 @@ public static class VirtualAiPeer
 
     public static void ResetRunTracking()
     {
-        _enqueuedBotHookIds.Clear();
-        _resumedBotActionIds.Clear();
+        _injectQueue.Clear();
     }
 
     /// <summary>
-    /// Injects a standard INetMessage directly into the Host's NetMessageBus as if received from BotNetId.
+    /// Injects a standard INetMessage into the Host's NetMessageBus as if received from BotNetId.
+    /// Uses a re-entrancy trampoline because `NetMessageBus.SendMessageToAllHandlers` reuses a single
+    /// `_cachedPairList` across calls and would throw `Collection was modified` on nested dispatch.
     /// Must be called on the Godot main thread.
     /// </summary>
     public static bool InjectFromBot<T>(NetHostGameService? hostSvc, T message) where T : INetMessage
     {
         if (hostSvc == null || !hostSvc.IsConnected) return false;
+
+        if (_injectDepth > 0)
+        {
+            _injectQueue.Enqueue((hostSvc, message));
+            return true;
+        }
+
+        _injectDepth++;
         try
         {
             var bus = FMessageBus?.GetValue(hostSvc) as NetMessageBus;
             if (bus == null) return false;
             bus.SendMessageToAllHandlers(message, BotNetId);
+
+            // Drain any nested messages queued during synchronous handler execution
+            int safety = 0;
+            while (_injectQueue.Count > 0 && safety++ < 64)
+            {
+                var (nextSvc, nextMsg) = _injectQueue.Dequeue();
+                if (nextSvc == null || !nextSvc.IsConnected) continue;
+                var nextBus = FMessageBus?.GetValue(nextSvc) as NetMessageBus;
+                if (nextBus == null) continue;
+                try
+                {
+                    nextBus.SendMessageToAllHandlers(nextMsg, BotNetId);
+                }
+                catch (Exception innerEx)
+                {
+                    GD.PrintErr($"[Sts2CombatAI.Bot] Queued InjectFromBot<{nextMsg.GetType().Name}> failed: {innerEx}");
+                }
+            }
             return true;
         }
         catch (Exception ex)
         {
             GD.PrintErr($"[Sts2CombatAI.Bot] InjectFromBot<{typeof(T).Name}> failed: {ex}");
             return false;
+        }
+        finally
+        {
+            _injectDepth--;
         }
     }
 
@@ -211,18 +256,24 @@ public static class VirtualAiPeer
     /// </summary>
     public static bool InviteToStartLobby(StartRunLobby lobby, string? preferredCharKey = null)
     {
-        if (lobby == null) return false;
+        if (lobby == null || IsLobbyBeginningRun(lobby)) return false;
         if (lobby.NetService is not NetHostGameService hostSvc || !hostSvc.IsConnected) return false;
         if (IsBotInLobby(lobby)) return true;
 
         try
         {
+            // Ensure local 1P + 2P neural weights are loaded (even if coop_config.json previously had Role="guest"!)
+            ModEntry.EnsureHostModelsLoaded();
+
             // Only allow 2P co-op (Host + AI) matching our 2P STSN model
             if (lobby.Players.Count >= 2)
             {
                 GD.Print("[Sts2CombatAI.Bot] Lobby already has >= 2 players; skipping AI invite.");
                 return false;
             }
+
+            // Close Steam lobby to private so friends don't accidentally join and create an unsupported 3P lobby
+            try { hostSvc.NetHost?.SetHostIsClosed(true); } catch { }
 
             // 1. Register virtual peer on HostGameService (mirrors completed handshake)
             if (!hostSvc.ConnectedPeers.Any(p => p.peerId == BotNetId))
@@ -267,7 +318,7 @@ public static class VirtualAiPeer
 
     public static bool ChangeLobbyCharacter(StartRunLobby lobby, string? preferredCharKey)
     {
-        if (lobby == null || !IsBotInLobby(lobby)) return false;
+        if (lobby == null || !IsBotInLobby(lobby) || IsLobbyBeginningRun(lobby)) return false;
         if (lobby.NetService is not NetHostGameService hostSvc) return false;
         try
         {
@@ -277,7 +328,6 @@ public static class VirtualAiPeer
                 character = chosenChar,
                 isRotatingDread = false,
             });
-            // Ensure bot stays ready after character swap
             InjectFromBot(hostSvc, new LobbyPlayerSetReadyMessage { ready = true });
             GD.Print($"[Sts2CombatAI.Bot] Switched AI Teammate lobby character to {chosenChar.Id?.Entry ?? "?"}.");
             return true;
@@ -291,12 +341,14 @@ public static class VirtualAiPeer
 
     public static void RemoveFromStartLobby(StartRunLobby lobby)
     {
-        if (lobby?.NetService is not NetHostGameService hostSvc) return;
+        if (lobby == null || IsLobbyBeginningRun(lobby)) return;
+        if (lobby.NetService is not NetHostGameService hostSvc) return;
         try
         {
             if (hostSvc.ConnectedPeers.Any(p => p.peerId == BotNetId))
             {
                 hostSvc.OnPeerDisconnected(BotNetId, new NetErrorInfo(NetError.Quit, selfInitiated: false));
+                try { hostSvc.NetHost?.SetHostIsClosed(false); } catch { }
                 GD.Print("[Sts2CombatAI.Bot] Removed AI Teammate from StartRunLobby.");
             }
         }
@@ -316,6 +368,9 @@ public static class VirtualAiPeer
                 return;
             if (lobby.Players.Any(p => p.id == BotNetId))
                 return;
+
+            ModEntry.EnsureHostModelsLoaded();
+            try { hostSvc.NetHost?.SetHostIsClosed(true); } catch { }
 
             if (!hostSvc.ConnectedPeers.Any(p => p.peerId == BotNetId))
                 hostSvc.HandshakeSucceeded(BotNetId, hostSvc.LocalVersion);
@@ -365,12 +420,12 @@ public static class VirtualAiPeer
             if (qtConn != null)
                 harmony.Patch(qtConn, prefix: H(nameof(QualityTrackerOnPeerConnectedPrefix)));
 
-            // 4. CombatStateSynchronizer.StartSync -> reply immediately with Bot's SyncPlayerDataMessage
+            // 4. CombatStateSynchronizer.StartSync -> reply immediately with Bot's SyncPlayerDataMessage (respecting IsDisabled!)
             var startSync = typeof(CombatStateSynchronizer).GetMethod(nameof(CombatStateSynchronizer.StartSync), bfInst);
             if (startSync != null)
                 harmony.Patch(startSync, postfix: H(nameof(CombatStartSyncPostfix)));
 
-            // 5. ActionQueueSynchronizer.RequestEnqueue -> mirror ReadyToBeginEnemyTurnAction & VoteToMoveToNextActAction
+            // 5. ActionQueueSynchronizer.RequestEnqueue -> mirror ReadyToBeginEnemyTurnAction & defer VoteToMoveToNextActAction
             var reqEnq = typeof(ActionQueueSynchronizer).GetMethod(nameof(ActionQueueSynchronizer.RequestEnqueue), bfInst);
             if (reqEnq != null)
                 harmony.Patch(reqEnq, postfix: H(nameof(ActionQueueRequestEnqueuePostfix)));
@@ -388,7 +443,7 @@ public static class VirtualAiPeer
             if (hkEnd != null)
                 harmony.Patch(hkEnd, prefix: H(nameof(HookChoiceEndedPrefix)));
 
-            // 7. Synchronized room exits & treasure chest gold for Bot
+            // 7. Synchronized room exits, treasure chest gold, CrystalSphere, and in-flight async tracking for Bot
             var trRewards = typeof(OneOffSynchronizer).GetMethod(nameof(OneOffSynchronizer.DoLocalTreasureRoomRewards), bfInst);
             if (trRewards != null)
                 harmony.Patch(trRewards, postfix: H(nameof(TreasureChestOpenedPostfix)));
@@ -401,27 +456,76 @@ public static class VirtualAiPeer
             if (restExit != null)
                 harmony.Patch(restExit, postfix: H(nameof(RestSiteExitedPostfix)));
 
-            // 8. Lobby screens: attach Invite AI UI on StartRun, auto-rejoin on LoadRun!
+            var rwLeave = typeof(RewardsSetSynchronizer).GetMethod(nameof(RewardsSetSynchronizer.BeforeLeavingRoom), bfInst);
+            if (rwLeave != null)
+                harmony.Patch(rwLeave, postfix: H(nameof(RewardsBeforeLeavingRoomPostfix)));
+
+            // In-flight task trackers so AiTeammateDriver never double-selects / double-buys / prematurely skips!
+            foreach (var m in typeof(RewardsSetSynchronizer).GetMethods(bfInst))
+            {
+                if (m.Name == "SelectRewardForPlayer" && m.GetParameters().Length == 2 && m.GetParameters()[1].ParameterType == typeof(Reward))
+                {
+                    harmony.Patch(m, postfix: H(nameof(SelectRewardForPlayerPostfix)));
+                    break;
+                }
+            }
+
+            var restChoose = typeof(RestSiteSynchronizer).GetMethod("ChooseOption", bfInst);
+            if (restChoose != null)
+                harmony.Patch(restChoose, postfix: H(nameof(RestSiteChooseOptionPostfix)));
+
+            var merchBuy = typeof(MerchantInventory).GetMethod("TryPurchaseEntryWithIdUnsynchronized", bfInst);
+            if (merchBuy != null)
+                harmony.Patch(merchBuy, postfix: H(nameof(MerchantTryPurchasePostfix)));
+
+            // CrystalSphere minigame auto-divination for Bot
+            var csPlay = typeof(CrystalSphereMinigame).GetMethod(nameof(CrystalSphereMinigame.PlayMinigame), bfInst);
+            if (csPlay != null)
+                harmony.Patch(csPlay, postfix: H(nameof(CrystalSpherePlayPostfix)));
+
+            // 8. Lobby screens: attach/detach Invite AI UI, prevent 3P joins, auto-rejoin on LoadRun, and deterministic RunManager cleanup!
             var charInitHost = typeof(NCharacterSelectScreen).GetMethod(nameof(NCharacterSelectScreen.InitializeMultiplayerAsHost), bfInst);
             if (charInitHost != null)
                 harmony.Patch(charInitHost, postfix: H(nameof(CharSelectInitHostPostfix)));
 
+            var charInitSp = typeof(NCharacterSelectScreen).GetMethod(nameof(NCharacterSelectScreen.InitializeSingleplayer), bfInst);
+            if (charInitSp != null)
+                harmony.Patch(charInitSp, prefix: H(nameof(CharSelectDetachPrefix)));
+
+            var charInitClient = typeof(NCharacterSelectScreen).GetMethod(nameof(NCharacterSelectScreen.InitializeMultiplayerAsClient), bfInst);
+            if (charInitClient != null)
+                harmony.Patch(charInitClient, prefix: H(nameof(CharSelectDetachPrefix)));
+
+            var charBegin = typeof(NCharacterSelectScreen).GetMethod("BeginRun", bfAll);
+            if (charBegin != null)
+                harmony.Patch(charBegin, prefix: H(nameof(CharSelectDetachPrefix)));
+
             var charClean = typeof(NCharacterSelectScreen).GetMethod("CleanUpLobby", bfAll);
             if (charClean != null)
-                harmony.Patch(charClean, prefix: H(nameof(CharSelectCleanUpPrefix)));
+                harmony.Patch(charClean, prefix: H(nameof(CharSelectDetachPrefix)));
 
             var loadInitHost = typeof(NMultiplayerLoadGameScreen).GetMethod(nameof(NMultiplayerLoadGameScreen.InitializeAsHost), bfInst);
             if (loadInitHost != null)
                 harmony.Patch(loadInitHost, postfix: H(nameof(LoadGameInitHostPostfix)));
 
-            // 9. Guarantee Bot stays ready when Host clicks Embark (even if Host changed Ascension/Seed/Modifiers)
-            var startReady = typeof(StartRunLobby).GetMethod("SetLocalPlayerReady", bfInst);
+            // 9. Guarantee Bot stays ready when Host clicks Embark (`SetReady(bool ready)` — NOT SetLocalPlayerReady!)
+            var startReady = typeof(StartRunLobby).GetMethod(nameof(StartRunLobby.SetReady), bfInst);
             if (startReady != null)
-                harmony.Patch(startReady, prefix: H(nameof(StartLobbyLocalReadyPrefix)));
+                harmony.Patch(startReady, prefix: H(nameof(StartLobbySetReadyPrefix)));
 
-            var loadReady = typeof(LoadRunLobby).GetMethod("SetLocalPlayerReady", bfInst);
+            var loadReady = typeof(LoadRunLobby).GetMethod(nameof(LoadRunLobby.SetReady), bfInst);
             if (loadReady != null)
-                harmony.Patch(loadReady, prefix: H(nameof(LoadLobbyLocalReadyPrefix)));
+                harmony.Patch(loadReady, prefix: H(nameof(LoadLobbySetReadyPrefix)));
+
+            // Reject accidental 3rd peer joining while Solo + AI Teammate is active
+            var lobbyClientConn = typeof(StartRunLobby).GetMethod("OnConnectedToClientAsHost", bfInst);
+            if (lobbyClientConn != null)
+                harmony.Patch(lobbyClientConn, prefix: H(nameof(StartLobbyOnClientConnectedPrefix)));
+
+            // 10. Deterministic cleanup when leaving any run (Victory / Defeat / Abandon / Main Menu)
+            var runClean = typeof(RunManager).GetMethod(nameof(RunManager.CleanUp), bfInst);
+            if (runClean != null)
+                harmony.Patch(runClean, postfix: H(nameof(RunManagerCleanUpPostfix)));
 
             GD.Print("[Sts2CombatAI.Bot] VirtualAiPeer hooks installed successfully.");
         }
@@ -440,10 +544,7 @@ public static class VirtualAiPeer
         return false;
     }
 
-    static bool TransportSendToClientPrefix(ulong peerId)
-    {
-        return !IsBotId(peerId);
-    }
+    static bool TransportSendToClientPrefix(ulong peerId) => !IsBotId(peerId);
 
     static bool TransportDisconnectClientPrefix(NetHost __instance, ulong peerId, NetError reason)
     {
@@ -457,15 +558,13 @@ public static class VirtualAiPeer
         return false;
     }
 
-    static bool QualityTrackerOnPeerConnectedPrefix(ulong peerId)
-    {
-        return !IsBotId(peerId);
-    }
+    static bool QualityTrackerOnPeerConnectedPrefix(ulong peerId) => !IsBotId(peerId);
 
-    static void CombatStartSyncPostfix()
+    static void CombatStartSyncPostfix(CombatStateSynchronizer __instance)
     {
         try
         {
+            if (__instance == null || __instance.IsDisabled) return;
             var rs = RunManager.Instance?.DebugOnlyGetState();
             var bot = GetBotPlayer(rs);
             if (bot == null) return;
@@ -495,7 +594,8 @@ public static class VirtualAiPeer
             }
             else if (action is VoteToMoveToNextActAction voteAct)
             {
-                EnqueueBotAction(new VoteToMoveToNextActAction(bot, voteAct.CurrentActIndex));
+                // Defer if Bot is still claiming Boss Relic / Card Reward so Boss Rewards are never forfeited!
+                AiTeammateDriver.OnHostVotedNextAct(voteAct.CurrentActIndex);
             }
         }
         catch (Exception ex)
@@ -521,12 +621,16 @@ public static class VirtualAiPeer
         }
     }
 
-    static void HookChoiceBegunPostfix(HookPlayerChoiceContext __instance)
+    static void HookChoiceBegunPostfix(HookPlayerChoiceContext __instance, Player chooser)
     {
         try
         {
-            if (__instance == null || !__instance.OwnerId.HasValue || !IsBotId(__instance.OwnerId.Value) || !IsBotInActiveRun)
-                return;
+            if (__instance == null || !IsBotInActiveRun) return;
+            bool isBot = (chooser != null && IsBotId(chooser.NetId))
+                      || (__instance.GameAction != null && IsBotId(__instance.GameAction.OwnerId))
+                      || (__instance.OwnerId.HasValue && IsBotId(__instance.OwnerId.Value));
+            if (!isBot) return;
+
             var tcs = FHookPausedTcs?.GetValue(__instance) as TaskCompletionSource;
             if (tcs != null && tcs.Task.IsCompleted)
             {
@@ -560,7 +664,8 @@ public static class VirtualAiPeer
     {
         var ga = ctx.GameAction;
         if (ga == null || !IsBotId(ga.OwnerId)) return;
-        if (!ga.Id.HasValue && _enqueuedBotHookIds.Add(ga.HookId))
+        // Stateless check: ActionQueueSet.EnqueueWithoutSynchronizing assigns ga.Id synchronously.
+        if (!ga.Id.HasValue)
         {
             RunManager.Instance?.ActionQueueSynchronizer?.RequestEnqueueHookAction(ga);
         }
@@ -625,24 +730,127 @@ public static class VirtualAiPeer
         }
     }
 
-    static void CharSelectInitHostPostfix(NCharacterSelectScreen __instance)
+    static void RewardsBeforeLeavingRoomPostfix()
     {
         try
         {
-            AiLobbyPanel.AttachToScreen(__instance);
+            if (!IsBotInActiveRun) return;
+            AiTeammateDriver.SkipAllOrphanedBotRewards();
         }
         catch (Exception ex)
         {
-            GD.PrintErr($"[Sts2CombatAI.Bot] CharSelectInitHostPostfix err: {ex.Message}");
+            GD.PrintErr($"[Sts2CombatAI.Bot] RewardsBeforeLeavingRoomPostfix err: {ex.Message}");
         }
     }
 
-    static void CharSelectCleanUpPrefix(NCharacterSelectScreen __instance)
+    static void SelectRewardForPlayerPostfix(Reward reward, Task<bool> __result)
     {
         try
         {
-            AiLobbyPanel.DetachFromScreen(__instance);
+            if (reward?.Player != null && IsBotId(reward.Player.NetId) && __result != null)
+                AiTeammateDriver.TrackBotRewardTask(__result);
         }
+        catch { }
+    }
+
+    static void RestSiteChooseOptionPostfix(Player player, Task<bool> __result)
+    {
+        try
+        {
+            if (player != null && IsBotId(player.NetId) && __result != null)
+                AiTeammateDriver.TrackBotRestTask(__result);
+        }
+        catch { }
+    }
+
+    static void MerchantTryPurchasePostfix(MerchantInventory __instance, Task<bool> __result)
+    {
+        try
+        {
+            if (__instance?.Player != null && IsBotId(__instance.Player.NetId) && __result != null)
+                AiTeammateDriver.TrackBotMerchantTask(__result);
+        }
+        catch { }
+    }
+
+    static void CrystalSpherePlayPostfix(CrystalSphereMinigame __instance, ref Task __result)
+    {
+        try
+        {
+            if (__instance?.Owner == null || !IsBotId(__instance.Owner.NetId)) return;
+            __result = RunBotCrystalSphereAsync(__instance, __result);
+        }
+        catch (Exception ex)
+        {
+            GD.PrintErr($"[Sts2CombatAI.Bot] CrystalSpherePlayPostfix err: {ex.Message}");
+        }
+    }
+
+    static async Task RunBotCrystalSphereAsync(CrystalSphereMinigame mg, Task origTask)
+    {
+        try
+        {
+            await origTask;
+            mg.SetTool(CrystalSphereMinigame.CrystalSphereToolType.Big);
+            int guard = 0;
+            while (!mg.IsFinished && guard++ < 20)
+            {
+                var sz = mg.GridSize;
+                CrystalSphereCell? bestCell = null;
+                int bestScore = -1;
+                for (int x = 0; x < sz.X; x++)
+                {
+                    for (int y = 0; y < sz.Y; y++)
+                    {
+                        var c = mg.cells[x, y];
+                        if (c == null || !c.IsHidden) continue;
+                        int score = 0;
+                        for (int dx = -1; dx <= 1; dx++)
+                        {
+                            for (int dy = -1; dy <= 1; dy++)
+                            {
+                                int nx = x + dx, ny = y + dy;
+                                if (nx >= 0 && nx < sz.X && ny >= 0 && ny < sz.Y && mg.cells[nx, ny]?.IsHidden == true)
+                                    score += (dx == 0 && dy == 0) ? 2 : 1;
+                            }
+                        }
+                        if (score > bestScore)
+                        {
+                            bestScore = score;
+                            bestCell = c;
+                        }
+                    }
+                }
+                if (bestCell == null) break;
+                mg.SetHoveredCell(bestCell);
+                await mg.CellClicked(bestCell);
+            }
+
+            if (FCsRevealed?.GetValue(mg) is List<CrystalSphereItem> revealed)
+            {
+                var ser = revealed.Select(r => r.ToSerializable()).ToList();
+                InjectFromBotActive(new CrystalSphereRewardsMessage
+                {
+                    Location = GetCurrentRunLocation(),
+                    rewards = ser,
+                });
+            }
+        }
+        catch (Exception ex)
+        {
+            GD.PrintErr($"[Sts2CombatAI.Bot] RunBotCrystalSphereAsync err: {ex.Message}");
+        }
+    }
+
+    static void CharSelectInitHostPostfix(NCharacterSelectScreen __instance)
+    {
+        try { AiLobbyPanel.AttachToScreen(__instance); }
+        catch (Exception ex) { GD.PrintErr($"[Sts2CombatAI.Bot] CharSelectInitHostPostfix err: {ex.Message}"); }
+    }
+
+    static void CharSelectDetachPrefix(NCharacterSelectScreen __instance)
+    {
+        try { AiLobbyPanel.DetachFromScreen(__instance); }
         catch { }
     }
 
@@ -659,8 +867,9 @@ public static class VirtualAiPeer
         }
     }
 
-    static void StartLobbyLocalReadyPrefix(StartRunLobby __instance)
+    static void StartLobbySetReadyPrefix(StartRunLobby __instance, bool ready)
     {
+        if (!ready) return;
         try
         {
             var botLp = GetBotLobbyPlayer(__instance);
@@ -670,8 +879,9 @@ public static class VirtualAiPeer
         catch { }
     }
 
-    static void LoadLobbyLocalReadyPrefix(LoadRunLobby __instance)
+    static void LoadLobbySetReadyPrefix(LoadRunLobby __instance, bool ready)
     {
+        if (!ready) return;
         try
         {
             if (__instance?.NetService is not NetHostGameService hostSvc) return;
@@ -684,6 +894,33 @@ public static class VirtualAiPeer
                 }
             }
         }
+        catch { }
+    }
+
+    static bool StartLobbyOnClientConnectedPrefix(StartRunLobby __instance, ulong playerId)
+    {
+        // If AI Teammate is already in the lobby, reject accidental 3rd real peers cleanly with LobbyFull
+        // (avoids turning a 2P AI run into a frozen 3P run).
+        if (!IsBotId(playerId) && IsBotInLobby(__instance) && __instance.NetService is NetHostGameService hostSvc)
+        {
+            try
+            {
+                hostSvc.SendMessage(new InitialGameInfoMessage
+                {
+                    connectionFailureReason = ConnectionFailureReason.LobbyFull,
+                }, playerId);
+                hostSvc.DisconnectClient(playerId, NetError.LobbyFull, now: false);
+                GD.Print($"[Sts2CombatAI.Bot] Rejected 3rd peer {playerId} while AI Teammate is active in 2P lobby.");
+                return false;
+            }
+            catch { }
+        }
+        return true;
+    }
+
+    static void RunManagerCleanUpPostfix()
+    {
+        try { CoopCoordinator.Shutdown(); }
         catch { }
     }
 }

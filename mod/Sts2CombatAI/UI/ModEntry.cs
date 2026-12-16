@@ -17,6 +17,8 @@ namespace Sts2CombatAI;
 public static class ModEntry
 {
     static bool _initialized;
+    static bool _hostModelsLoaded;
+    static string _modDir = ".";
     static Harmony? _harmony;
     static AdvisorOverlay? _overlay;
 
@@ -26,7 +28,52 @@ public static class ModEntry
         _initialized = true;
         try
         {
-            string modDir = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location) ?? ".";
+            _modDir = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location) ?? ".";
+
+            _harmony = new Harmony("com.sts2rl.combat_ai_v31");
+            E2Ev3ScreenHooks.Install(_harmony);
+            Coop.CoopSts2Transport.InstallHooks(_harmony);
+            Coop.VirtualAiPeer.InstallHooks(_harmony);
+            Coop.AiTeammateChoiceResponder.InstallHooks(_harmony);
+            Coop.CoopCoordinator.Initialize(_modDir);
+
+            var post = typeof(ModEntry).GetMethod(nameof(OnNodeReady), BindingFlags.Static | BindingFlags.NonPublic)!;
+            var bf = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
+
+            var onGameReady = typeof(NGame).GetMethod("_Ready", bf);
+            if (onGameReady != null)
+                _harmony.Patch(onGameReady, postfix: new HarmonyMethod(post));
+
+            var onRunReady = typeof(NRun).GetMethod("_Ready", bf);
+            if (onRunReady != null)
+                _harmony.Patch(onRunReady, postfix: new HarmonyMethod(post));
+
+            if (Coop.CoopCoordinator.ConfiguredRole == "guest")
+            {
+                // A4 P1-6: Thin Guest mode skips loading local models at startup (lazy-loaded if hosting AI Teammate!)
+                GD.Print("[Sts2CombatAI] Configured as 2P Guest -> deferred loading local 1P/2P neural models.");
+            }
+            else
+            {
+                EnsureHostModelsLoaded();
+            }
+
+            if (NGame.Instance != null)
+                EnsureOverlayAttached(NGame.Instance);
+        }
+        catch (Exception ex)
+        {
+            GD.PrintErr($"[Sts2CombatAI] Init failed: {ex}");
+        }
+    }
+
+    public static void EnsureHostModelsLoaded()
+    {
+        if (_hostModelsLoaded) return;
+        _hostModelsLoaded = true;
+        try
+        {
+            string modDir = _modDir;
             string? unifiedBin = Path.Combine(modDir, "all_6char_a10_e2e_v40_stsn26.bin");
             if (!File.Exists(unifiedBin)) unifiedBin = Path.Combine(modDir, "unified_a10_e2e_v40_stsn26.bin");
             if (!File.Exists(unifiedBin)) unifiedBin = null;
@@ -51,72 +98,40 @@ public static class ModEntry
             string? defectBin = Path.Combine(modDir, "defect_a10_e2e_v31_stsn25.bin");
             if (!File.Exists(defectBin)) defectBin = null;
 
-            _harmony = new Harmony("com.sts2rl.combat_ai_v31");
-            E2Ev3ScreenHooks.Install(_harmony);
-            Coop.CoopSts2Transport.InstallHooks(_harmony);
-            Coop.VirtualAiPeer.InstallHooks(_harmony);
-            Coop.AiTeammateChoiceResponder.InstallHooks(_harmony);
-            Coop.CoopCoordinator.Initialize(modDir);
-
-            var post = typeof(ModEntry).GetMethod(nameof(OnNodeReady), BindingFlags.Static | BindingFlags.NonPublic)!;
-            var bf = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
-
-            var onGameReady = typeof(NGame).GetMethod("_Ready", bf);
-            if (onGameReady != null)
-                _harmony.Patch(onGameReady, postfix: new HarmonyMethod(post));
-
-            var onRunReady = typeof(NRun).GetMethod("_Ready", bf);
-            if (onRunReady != null)
-                _harmony.Patch(onRunReady, postfix: new HarmonyMethod(post));
-
-            if (Coop.CoopCoordinator.ConfiguredRole == "guest")
+            if (unifiedBin != null)
             {
-                // A4 P1-6: Thin Guest mode never loads 1P or 2P native neural weights locally!
-                GD.Print("[Sts2CombatAI] Configured as 2P Guest -> skipped loading local 1P/2P neural models.");
+                E2Ev3ModAdvisor.InitUnified(unifiedBin, useInt8: 1);
+                GD.Print($"[Sts2CombatAI] Loaded E2E v4.0 Unified 6-Char Foundation model: {unifiedBin}");
+            }
+            else if (ironcladBin != null || silentBin != null || foolBin != null || necroBin != null || regentBin != null || defectBin != null)
+            {
+                E2Ev3ModAdvisor.InitHexa(ironcladBin, silentBin, foolBin, necroBin, regentBin, defectBin, useInt8: 0);
+                GD.Print($"[Sts2CombatAI] Loaded E2E v3.1 models: Ironclad={ironcladBin ?? "none"}, Silent={silentBin ?? "none"}, Fool={foolBin ?? "none"}, Necrobinder={necroBin ?? "none"}, Regent={regentBin ?? "none"}, Defect={defectBin ?? "none"}");
             }
             else
             {
-                if (unifiedBin != null)
-                {
-                    // v4.0 Unified 6-Character Foundation Model (STSN v26 INT8, ~5ms/eval on CPU, zero GPU required)
-                    E2Ev3ModAdvisor.InitUnified(unifiedBin, useInt8: 1);
-                    GD.Print($"[Sts2CombatAI] Loaded E2E v4.0 Unified 6-Char Foundation model: {unifiedBin}");
-                }
-                else if (ironcladBin != null || silentBin != null || foolBin != null || necroBin != null || regentBin != null || defectBin != null)
-                {
-                    // Default useInt8=0 (Exact FP32, ~5ms/eval, exact parity with A10 real-game benchmarks)
-                    E2Ev3ModAdvisor.InitHexa(ironcladBin, silentBin, foolBin, necroBin, regentBin, defectBin, useInt8: 0);
-                    GD.Print($"[Sts2CombatAI] Loaded E2E v3.1 models: Ironclad={ironcladBin ?? "none"}, Silent={silentBin ?? "none"}, Fool={foolBin ?? "none"}, Necrobinder={necroBin ?? "none"}, Regent={regentBin ?? "none"}, Defect={defectBin ?? "none"}");
-                }
-                else
-                {
-                    GD.Print($"[Sts2CombatAI] No local 1P model files in {modDir} (OK for 2P Thin Guest mode).");
-                }
-
-                // Auto-load native C++20 INT8 STSN-2P (v27) on Host PC (zero Python, zero GPU!)
-                string? coopBin = Path.Combine(modDir, "coop_2p_a10_v1_stsn27_int8.bin");
-                if (!File.Exists(coopBin))
-                {
-                    coopBin = null;
-                    try
-                    {
-                        var found = Directory.GetFiles(modDir, "coop_2p*.bin");
-                        if (found.Length > 0) coopBin = found[0];
-                    }
-                    catch { }
-                }
-                if (coopBin != null)
-                {
-                    Coop.CoopNativeCore.Init(coopBin, useInt8: 1);
-                }
+                GD.Print($"[Sts2CombatAI] No local 1P model files in {modDir} (OK for 2P-only / Thin Guest mode).");
             }
 
-            if (NGame.Instance != null)
-                EnsureOverlayAttached(NGame.Instance);
+            string? coopBin = Path.Combine(modDir, "coop_2p_a10_v1_stsn27_int8.bin");
+            if (!File.Exists(coopBin))
+            {
+                coopBin = null;
+                try
+                {
+                    var found = Directory.GetFiles(modDir, "coop_2p*.bin");
+                    if (found.Length > 0) coopBin = found[0];
+                }
+                catch { }
+            }
+            if (coopBin != null)
+            {
+                Coop.CoopNativeCore.Init(coopBin, useInt8: 1);
+            }
         }
         catch (Exception ex)
         {
-            GD.PrintErr($"[Sts2CombatAI] Init failed: {ex}");
+            GD.PrintErr($"[Sts2CombatAI] EnsureHostModelsLoaded failed: {ex}");
         }
     }
 

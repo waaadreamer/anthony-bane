@@ -242,6 +242,13 @@ public sealed class CoopHostServer : IDisposable
             h = (h ^ cs.RoundNumber) * 1099511628211L;
             h = (h ^ (int)cs.CurrentSide) * 1099511628211L;
             h = (h ^ (cm.IsEnemyTurnStarted ? 1 : 0)) * 1099511628211L;
+            try
+            {
+                int histCnt = 0;
+                foreach (var _ in cm.History.Entries) histCnt++;
+                h = (h ^ histCnt) * 1099511628211L;
+            }
+            catch { }
             for (int i = 0; i < 2; i++)
             {
                 var p = rs.Players[i];
@@ -253,6 +260,21 @@ public sealed class CoopHostServer : IDisposable
                 h = (h ^ (cm.IsPlayerReadyToEndTurn(p) ? 1 : 0)) * 1099511628211L;
                 h = (h ^ (pcs?.DrawPile?.Cards?.Count ?? 0)) * 1099511628211L;
                 h = (h ^ (pcs?.DiscardPile?.Cards?.Count ?? 0)) * 1099511628211L;
+                h = (h ^ (pcs?.OrbQueue?.Orbs?.Count ?? 0)) * 1099511628211L;
+                h = (h ^ (pcs?.AvailableArrowCount ?? 0)) * 1099511628211L;
+                if (p.Osty is { } osty)
+                {
+                    h = (h ^ (osty.IsAlive ? 1 : 0)) * 1099511628211L;
+                    h = (h ^ osty.CurrentHp) * 1099511628211L;
+                }
+                if (p.Creature?.Powers != null)
+                {
+                    foreach (var pw in p.Creature.Powers)
+                    {
+                        h = (h ^ (pw.Id?.Entry?.GetHashCode() ?? 0)) * 1099511628211L;
+                        h = (h ^ pw.Amount) * 1099511628211L;
+                    }
+                }
                 var hand = pcs?.Hand?.Cards;
                 int nh = hand?.Count ?? 0;
                 h = (h ^ nh) * 1099511628211L;
@@ -263,7 +285,7 @@ public sealed class CoopHostServer : IDisposable
                         var c = hand[k];
                         h = (h ^ (c.Id?.Entry?.GetHashCode() ?? 0)) * 1099511628211L;
                         h = (h ^ (c.IsUpgraded ? 1 : 0)) * 1099511628211L;
-                        h = (h ^ (c.EnergyCost?.GetWithModifiers(MegaCrit.Sts2.Core.Entities.Cards.CostModifiers.Local) ?? -9)) * 1099511628211L;
+                        h = (h ^ (c.EnergyCost?.GetWithModifiers(MegaCrit.Sts2.Core.Entities.Cards.CostModifiers.All) ?? -9)) * 1099511628211L;
                     }
                 }
                 int np = p.PotionSlots.Count;
@@ -282,6 +304,14 @@ public sealed class CoopHostServer : IDisposable
                 h = (h ^ (e.IsAlive ? 1 : 0)) * 1099511628211L;
                 h = (h ^ e.CurrentHp) * 1099511628211L;
                 h = (h ^ e.Block) * 1099511628211L;
+                if (e.Powers != null)
+                {
+                    foreach (var pw in e.Powers)
+                    {
+                        h = (h ^ (pw.Id?.Entry?.GetHashCode() ?? 0)) * 1099511628211L;
+                        h = (h ^ pw.Amount) * 1099511628211L;
+                    }
+                }
             }
 
             if (h != _lastCombatFp)
@@ -613,7 +643,8 @@ public sealed class CoopHostServer : IDisposable
 
         // R2 L4 P1-2 FIX: Dispatch to Guest AFTER releasing _inferSem & _evalBusy so a stalled Guest NEVER freezes Host AI!
         // Never overwrite Guest's active macro/modal advice with a combat action_cmd!
-        if (cmdToSend != null && !suppressGuestCombatSend && !_disposed)
+        // Skip wasteful JSON serialization & outbound queueing in local AI Teammate mode (zero remote Guest!)
+        if (cmdToSend != null && !suppressGuestCombatSend && !_disposed && !VirtualAiPeer.IsBotInActiveRun)
         {
             lock (_guestLock) { _sentWaitToGuest = false; }
             _ = SendToGuestAsync(cmdToSend);

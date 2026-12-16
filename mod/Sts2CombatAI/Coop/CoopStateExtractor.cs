@@ -1107,7 +1107,7 @@ public static class CoopStateExtractor
                     var card = hand[hi];
                     int effEnergyCost = (card.EnergyCost?.CostsX == true)
                         ? -1
-                        : Math.Max(0, card.EnergyCost?.GetWithModifiers(CostModifiers.Local) ?? 0);
+                        : Math.Max(0, card.EnergyCost?.GetWithModifiers(CostModifiers.All) ?? 0);
                     string cTitle = card.Title ?? card.Id?.Entry ?? $"hand[{hi}]";
                     TargetType tt = card.TargetType;
 
@@ -1156,8 +1156,8 @@ public static class CoopStateExtractor
                     }
                     else if (tt == TargetType.AnyPlayer)
                     {
-                        // R2 L4 P1-8: Avoid colliding JointActionId; target Self (fallback Ally only if Self invalid).
-                        if (player.Creature != null && card.CanPlayTargeting(player.Creature))
+                        // Verified against sts2.dll CardModel.IsValidTarget: AnyPlayer cards accept null target (and reject non-null).
+                        if (card.CanPlayTargeting(null) || (player.Creature != null && card.CanPlayTargeting(player.Creature)))
                         {
                             int localAct = 1 + hi * 6;
                             cands.Add(new CoopLegalCandidateSnap
@@ -1216,8 +1216,8 @@ public static class CoopStateExtractor
                 }
             }
 
-            // A4 P1-2: Combat potion candidates (Self/Enemy + AnyPlayer targeting Ally!)
-            bool potionsLocked = RunManager.Instance?.IsPotionUseLocked == true;
+            // A4 P1-2: Combat potion candidates (Self/Enemy + AnyPlayer/AnyAlly targeting Ally!)
+            bool potionsLocked = RunManager.Instance?.IsPotionUseLocked == true || !player.CanUseOrRemovePotions;
             if (!potionsLocked)
             {
                 int npSlots = Math.Min(player.PotionSlots.Count, 10);
@@ -1271,7 +1271,7 @@ public static class CoopStateExtractor
                                 Label = $"P{slot}: {pTitle}",
                             });
                         }
-                        if (pot.TargetType == TargetType.AnyPlayer && allyAlive && allyPlayer.Creature != null &&
+                        if ((pot.TargetType == TargetType.AnyPlayer || pot.TargetType == TargetType.AnyAlly) && allyAlive && allyPlayer.Creature != null &&
                             pot.IsValidTarget(allyPlayer.Creature))
                         {
                             int ally = slot ^ 1;

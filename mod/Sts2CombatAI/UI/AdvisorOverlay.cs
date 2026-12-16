@@ -74,6 +74,10 @@ public sealed class AdvisorOverlay
     long _last2pMacroFp = long.MinValue;
     long _last2pCombatHudFp = long.MinValue;
     AdviceResult? _cached2pMacroRes;
+    float _last2pWinProb = -1f;
+    ulong _last2pCombatNullMs;
+    bool _wasActive2P;
+    int _lastBtnStyleHash = int.MinValue;
     bool _forceRefresh = true;
 
     bool _dragging;
@@ -513,6 +517,27 @@ public sealed class AdvisorOverlay
 
     void RefreshButtonLabels()
     {
+        int styleHash = HashCode.Combine(
+            E2Ev3Loc.CurrentLanguage,
+            _highlighter.Enabled,
+            _mctsSims,
+            _expanded,
+            Coop.CoopCoordinator.ConfiguredRole,
+            Coop.CoopCoordinator.IsHostRole,
+            Coop.CoopCoordinator.Config.AiFollowHost,
+            HashCode.Combine(Coop.CoopCoordinator.Config.AiPaceMs, _autoPlayer.Mode, _autoPlayer.ContinuousLoop));
+
+        if (_autoStatusLbl != null && GodotObject.IsInstanceValid(_autoStatusLbl))
+        {
+            string stTxt = _autoPlayer.ContinuousLoop ? _autoPlayer.FormatLoopSummary() : "";
+            bool showSt = !string.IsNullOrEmpty(stTxt);
+            _autoStatusLbl.Visible = showSt;
+            if (showSt) _autoStatusLbl.Text = stTxt;
+        }
+
+        if (styleHash == _lastBtnStyleHash) return;
+        _lastBtnStyleHash = styleHash;
+
         if (_hlBtn != null)
         {
             _hlBtn.Text = _highlighter.Enabled ? E2Ev3Loc.T("高亮:开", "HL:On") : E2Ev3Loc.T("高亮:关", "HL:Off");
@@ -704,7 +729,7 @@ public sealed class AdvisorOverlay
                 _lastPollMs = 0;
             }
         }
-        if (f9 && !_prevF9)
+        if (!is2P && f9 && !_prevF9)
             OnToggleMcts();
 
         if (f10 && !_prevF10)
@@ -970,6 +995,7 @@ public sealed class AdvisorOverlay
         PollHotkeys();
         if (Coop.CoopCoordinator.IsActive2P)
         {
+            _wasActive2P = true;
             if (_autoPlayer.Mode != AutoPlayMode.Idle)
             {
                 _autoPlayer.Stop("");
@@ -1073,6 +1099,8 @@ public sealed class AdvisorOverlay
 
             if (coopRes != null && coopRes.Options.Count > 0)
             {
+                _last2pCombatNullMs = 0;
+                if (coopRes.VWin >= 0f) _last2pWinProb = coopRes.VWin;
                 if (_winChart.RootControl != null && GodotObject.IsInstanceValid(_winChart.RootControl))
                     _winChart.RootControl.Visible = true;
                 if (rs2p != null && me2p != null) _winChart.Record(rs2p, me2p, coopRes);
@@ -1086,12 +1114,16 @@ public sealed class AdvisorOverlay
                      (!inCombat2p || topOv2p != null || (hand2p?.IsInCardSelection == true)) &&
                      rs2p != null && me2p != null && E2Ev3ModAdvisor.IsReadyFor2P)
             {
+                _last2pCombatNullMs = 0;
                 // Host: evaluate macro/modal screens ONLY when fingerprint changes (eliminates idle 7 FPS CPU burn!)
                 long fp2p = ComputeStateFingerprint(rs2p, me2p, topOv2p, hand2p, 0, _expanded, isPlay2p);
                 if (rs2p.Players.Count == 2)
                 {
                     var ally2p = rs2p.Players[0].NetId == me2p.NetId ? rs2p.Players[1] : rs2p.Players[0];
-                    fp2p = HashCode.Combine(fp2p, ally2p.Creature?.CurrentHp ?? 0, ally2p.Gold, ally2p.Deck?.Cards?.Count ?? 0, ally2p.Relics?.Count ?? 0);
+                    int allyRestOpts = rs2p.CurrentRoom is RestSiteRoom
+                        ? (RunManager.Instance?.RestSiteSynchronizer?.GetOptionsForPlayer(ally2p)?.Count ?? -1)
+                        : -1;
+                    fp2p = HashCode.Combine(fp2p, ally2p.Creature?.CurrentHp ?? 0, ally2p.Gold, ally2p.Deck?.Cards?.Count ?? 0, ally2p.Relics?.Count ?? 0, allyRestOpts);
                 }
                 AdviceResult? macroRes = _cached2pMacroRes;
                 if (fp2p != _last2pMacroFp || macroRes == null)
@@ -1104,6 +1136,15 @@ public sealed class AdvisorOverlay
                         macroRes = null;
                     }
                     _cached2pMacroRes = macroRes;
+                }
+                if (macroRes != null && macroRes.VWin >= 0f)
+                {
+                    _last2pWinProb = macroRes.VWin;
+                    if (_statusLbl != null && GodotObject.IsInstanceValid(_statusLbl))
+                    {
+                        string winPart = $"{E2Ev3Loc.T("胜率", "Win")} {macroRes.VWin * 100f:F1}%";
+                        _statusLbl.Text = string.IsNullOrEmpty(coopSummary) ? winPart : $"{coopSummary} | {winPart}";
+                    }
                 }
                 if (macroRes != null && macroRes.Options.Count > 0)
                 {
@@ -1127,14 +1168,35 @@ public sealed class AdvisorOverlay
                 if (_winChart.RootControl != null && GodotObject.IsInstanceValid(_winChart.RootControl))
                     _winChart.RootControl.Visible = true;
                 if (rs2p != null && me2p != null) _winChart.Record(rs2p, me2p, null);
-                HideAllRows();
+                // Always clear in-scene highlights immediately when decision is null (never show stale highlight!).
+                // Keep HUD rows & Win Rate steady for a brief 180ms grace window during mid-combat re-eval to eliminate flicker!
                 _highlighter.Clear();
+                if (_last2pWinProb >= 0f && _statusLbl != null && GodotObject.IsInstanceValid(_statusLbl) &&
+                    !string.IsNullOrEmpty(coopSummary) && !coopSummary.Contains("%"))
+                {
+                    _statusLbl.Text = $"{coopSummary} | {E2Ev3Loc.T("胜率", "Win")} {_last2pWinProb * 100f:F1}%";
+                }
+                bool briefCombatReeval = inCombat2p && !isEnemyTurn2p && topOv2p == null;
+                if (briefCombatReeval)
+                {
+                    if (_last2pCombatNullMs == 0) _last2pCombatNullMs = now2p;
+                    if (now2p - _last2pCombatNullMs >= 180)
+                        HideAllRows();
+                }
+                else
+                {
+                    _last2pCombatNullMs = 0;
+                    HideAllRows();
+                }
             }
             return;
         }
-        else if (Coop.CoopCoordinator.HasRunningSession)
+        else if (Coop.CoopCoordinator.HasRunningSession || _wasActive2P)
         {
-            // A4 P1-1: Tear down HostServer / GuestClient immediately upon leaving a 2P run!
+            // A4 P1-1: Tear down HostServer / GuestClient & AI teammate tracking immediately upon leaving a 2P run!
+            _wasActive2P = false;
+            _last2pWinProb = -1f;
+            _last2pCombatNullMs = 0;
             Coop.CoopCoordinator.Shutdown();
             _last2pMacroFp = long.MinValue;
             _cached2pMacroRes = null;

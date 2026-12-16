@@ -807,6 +807,9 @@ public static unsafe partial class E2Ev3ModAdvisor
         if (canFinish && (mode == 5 || mode == 6 || mode == 28 || prefs.MaxSelect > 1 || prefs.MinSelect == 0))
             chs.candidates[nCand++] = 0xFF;
         chs.num_candidates = nCand;
+        EnsureRunStatePtr();
+        if (!SelectActiveNet(me, out _) || _net == IntPtr.Zero || _rsPtr == IntPtr.Zero)
+            return new AdviceResult(E2Ev3Loc.HandChoiceModeTag(mode), -1f, "", new List<RankedOption>());
         e2e_v2_sync_live_choice(_rsPtr, ref chs);
         e2e_v2_eval_run_state(_rsPtr, _net, out _, out _, out int nc, _candActs, _candSem, _candProbs, _candLogits, out float vWin, out _, out _);
 
@@ -943,6 +946,9 @@ public static unsafe partial class E2Ev3ModAdvisor
             }
         }
         chs.num_candidates = nCand;
+        EnsureRunStatePtr();
+        if (!SelectActiveNet(me, out _) || _net == IntPtr.Zero || _rsPtr == IntPtr.Zero)
+            return new AdviceResult(E2Ev3Loc.PileChoiceModeTag(mode), -1f, "", new List<RankedOption>());
         e2e_v2_sync_live_choice(_rsPtr, ref chs);
         e2e_v2_eval_run_state(_rsPtr, _net, out _, out _, out int nc, _candActs, _candSem, _candProbs, _candLogits, out float vWin, out _, out _);
 
@@ -969,6 +975,9 @@ public static unsafe partial class E2Ev3ModAdvisor
         IReadOnlyList<CardModel> cards, IEnumerable<CardModel> alreadySelected,
         bool canSkip, ActiveSelectContext? ctx)
     {
+        EnsureRunStatePtr();
+        if (!SelectActiveNet(me, out _) || _net == IntPtr.Zero || _rsPtr == IntPtr.Zero)
+            return new AdviceResult(E2Ev3Loc.T("发现选牌", "Discover"), -1f, "", new List<RankedOption>());
         SyncCombatIntoRun(s, me, cs);
         string src = (ctx?.Source?.Id.Entry ?? "").ToUpperInvariant();
         string pk = (ctx?.PromptKey ?? "").ToUpperInvariant();
@@ -1016,10 +1025,11 @@ public static unsafe partial class E2Ev3ModAdvisor
         }
 
         var exhPile = me.PlayerCombatState!.ExhaustPile.Cards;
+        var meActiveRelic = E2Ev3ScreenHooks.GetActiveRelic(me);
         bool isExhume = src.Contains("EXHUME") || avail.Any(c => exhPile.Contains(c));
-        bool isToolbox = src.Contains("TOOLBOX") || E2Ev3ScreenHooks.ActiveRelic is Toolbox ||
+        bool isToolbox = src.Contains("TOOLBOX") || meActiveRelic is Toolbox ||
             (cs.RoundNumber == 1 && avail.Count == 3 && me.Relics.Any(r => !r.IsMelted && r is Toolbox));
-        bool isParadox = src.Contains("CHOICES_PARADOX") || pk.Contains("CHOICES_PARADOX") || E2Ev3ScreenHooks.ActiveRelic is ChoicesParadox ||
+        bool isParadox = src.Contains("CHOICES_PARADOX") || pk.Contains("CHOICES_PARADOX") || meActiveRelic is ChoicesParadox ||
             (cs.RoundNumber == 1 && avail.Count == 5 && me.Relics.Any(r => !r.IsMelted && r is ChoicesParadox));
         int quasarInFlight = 0;
         foreach (var h in CombatManager.Instance.History.Entries)
@@ -1183,6 +1193,8 @@ public static unsafe partial class E2Ev3ModAdvisor
                 r.offer_card_rarity[j] = CardRarityByte(cm);
             }
             SyncLiveRun(_rsPtr, s, me, ref r, IntPtr.Zero, IntPtr.Zero, cardRewardCanReroll: canReroll ? 1 : 0);
+            if (!SelectActiveNet(me, out _) || _net == IntPtr.Zero || _rsPtr == IntPtr.Zero)
+                return new AdviceResult(tag, -1f, "", ranked);
             e2e_v2_eval_run_state(_rsPtr, _net, out _, out _, out int nc, _candActs, _candSem, _candProbs, _candLogits, out vWinOut, out _, out _);
             for (int k = 0; k < Math.Min(nc, 64); k++)
             {
@@ -1215,6 +1227,8 @@ public static unsafe partial class E2Ev3ModAdvisor
                     rB.offer_card_rarity[j] = CardRarityByte(cm);
                 }
                 SyncLiveRun(_rsPtr, s, me, ref rB, IntPtr.Zero, IntPtr.Zero, cardRewardCanReroll: canReroll ? 1 : 0);
+                if (!SelectActiveNet(me, out _) || _net == IntPtr.Zero || _rsPtr == IntPtr.Zero)
+                    break;
                 e2e_v2_eval_run_state(_rsPtr, _net, out _, out _, out int ncB, _candActs, _candSem, _candProbs, _candLogits, out float vwB, out _, out _);
                 vWinOut = vwB;
                 float skipL = 0f;
@@ -1322,14 +1336,15 @@ public static unsafe partial class E2Ev3ModAdvisor
         string src = (ctx?.Source?.Id.Entry ?? "").ToUpperInvariant();
         string pk = (ctx?.PromptKey ?? prefs.Prompt?.LocEntryKey ?? "").ToUpperInvariant();
         string pm = (ctx?.Method ?? "").ToUpperInvariant();
+        var meDeckRelic = E2Ev3ScreenHooks.GetActiveRelic(me);
         int purpose = purposeOverride;
         if (purpose <= 0)
         {
-            if (src.Contains("CLAWS") || E2Ev3ScreenHooks.ActiveRelic is Claws) purpose = 7;
-            else if (src.Contains("DOLLY") || src.Contains("MIRROR") || E2Ev3ScreenHooks.ActiveRelic is DollysMirror || pk.Contains("DUP") || pm.Contains("DUP")) purpose = 4;
+            if (src.Contains("CLAWS") || meDeckRelic is Claws) purpose = 7;
+            else if (src.Contains("DOLLY") || src.Contains("MIRROR") || meDeckRelic is DollysMirror || pk.Contains("DUP") || pm.Contains("DUP")) purpose = 4;
             else if (pk.Contains("COMBAT_REWARD_CARD_REMOVAL") || (prefs.Cancelable && (pk == "TO_REMOVE" || pm.Contains("REMOV")) && s.CurrentRoom is CombatRoom)) purpose = 12;
             else if (pk == "TO_REMOVE" || pm.Contains("REMOV")) purpose = 2;
-            else if (pk == "TO_TRANSFORM" || pm.Contains("TRANSFORM")) purpose = (src.Contains("ASTROLABE") || E2Ev3ScreenHooks.ActiveRelic is Astrolabe) ? 6 : 3;
+            else if (pk == "TO_TRANSFORM" || pm.Contains("TRANSFORM")) purpose = (src.Contains("ASTROLABE") || meDeckRelic is Astrolabe) ? 6 : 3;
             else if (pk == "TO_ENCHANT" || pm.Contains("ENCHANT") || enchant != null || ctx?.Enchantment != null) purpose = 5;
             else if (pk == "TO_UPGRADE" || pm.Contains("UPGRADE")) purpose = 1;
             else if (evRoomKey == "WOOD_CARVINGS" || evRoomKey == "MORPHIC_GROVE") purpose = 3;

@@ -8,6 +8,7 @@ using HarmonyLib;
 using MegaCrit.Sts2.Core.CardSelection;
 using MegaCrit.Sts2.Core.Combat;
 using MegaCrit.Sts2.Core.Commands;
+using MegaCrit.Sts2.Core.Entities.CardRewardAlternatives;
 using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Entities.Multiplayer;
 using MegaCrit.Sts2.Core.Entities.Players;
@@ -25,16 +26,12 @@ namespace Sts2CombatAI.Coop;
 /// <summary>
 /// Deterministic, neural-scored responder for EVERY `PlayerChoiceSynchronizer.WaitForRemoteChoice`
 /// triggered by the virtual AI Teammate (`VirtualAiPeer.BotNetId`):
-///   - Combat hand/pile/discover/upgrade/discard/exhaust selections
-///   - Deck upgrade/remove/transform/enchant/generic selections
-///   - Combat & event CardReward selections (including multi-pick & reroll loops)
-///   - RelicSelectCmd selections
-///   - Card bundle selections
-///   - Campfire Mend teammate target selection (heals the human Host!)
-///
-/// Works by recording the exact legal choice context when STS2 enters the selection command
-/// for BotNetId, then answering synchronously right before `WaitForRemoteChoice` awaits —
-/// guaranteeing 100% legal choices, zero race conditions, and zero deadlocks.
+///   - Exact `choiceId`-keyed binding via `ReserveChoiceId` postfix (immune to nested `CardSelectCmd`
+///     delegation double-pushes, early exits, and async `HookPlayerChoiceContext` FIFO/LIFO interleaving).
+///   - Calls public `PlayerChoiceResult.ToNetData()` directly (zero fragile reflection).
+///   - Exact `DeckSelPurpose` mapping (1=Upgrade, 2/12=Remove, 3/6/7=Transform/Astrolabe/Claws, 5=Enchant).
+///   - Full Driftwood reroll & Pael's Wing sacrifice support on `CardReward`.
+///   - Full ranked option scanning + type-safe fallback so no choice can ever crash or soft-lock.
 /// </summary>
 public static class AiTeammateChoiceResponder
 {
@@ -80,14 +77,25 @@ public static class AiTeammateChoiceResponder
     }
 
     static bool _hooksInstalled;
-    static readonly List<BotChoiceDescriptor> _activeStack = new();
 
-    static readonly MethodInfo? MToNetResult =
-        typeof(PlayerChoiceResult).GetMethod("ToNetResult", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+    // Synchronous entry depth merges delegating CardSelectCmd overloads (e.g. FromDeckForRemoval -> FromDeckGeneric,
+    // FromHandForDiscard -> FromHand, FromCombatPile(4) -> FromCombatPile(5), FromDeckForEnchantment overloads)
+    // into ONE descriptor without losing outer Kind/MethodName!
+    static int _enterDepth;
+    static BotChoiceDescriptor? _enteringDesc;
+    static BotChoiceDescriptor? _activeCardRewardDesc;
+    static readonly Dictionary<uint, BotChoiceDescriptor> _byChoiceId = new();
+
     static readonly PropertyInfo? PRestOptOwner =
         typeof(RestSiteOption).GetProperty("Owner", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
 
-    public static void Reset() => _activeStack.Clear();
+    public static void Reset()
+    {
+        _enterDepth = 0;
+        _enteringDesc = null;
+        _activeCardRewardDesc = null;
+        _byChoiceId.Clear();
+    }
 
     public static void InstallHooks(Harmony harmony)
     {
@@ -116,26 +124,31 @@ public static class AiTeammateChoiceResponder
                     or nameof(CardSelectCmd.FromHandForUpgrade)
                     or nameof(CardSelectCmd.FromChooseABundleScreen))
                 {
-                    harmony.Patch(m, prefix: H(nameof(OnCardSelectCmdPrefix)), postfix: H(nameof(OnChoiceTaskPostfix)));
+                    harmony.Patch(m, prefix: H(nameof(OnCardSelectCmdPrefix)), postfix: H(nameof(OnChoiceExitPostfix)));
                 }
             }
 
-            // 2. CardReward.OnSelect
+            // 2. CardReward.OnSelect (persistent across multi-pick / reroll loops until Task completes!)
             var crSelect = typeof(CardReward).GetMethod("OnSelect", bfInst);
             if (crSelect != null)
-                harmony.Patch(crSelect, prefix: H(nameof(OnCardRewardSelectPrefix)), postfix: H(nameof(OnChoiceTaskPostfix)));
+                harmony.Patch(crSelect, prefix: H(nameof(OnCardRewardSelectPrefix)), postfix: H(nameof(OnCardRewardExitPostfix)));
 
             // 3. RelicSelectCmd.FromChooseARelicScreen
             var relSel = typeof(RelicSelectCmd).GetMethod(nameof(RelicSelectCmd.FromChooseARelicScreen), bfStat);
             if (relSel != null)
-                harmony.Patch(relSel, prefix: H(nameof(OnRelicSelectPrefix)), postfix: H(nameof(OnChoiceTaskPostfix)));
+                harmony.Patch(relSel, prefix: H(nameof(OnRelicSelectPrefix)), postfix: H(nameof(OnChoiceExitPostfix)));
 
             // 4. MendRestSiteOption.OnSelect
             var mendSel = typeof(MendRestSiteOption).GetMethod("OnSelect", bfInst);
             if (mendSel != null)
-                harmony.Patch(mendSel, prefix: H(nameof(OnMendSelectPrefix)), postfix: H(nameof(OnChoiceTaskPostfix)));
+                harmony.Patch(mendSel, prefix: H(nameof(OnMendSelectPrefix)), postfix: H(nameof(OnChoiceExitPostfix)));
 
-            // 5. PlayerChoiceSynchronizer.WaitForRemoteChoice -> answers BotNetId synchronously!
+            // 5. PlayerChoiceSynchronizer.ReserveChoiceId -> binds exact choiceId synchronously before any await!
+            var reserveId = typeof(PlayerChoiceSynchronizer).GetMethod(nameof(PlayerChoiceSynchronizer.ReserveChoiceId), bfInst);
+            if (reserveId != null)
+                harmony.Patch(reserveId, postfix: H(nameof(ReserveChoiceIdPostfix)));
+
+            // 6. PlayerChoiceSynchronizer.WaitForRemoteChoice -> answers BotNetId via choiceId lookup!
             var waitRemote = typeof(PlayerChoiceSynchronizer).GetMethod(nameof(PlayerChoiceSynchronizer.WaitForRemoteChoice), bfInst);
             if (waitRemote != null)
                 harmony.Patch(waitRemote, prefix: H(nameof(WaitForRemoteChoicePrefix)));
@@ -168,53 +181,108 @@ public static class AiTeammateChoiceResponder
         return false;
     }
 
-    static void OnCardSelectCmdPrefix(object[] __args, MethodBase __originalMethod, ref BotChoiceDescriptor? __state)
+    static void OnCardSelectCmdPrefix(object[] __args, MethodBase __originalMethod, ref bool __state)
     {
-        __state = null;
+        __state = false;
         if (!TryFindBotPlayer(__args, out _)) return;
+        __state = true;
 
         string mn = __originalMethod.Name;
         var ps = __originalMethod.GetParameters();
-        var desc = new BotChoiceDescriptor { MethodName = mn };
+        bool isOuter = _enterDepth == 0 || _enteringDesc == null;
+        _enterDepth++;
 
-        desc.Kind = mn switch
+        BotChoiceDescriptor desc;
+        if (isOuter)
         {
-            nameof(CardSelectCmd.FromChooseACardScreen) => ChoiceKind.ChooseACard,
-            nameof(CardSelectCmd.FromSimpleGridForRewards) => ChoiceKind.SimpleGridRewards,
-            nameof(CardSelectCmd.FromSimpleGrid) => ChoiceKind.SimpleGrid,
-            nameof(CardSelectCmd.FromCombatPile) => ChoiceKind.CombatPile,
-            nameof(CardSelectCmd.FromDeckForUpgrade) => ChoiceKind.DeckUpgrade,
-            nameof(CardSelectCmd.FromDeckForTransformation) => ChoiceKind.DeckTransform,
-            nameof(CardSelectCmd.FromDeckForEnchantment) => ChoiceKind.DeckEnchant,
-            nameof(CardSelectCmd.FromDeckForRemoval) => ChoiceKind.DeckRemoval,
-            nameof(CardSelectCmd.FromDeckGeneric) => ChoiceKind.DeckGeneric,
-            nameof(CardSelectCmd.FromHand) => ChoiceKind.Hand,
-            nameof(CardSelectCmd.FromHandForDiscard) => ChoiceKind.HandDiscard,
-            nameof(CardSelectCmd.FromHandForUpgrade) => ChoiceKind.HandUpgrade,
-            nameof(CardSelectCmd.FromChooseABundleScreen) => ChoiceKind.ChooseBundle,
-            _ => ChoiceKind.DeckGeneric,
-        };
+            desc = new BotChoiceDescriptor
+            {
+                MethodName = mn,
+                Kind = mn switch
+                {
+                    nameof(CardSelectCmd.FromChooseACardScreen) => ChoiceKind.ChooseACard,
+                    nameof(CardSelectCmd.FromSimpleGridForRewards) => ChoiceKind.SimpleGridRewards,
+                    nameof(CardSelectCmd.FromSimpleGrid) => ChoiceKind.SimpleGrid,
+                    nameof(CardSelectCmd.FromCombatPile) => ChoiceKind.CombatPile,
+                    nameof(CardSelectCmd.FromDeckForUpgrade) => ChoiceKind.DeckUpgrade,
+                    nameof(CardSelectCmd.FromDeckForTransformation) => ChoiceKind.DeckTransform,
+                    nameof(CardSelectCmd.FromDeckForEnchantment) => ChoiceKind.DeckEnchant,
+                    nameof(CardSelectCmd.FromDeckForRemoval) => ChoiceKind.DeckRemoval,
+                    nameof(CardSelectCmd.FromDeckGeneric) => ChoiceKind.DeckGeneric,
+                    nameof(CardSelectCmd.FromHand) => ChoiceKind.Hand,
+                    nameof(CardSelectCmd.FromHandForDiscard) => ChoiceKind.HandDiscard,
+                    nameof(CardSelectCmd.FromHandForUpgrade) => ChoiceKind.HandUpgrade,
+                    nameof(CardSelectCmd.FromChooseABundleScreen) => ChoiceKind.ChooseBundle,
+                    _ => ChoiceKind.DeckGeneric,
+                },
+            };
+            _enteringDesc = desc;
+        }
+        else
+        {
+            // Inner delegated overload: preserve outer Kind & MethodName, only enrich missing fields!
+            desc = _enteringDesc!;
+        }
 
         for (int i = 0; i < ps.Length && i < __args.Length; i++)
         {
             object? val = __args[i];
             if (val == null) continue;
             string pname = ps[i].Name ?? "";
-            if (val is CardSelectorPrefs pr) desc.Prefs = pr;
-            else if (val is List<CardCreationResult> ccr) desc.CreationResults = ccr;
-            else if (val is IReadOnlyList<IReadOnlyList<CardModel>> bnd) desc.Bundles = bnd;
-            else if (val is IReadOnlyList<CardModel> cmList) desc.Cards = cmList;
-            else if (val is CardPile pile) desc.Pile = pile;
-            else if (val is Func<CardModel, bool> f) desc.Filter = f;
-            else if (val is Func<CardModel?, bool> nf) desc.NullableFilter = nf;
-            else if (val is EnchantmentModel em) desc.Enchantment = em;
-            else if (val is AbstractModel am && pname == "source") desc.Source = am;
-            else if (val is int iv && pname == "amount") desc.EnchantmentAmount = iv;
-            else if (val is bool bv && pname == "canSkip") desc.CanSkip = bv;
+            if (val is CardSelectorPrefs pr && isOuter) desc.Prefs = pr;
+            else if (val is List<CardCreationResult> ccr && desc.CreationResults == null) desc.CreationResults = ccr.ToList();
+            else if (val is IReadOnlyList<IReadOnlyList<CardModel>> bnd && desc.Bundles == null) desc.Bundles = bnd;
+            else if (val is IReadOnlyList<CardModel> cmList && desc.Cards == null) desc.Cards = cmList.ToList();
+            else if (val is CardPile pile && desc.Pile == null) desc.Pile = pile;
+            else if (val is Func<CardModel, bool> f && desc.Filter == null) desc.Filter = f;
+            else if (val is Func<CardModel?, bool> nf && desc.NullableFilter == null) desc.NullableFilter = nf;
+            else if (val is EnchantmentModel em && desc.Enchantment == null) desc.Enchantment = em;
+            else if (val is AbstractModel am && pname == "source" && desc.Source == null) desc.Source = am;
+            else if (val is int iv && pname == "amount" && desc.EnchantmentAmount == 0) desc.EnchantmentAmount = iv;
+            else if (val is bool bv && pname == "canSkip" && isOuter) desc.CanSkip = bv;
         }
+    }
 
-        _activeStack.Add(desc);
-        __state = desc;
+    static void OnRelicSelectPrefix(Player player, IReadOnlyList<RelicModel> relics, ref bool __state)
+    {
+        __state = false;
+        if (player == null || !VirtualAiPeer.IsBotId(player.NetId)) return;
+        __state = true;
+        _enterDepth++;
+        if (_enterDepth == 1 || _enteringDesc == null)
+        {
+            _enteringDesc = new BotChoiceDescriptor
+            {
+                Kind = ChoiceKind.ChooseRelic,
+                MethodName = nameof(RelicSelectCmd.FromChooseARelicScreen),
+                Relics = relics?.ToList(),
+            };
+        }
+    }
+
+    static void OnMendSelectPrefix(MendRestSiteOption __instance, ref bool __state)
+    {
+        __state = false;
+        var owner = __instance != null ? PRestOptOwner?.GetValue(__instance) as Player : null;
+        if (owner == null || !VirtualAiPeer.IsBotId(owner.NetId)) return;
+        __state = true;
+        _enterDepth++;
+        if (_enterDepth == 1 || _enteringDesc == null)
+        {
+            _enteringDesc = new BotChoiceDescriptor
+            {
+                Kind = ChoiceKind.MendPlayer,
+                MethodName = "MendRestSiteOption.OnSelect",
+            };
+        }
+    }
+
+    static void OnChoiceExitPostfix(bool __state)
+    {
+        if (!__state) return;
+        _enterDepth = Math.Max(0, _enterDepth - 1);
+        if (_enterDepth == 0)
+            _enteringDesc = null;
     }
 
     static void OnCardRewardSelectPrefix(CardReward __instance, ref BotChoiceDescriptor? __state)
@@ -229,93 +297,90 @@ public static class AiTeammateChoiceResponder
             CanSkip = __instance.CanSkip,
             PersistentUntilTaskComplete = true,
         };
-        _activeStack.Add(desc);
+        _activeCardRewardDesc = desc;
         __state = desc;
     }
 
-    static void OnRelicSelectPrefix(Player player, IReadOnlyList<RelicModel> relics, ref BotChoiceDescriptor? __state)
-    {
-        __state = null;
-        if (player == null || !VirtualAiPeer.IsBotId(player.NetId)) return;
-        var desc = new BotChoiceDescriptor
-        {
-            Kind = ChoiceKind.ChooseRelic,
-            MethodName = nameof(RelicSelectCmd.FromChooseARelicScreen),
-            Relics = relics,
-        };
-        _activeStack.Add(desc);
-        __state = desc;
-    }
-
-    static void OnMendSelectPrefix(MendRestSiteOption __instance, ref BotChoiceDescriptor? __state)
-    {
-        __state = null;
-        var owner = __instance != null ? PRestOptOwner?.GetValue(__instance) as Player : null;
-        if (owner == null || !VirtualAiPeer.IsBotId(owner.NetId)) return;
-        var desc = new BotChoiceDescriptor
-        {
-            Kind = ChoiceKind.MendPlayer,
-            MethodName = "MendRestSiteOption.OnSelect",
-        };
-        _activeStack.Add(desc);
-        __state = desc;
-    }
-
-    static void OnChoiceTaskPostfix(object? __result, BotChoiceDescriptor? __state)
+    static void OnCardRewardExitPostfix(object? __result, BotChoiceDescriptor? __state)
     {
         if (__state == null) return;
         if (__result is Task t)
-            _ = RemoveWhenDoneAsync(t, __state);
-        else
-            _activeStack.Remove(__state);
+            _ = ClearCardRewardWhenDoneAsync(t, __state);
+        else if (ReferenceEquals(_activeCardRewardDesc, __state))
+            _activeCardRewardDesc = null;
     }
 
-    static async Task RemoveWhenDoneAsync(Task t, BotChoiceDescriptor desc)
+    static async Task ClearCardRewardWhenDoneAsync(Task t, BotChoiceDescriptor desc)
     {
         try { await t; }
         catch { }
-        finally { _activeStack.Remove(desc); }
+        finally
+        {
+            if (ReferenceEquals(_activeCardRewardDesc, desc))
+                _activeCardRewardDesc = null;
+        }
+    }
+
+    static void ReserveChoiceIdPostfix(Player player, uint __result)
+    {
+        if (player == null || !VirtualAiPeer.IsBotId(player.NetId)) return;
+        var desc = _enteringDesc ?? _activeCardRewardDesc;
+        if (desc != null)
+            _byChoiceId[__result] = desc;
     }
 
     static void WaitForRemoteChoicePrefix(Player player, uint choiceId)
     {
         if (player == null || !VirtualAiPeer.IsBotId(player.NetId)) return;
 
+        BotChoiceDescriptor? desc = null;
         try
         {
             var rs = RunManager.Instance?.DebugOnlyGetState();
             if (rs == null) return;
 
-            BotChoiceDescriptor? desc = _activeStack.Count > 0 ? _activeStack[_activeStack.Count - 1] : null;
-            if (desc != null && !desc.PersistentUntilTaskComplete)
-                _activeStack.RemoveAt(_activeStack.Count - 1);
+            if (!_byChoiceId.Remove(choiceId, out desc))
+                desc = _activeCardRewardDesc;
 
             PlayerChoiceResult choiceRes = EvaluateBotChoice(rs, player, desc);
-            if (MToNetResult?.Invoke(choiceRes, null) is NetPlayerChoiceResult netRes)
+            VirtualAiPeer.InjectFromBotActive(new PlayerChoiceMessage
             {
-                VirtualAiPeer.InjectFromBotActive(new PlayerChoiceMessage
-                {
-                    choiceId = choiceId,
-                    result = netRes,
-                });
-            }
-            else
-            {
-                GD.PrintErr($"[Sts2CombatAI.Bot] PlayerChoiceResult.ToNetResult missing! choiceId={choiceId}");
-            }
+                choiceId = choiceId,
+                result = choiceRes.ToNetData(),
+            });
         }
         catch (Exception ex)
         {
-            GD.PrintErr($"[Sts2CombatAI.Bot] WaitForRemoteChoicePrefix failed (choiceId={choiceId}): {ex}");
-            // Safe fallback to prevent soft-lock
+            GD.PrintErr($"[Sts2CombatAI.Bot] WaitForRemoteChoicePrefix failed (choiceId={choiceId}, kind={desc?.Kind}): {ex}");
             try
             {
-                var fb = PlayerChoiceResult.FromIndex(0);
-                if (MToNetResult?.Invoke(fb, null) is NetPlayerChoiceResult netFb)
-                    VirtualAiPeer.InjectFromBotActive(new PlayerChoiceMessage { choiceId = choiceId, result = netFb });
+                var rs = RunManager.Instance?.DebugOnlyGetState();
+                var fb = BuildTypeSafeFallback(rs, player, desc);
+                VirtualAiPeer.InjectFromBotActive(new PlayerChoiceMessage
+                {
+                    choiceId = choiceId,
+                    result = fb.ToNetData(),
+                });
             }
             catch { }
         }
+    }
+
+    static PlayerChoiceResult BuildTypeSafeFallback(RunState? rs, Player bot, BotChoiceDescriptor? desc)
+    {
+        if (desc == null) return PlayerChoiceResult.FromIndex(0);
+        return desc.Kind switch
+        {
+            ChoiceKind.MendPlayer => PlayerChoiceResult.FromPlayerId(VirtualAiPeer.GetHostPlayer(rs)?.NetId ?? bot.NetId),
+            ChoiceKind.CardReward => PlayerChoiceResult.FromIndex((int?)null),
+            ChoiceKind.ChooseACard or ChoiceKind.ChooseBundle or ChoiceKind.ChooseRelic => PlayerChoiceResult.FromIndex(desc.CanSkip ? -1 : 0),
+            ChoiceKind.SimpleGrid or ChoiceKind.SimpleGridRewards => PlayerChoiceResult.FromIndexes(new List<int>()),
+            ChoiceKind.Hand or ChoiceKind.HandDiscard or ChoiceKind.CombatPile => PlayerChoiceResult.FromMutableCombatCards(Array.Empty<CardModel>()),
+            ChoiceKind.HandUpgrade => PlayerChoiceResult.FromMutableCombatCard(null),
+            ChoiceKind.DeckUpgrade or ChoiceKind.DeckTransform or ChoiceKind.DeckEnchant or ChoiceKind.DeckRemoval or ChoiceKind.DeckGeneric
+                => PlayerChoiceResult.FromMutableDeckCards(Array.Empty<CardModel>()),
+            _ => PlayerChoiceResult.FromIndex(0),
+        };
     }
 
     static PlayerChoiceResult EvaluateBotChoice(RunState rs, Player bot, BotChoiceDescriptor? desc)
@@ -328,12 +393,15 @@ public static class AiTeammateChoiceResponder
 
         var cs = (rs.CurrentRoom as CombatRoom)?.CombatState ?? CombatManager.Instance?.DebugOnlyGetState();
         bool inCombat = CombatManager.Instance?.IsInProgress == true && cs != null;
+        var resolvedSrc = desc.Source
+            ?? (AbstractModel?)E2Ev3ScreenHooks.GetActiveRelic(bot)
+            ?? E2Ev3ScreenHooks.GetActivePotion(bot);
         var ctx = new ActiveSelectContext(
             desc.Prefs.Prompt?.LocTable,
             desc.Prefs.Prompt?.LocEntryKey,
             desc.MethodName,
             desc.Enchantment,
-            desc.Source,
+            resolvedSrc,
             desc.EnchantmentAmount,
             desc.Prefs.Cancelable);
 
@@ -356,11 +424,11 @@ public static class AiTeammateChoiceResponder
                     try
                     {
                         var adv = E2Ev3ModAdvisor.EvaluateRelicChoice(rs, bot, rels, "AI Relic");
-                        var topRel = adv.Options.FirstOrDefault(o => o.Relic != null)?.Relic;
-                        if (topRel != null)
+                        foreach (var o in adv.Options)
                         {
-                            int found = IndexOfRef(rels, topRel);
-                            if (found >= 0) bestIdx = found;
+                            if (o.Relic == null) continue;
+                            int found = IndexOfRef(rels, o.Relic);
+                            if (found >= 0) { bestIdx = found; break; }
                         }
                     }
                     catch { }
@@ -374,36 +442,62 @@ public static class AiTeammateChoiceResponder
                 var cards = cr?.Cards?.ToList() ?? new List<CardModel>();
                 if (cards.Count == 0) return PlayerChoiceResult.FromIndex((int?)null);
 
+                var alts = CardRewardAlternative.Generate(cr!);
+                int rerollAltIdx = -1;
+                int sacrificeAltIdx = -1;
+                for (int ai = 0; ai < alts.Count; ai++)
+                {
+                    string optId = (alts[ai].OptionId ?? "").ToUpperInvariant();
+                    if (optId.Contains("REROLL")) rerollAltIdx = ai;
+                    else if (optId.Contains("SACRIFICE")) sacrificeAltIdx = ai;
+                }
+                bool canReroll = cr!.CanReroll && rerollAltIdx >= 0;
+
                 int? chosenIdx = null;
+                bool decidedSkip = false;
                 if (E2Ev3ModAdvisor.IsReadyFor2P)
                 {
                     try
                     {
                         var adv = E2Ev3ModAdvisor.EvaluateCardOffersAnyCount(
                             rs, bot, cards, desc.CardRewardAlreadyPicked,
-                            canSkip: cr!.CanSkip, canReroll: false, remainingPicks: 1, tag: "AI CardReward");
-                        var top = adv.Options.FirstOrDefault();
-                        if (top != null)
+                            canSkip: cr.CanSkip, canReroll: canReroll, remainingPicks: 1, tag: "AI CardReward");
+                        foreach (var o in adv.Options)
                         {
-                            if (top.IsSkipOrDone && cr.CanSkip)
+                            if (o.IsReroll && canReroll)
                             {
-                                chosenIdx = null;
+                                return PlayerChoiceResult.FromIndex(cards.Count + rerollAltIdx);
                             }
-                            else if (top.Card != null)
+                            if (o.IsSkipOrDone && cr.CanSkip)
                             {
-                                int idx = cards.IndexOf(top.Card);
-                                if (idx >= 0 && !desc.CardRewardAlreadyPicked.Contains(top.Card))
+                                decidedSkip = true;
+                                break;
+                            }
+                            if (o.Card != null)
+                            {
+                                int idx = cards.IndexOf(o.Card);
+                                if (idx >= 0 && !desc.CardRewardAlreadyPicked.Contains(o.Card))
                                 {
                                     chosenIdx = idx;
-                                    desc.CardRewardAlreadyPicked.Add(top.Card);
+                                    desc.CardRewardAlreadyPicked.Add(o.Card);
+                                    break;
                                 }
                             }
                         }
                     }
                     catch { }
                 }
+
+                // When skipping while holding Pael's Wing, use SACRIFICE alternative for free relics!
+                if (decidedSkip && !chosenIdx.HasValue)
+                {
+                    if (sacrificeAltIdx >= 0)
+                        return PlayerChoiceResult.FromIndex(cards.Count + sacrificeAltIdx);
+                    return PlayerChoiceResult.FromIndex((int?)null);
+                }
+
                 // If not skippable and nothing matched, pick first unpicked card
-                if (!chosenIdx.HasValue && !(cr?.CanSkip ?? true))
+                if (!chosenIdx.HasValue && !cr.CanSkip)
                 {
                     for (int i = 0; i < cards.Count; i++)
                     {
@@ -414,6 +508,10 @@ public static class AiTeammateChoiceResponder
                             break;
                         }
                     }
+                }
+                else if (!chosenIdx.HasValue && sacrificeAltIdx >= 0)
+                {
+                    return PlayerChoiceResult.FromIndex(cards.Count + sacrificeAltIdx);
                 }
                 return PlayerChoiceResult.FromIndex(chosenIdx);
             }
@@ -430,14 +528,13 @@ public static class AiTeammateChoiceResponder
                         var adv = inCombat
                             ? E2Ev3ModAdvisor.EvaluateCombatDiscover(rs, bot, cs!, cards, Array.Empty<CardModel>(), desc.CanSkip, ctx)
                             : E2Ev3ModAdvisor.EvaluateCardOffersAnyCount(rs, bot, cards, Array.Empty<CardModel>(), desc.CanSkip, false, 1, "AI ChooseCard");
-                        var top = adv.Options.FirstOrDefault();
-                        if (top != null)
+                        foreach (var o in adv.Options)
                         {
-                            if (top.IsSkipOrDone && desc.CanSkip) bestIdx = -1;
-                            else if (top.Card != null)
+                            if (o.IsSkipOrDone && desc.CanSkip) { bestIdx = -1; break; }
+                            if (o.Card != null)
                             {
-                                int idx = IndexOfRef(cards, top.Card);
-                                if (idx >= 0) bestIdx = idx;
+                                int idx = IndexOfRef(cards, o.Card);
+                                if (idx >= 0) { bestIdx = idx; break; }
                             }
                         }
                     }
@@ -456,11 +553,10 @@ public static class AiTeammateChoiceResponder
                     try
                     {
                         var adv = E2Ev3ModAdvisor.EvaluateBundles(rs, bot, bundles, desc.CanSkip);
-                        var top = adv.Options.FirstOrDefault();
-                        if (top != null)
+                        foreach (var o in adv.Options)
                         {
-                            if (top.IsSkipOrDone && desc.CanSkip) bestIdx = -1;
-                            else if (top.BundleIndex >= 0 && top.BundleIndex < bundles.Count) bestIdx = top.BundleIndex;
+                            if (o.IsSkipOrDone && desc.CanSkip) { bestIdx = -1; break; }
+                            if (o.BundleIndex >= 0 && o.BundleIndex < bundles.Count) { bestIdx = o.BundleIndex; break; }
                         }
                     }
                     catch { }
@@ -481,30 +577,45 @@ public static class AiTeammateChoiceResponder
                 var picked = new List<CardModel>(maxSel);
                 var pickedIdx = new List<int>(maxSel);
 
+                // Route SimpleGrid accurately: deck cards -> EvaluateDeckSelect; combat pile cards -> EvaluateCombatPileSelect!
+                bool allInDeck = !inCombat && cards.All(c => c.Pile?.Type == PileType.Deck);
+                CardPile? combatSrcPile = inCombat ? cards[0].Pile : null;
+                bool allInCombatPile = inCombat && combatSrcPile != null &&
+                    (combatSrcPile.Type == PileType.Draw || combatSrcPile.Type == PileType.Discard || combatSrcPile.Type == PileType.Exhaust) &&
+                    cards.All(c => c.Pile == combatSrcPile);
+
                 for (int step = 0; step < maxSel; step++)
                 {
                     bool canStopNow = picked.Count >= minSel;
                     int nextIdx = -1;
+                    bool stopNow = false;
                     if (E2Ev3ModAdvisor.IsReadyFor2P)
                     {
                         try
                         {
-                            var adv = inCombat
-                                ? E2Ev3ModAdvisor.EvaluateCombatDiscover(rs, bot, cs!, cards, picked, canStopNow, ctx)
-                                : E2Ev3ModAdvisor.EvaluateCardOffersAnyCount(rs, bot, cards, picked, canStopNow, false, maxSel - picked.Count, "AI Grid");
-                            var top = adv.Options.FirstOrDefault();
-                            if (top != null)
+                            AdviceResult adv;
+                            if (allInDeck)
+                                adv = E2Ev3ModAdvisor.EvaluateDeckSelect(rs, bot, cards, picked, 0, desc.Enchantment, desc.EnchantmentAmount, desc.Prefs, ctx);
+                            else if (allInCombatPile)
+                                adv = E2Ev3ModAdvisor.EvaluateCombatPileSelect(rs, bot, cs!, cards, combatSrcPile, picked, desc.Prefs, ctx);
+                            else if (inCombat)
+                                adv = E2Ev3ModAdvisor.EvaluateCombatDiscover(rs, bot, cs!, cards, picked, canStopNow, ctx);
+                            else
+                                adv = E2Ev3ModAdvisor.EvaluateCardOffersAnyCount(rs, bot, cards, picked, canStopNow, false, maxSel - picked.Count, "AI Grid");
+
+                            foreach (var o in adv.Options)
                             {
-                                if (top.IsSkipOrDone && canStopNow) break;
-                                if (top.Card != null)
+                                if (o.IsSkipOrDone && canStopNow) { stopNow = true; break; }
+                                if (o.Card != null)
                                 {
-                                    int idx = cards.IndexOf(top.Card);
-                                    if (idx >= 0 && !pickedIdx.Contains(idx)) nextIdx = idx;
+                                    int idx = cards.IndexOf(o.Card);
+                                    if (idx >= 0 && !pickedIdx.Contains(idx)) { nextIdx = idx; break; }
                                 }
                             }
                         }
                         catch { }
                     }
+                    if (stopNow) break;
                     if (nextIdx < 0)
                     {
                         if (canStopNow) break;
@@ -539,21 +650,25 @@ public static class AiTeammateChoiceResponder
                 {
                     bool canStopNow = picked.Count >= minSel;
                     CardModel? nextCard = null;
+                    bool stopNow = false;
                     if (inCombat && E2Ev3ModAdvisor.IsReadyFor2P)
                     {
                         try
                         {
                             var adv = E2Ev3ModAdvisor.EvaluateCombatHandSelect(rs, bot, cs!, picked, desc.Filter, desc.Prefs, ctx);
-                            var top = adv.Options.FirstOrDefault();
-                            if (top != null)
+                            foreach (var o in adv.Options)
                             {
-                                if (top.IsSkipOrDone && canStopNow) break;
-                                if (top.Card != null && eligible.Contains(top.Card) && !picked.Contains(top.Card))
-                                    nextCard = top.Card;
+                                if (o.IsSkipOrDone && canStopNow) { stopNow = true; break; }
+                                if (o.Card != null && eligible.Contains(o.Card) && !picked.Contains(o.Card))
+                                {
+                                    nextCard = o.Card;
+                                    break;
+                                }
                             }
                         }
                         catch { }
                     }
+                    if (stopNow) break;
                     if (nextCard == null)
                     {
                         if (canStopNow) break;
@@ -578,9 +693,16 @@ public static class AiTeammateChoiceResponder
                     try
                     {
                         var prefs = new CardSelectorPrefs(CardSelectorPrefs.UpgradeSelectionPrompt, 1);
-                        var adv = E2Ev3ModAdvisor.EvaluateCombatHandSelect(rs, bot, cs!, Array.Empty<CardModel>(), c => c.IsUpgradable, prefs, ctx);
-                        var top = adv.Options.FirstOrDefault(o => o.Card != null && eligible.Contains(o.Card));
-                        if (top?.Card != null) best = top.Card;
+                        var adv = E2Ev3ModAdvisor.EvaluateCombatHandSelect(
+                            rs, bot, cs!, Array.Empty<CardModel>(), c => c.IsUpgradable, prefs, ctx, forceUpgrade: true);
+                        foreach (var o in adv.Options)
+                        {
+                            if (o.Card != null && eligible.Contains(o.Card))
+                            {
+                                best = o.Card;
+                                break;
+                            }
+                        }
                     }
                     catch { }
                 }
@@ -607,21 +729,25 @@ public static class AiTeammateChoiceResponder
                 {
                     bool canStopNow = picked.Count >= minSel;
                     CardModel? nextCard = null;
+                    bool stopNow = false;
                     if (inCombat && E2Ev3ModAdvisor.IsReadyFor2P)
                     {
                         try
                         {
                             var adv = E2Ev3ModAdvisor.EvaluateCombatPileSelect(rs, bot, cs!, eligible, desc.Pile, picked, desc.Prefs, ctx);
-                            var top = adv.Options.FirstOrDefault();
-                            if (top != null)
+                            foreach (var o in adv.Options)
                             {
-                                if (top.IsSkipOrDone && canStopNow) break;
-                                if (top.Card != null && eligible.Contains(top.Card) && !picked.Contains(top.Card))
-                                    nextCard = top.Card;
+                                if (o.IsSkipOrDone && canStopNow) { stopNow = true; break; }
+                                if (o.Card != null && eligible.Contains(o.Card) && !picked.Contains(o.Card))
+                                {
+                                    nextCard = o.Card;
+                                    break;
+                                }
                             }
                         }
                         catch { }
                     }
+                    if (stopNow) break;
                     if (nextCard == null)
                     {
                         if (canStopNow) break;
@@ -651,7 +777,7 @@ public static class AiTeammateChoiceResponder
                     {
                         ChoiceKind.DeckUpgrade => c.IsUpgradable,
                         ChoiceKind.DeckRemoval => c.IsRemovable,
-                        ChoiceKind.DeckTransform => c.IsTransformable,
+                        ChoiceKind.DeckTransform => c.Type != CardType.Quest && c.IsTransformable,
                         ChoiceKind.DeckEnchant => desc.Enchantment == null || desc.Enchantment.CanEnchant(c),
                         _ => true,
                     };
@@ -663,13 +789,15 @@ public static class AiTeammateChoiceResponder
                 if (eligible.Count == 0)
                     return PlayerChoiceResult.FromMutableDeckCards(Array.Empty<CardModel>());
 
+                // EXACT E2Ev3SelectionAdvisor DeckSelPurpose mapping:
+                //   0=auto-detect, 1=Upgrade, 2=Remove, 3=Transform, 4=Duplicate, 5=Enchant, 6=Astrolabe, 7=Claws, 12=Cancelable Combat Removal
                 int purposeOverride = desc.Kind switch
                 {
-                    ChoiceKind.DeckUpgrade => 0,
-                    ChoiceKind.DeckRemoval => 1,
-                    ChoiceKind.DeckTransform => 2,
-                    ChoiceKind.DeckEnchant => 4,
-                    _ => -1,
+                    ChoiceKind.DeckUpgrade => 1,
+                    ChoiceKind.DeckRemoval => (desc.Prefs.Cancelable && rs.CurrentRoom is CombatRoom) ? 12 : 2,
+                    ChoiceKind.DeckTransform => 0, // auto-detect cleanly distinguishes Transform(3), Astrolabe(6), Claws(7) via GetActiveRelic(bot)!
+                    ChoiceKind.DeckEnchant => 5,
+                    _ => 0,
                 };
 
                 int minSel = Math.Clamp(desc.Prefs.MinSelect, 0, eligible.Count);
@@ -680,6 +808,7 @@ public static class AiTeammateChoiceResponder
                 {
                     bool canStopNow = picked.Count >= minSel;
                     CardModel? nextCard = null;
+                    bool stopNow = false;
                     if (E2Ev3ModAdvisor.IsReadyFor2P)
                     {
                         try
@@ -687,16 +816,19 @@ public static class AiTeammateChoiceResponder
                             var adv = E2Ev3ModAdvisor.EvaluateDeckSelect(
                                 rs, bot, eligible, picked, purposeOverride,
                                 desc.Enchantment, desc.EnchantmentAmount, desc.Prefs, ctx);
-                            var top = adv.Options.FirstOrDefault();
-                            if (top != null)
+                            foreach (var o in adv.Options)
                             {
-                                if (top.IsSkipOrDone && canStopNow) break;
-                                if (top.Card != null && eligible.Contains(top.Card) && !picked.Contains(top.Card))
-                                    nextCard = top.Card;
+                                if (o.IsSkipOrDone && canStopNow) { stopNow = true; break; }
+                                if (o.Card != null && eligible.Contains(o.Card) && !picked.Contains(o.Card))
+                                {
+                                    nextCard = o.Card;
+                                    break;
+                                }
                             }
                         }
                         catch { }
                     }
+                    if (stopNow) break;
                     if (nextCard == null)
                     {
                         if (canStopNow) break;
