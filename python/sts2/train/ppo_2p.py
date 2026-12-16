@@ -366,6 +366,13 @@ def build_argparser() -> argparse.ArgumentParser:
     p.add_argument("--resume", type=str, default="", help="Checkpoint path, or 'auto' to load save_dir/latest.pt")
     p.add_argument("--adapter-warmup-iters", type=int, default=0)
     p.add_argument("--adapter-lr", type=float, default=0.0, help="LR during Stage-0 adapter warmup (0 = use --lr)")
+    p.add_argument("--critic-warmup-iters", type=int, default=0, help="First K iters: mask PG & update critic heads only")
+    p.add_argument("--hard-seed-prob", type=float, default=0.0, help="Stage-2 B-PPO hard-seed replay prob (anneals to 0 in cooldown)")
+    p.add_argument("--hard-seed-probe-retries", type=int, default=2)
+    p.add_argument("--hard-seed-boundary-retries", type=int, default=6)
+    p.add_argument("--hard-seed-boundary-pick", type=float, default=0.65)
+    p.add_argument("--pair-weights", type=str, default="", help="Optional 21 comma-separated pair sampling weights (anneals to uniform 1.0 in cooldown)")
+    p.add_argument("--per-pair-adv-norm", action="store_true", default=False, help="Enable 42-bucket (pair_id, is_hard) x (macro/combat) vectorized global DDP advantage normalization")
     p.add_argument("--ascension", type=int, default=10)
     p.add_argument("--fixed-pair", type=int, default=-1, help="-1 = uniform over all 21 pairs, or 0..20")
     p.add_argument("--num-envs", type=int, default=64)
@@ -561,6 +568,18 @@ def train_coop_ppo(args: argparse.Namespace) -> dict[str, Any]:
 
     adapter_stage = args.adapter_warmup_iters > 0 and start_iter < args.adapter_warmup_iters
     adapter_param_set: set[int] = {id(p) for p in raw_model.get_2p_adapter_parameters(include_heads=True)}
+    critic_prefixes = ("v_win_head.", "v_mile_head.", "v_combat_head.", "aux_hp_head.", "priv_enc.")
+    critic_param_set: set[int] = {
+        id(p) for n, p in raw_model.named_parameters() if n.startswith(critic_prefixes)
+    }
+    assert len(critic_param_set) > 0, "critic_param_set must be non-empty"
+
+    base_pair_weights: np.ndarray | None = None
+    if getattr(args, "pair_weights", ""):
+        pw_vals = [float(x.strip()) for x in args.pair_weights.split(",") if x.strip()]
+        if len(pw_vals) != COOP_NUM_CHAR_PAIRS:
+            raise ValueError(f"--pair-weights expects {COOP_NUM_CHAR_PAIRS} floats, got {len(pw_vals)}")
+        base_pair_weights = np.asarray(pw_vals, dtype=np.float32)
 
     if use_compile:
         torch._dynamo.config.optimize_ddp = False
@@ -691,6 +710,8 @@ def train_coop_ppo(args: argparse.Namespace) -> dict[str, Any]:
     hp0_buf = torch.empty((n_halves, T, half_n), dtype=torch.float32)
     hp1_buf = torch.empty((n_halves, T, half_n), dtype=torch.float32)
     is_mac_buf = torch.empty((n_halves, T, half_n), dtype=torch.uint8)
+    tier_buf = torch.zeros((n_halves, T, half_n), dtype=torch.uint8)
+    pair_buf = torch.zeros((n_halves, T, half_n), dtype=torch.uint8)
     was_prac_buf = torch.zeros((T, N), dtype=torch.uint8)
 
     recent_wins: deque[int] = deque(maxlen=400)
@@ -714,6 +735,27 @@ def train_coop_ppo(args: argparse.Namespace) -> dict[str, Any]:
             lr_now, ent_scale = _compute_lr_and_ent_scale(it, args, adapter_stage)
             for pg in optimizer.param_groups:
                 pg["lr"] = lr_now
+
+            # Stage-2 B-PPO schedule: linear cooldown of hard_seed_prob -> 0.0 and pair_weights -> uniform 1.0
+            is_critic_warmup = (args.critic_warmup_iters > 0 and it < args.critic_warmup_iters)
+            cd_start = max(args.warmup_iters, args.iters - args.cooldown_iters) if args.cooldown_iters > 0 else args.iters
+            if args.cooldown_iters > 0 and it >= cd_start:
+                cd_prog = min(1.0, max(0.0, float(it - cd_start) / float(max(1, args.cooldown_iters - 1))))
+            else:
+                cd_prog = 0.0
+            hs_prob_now = float(args.hard_seed_prob) * (1.0 - cd_prog) if (args.hard_seed_prob > 0.0 and not is_critic_warmup) else 0.0
+            if args.hard_seed_prob > 0.0:
+                for e in envs:
+                    e.set_bppo_config(
+                        hard_seed_prob=hs_prob_now,
+                        probe_retries=args.hard_seed_probe_retries,
+                        boundary_retries=args.hard_seed_boundary_retries,
+                        boundary_pick_prob=args.hard_seed_boundary_pick,
+                    )
+            if base_pair_weights is not None:
+                pw_now = 1.0 + (base_pair_weights - 1.0) * (1.0 - cd_prog)
+                for e in envs:
+                    e.set_pair_weights(pw_now)
 
             # --- 1. Async 2-Half Ping-Pong Rollout (GPU-pegged, compiled_model, explicit has_priv=1) ---
             compiled_model.eval()
@@ -743,19 +785,22 @@ def train_coop_ppo(args: argparse.Namespace) -> dict[str, Any]:
                 cend_buf[h, pt].copy_(torch.from_numpy(info["combat_ended"]))
                 hp0_buf[h, pt].copy_(torch.from_numpy(info["post_hp0"]))
                 hp1_buf[h, pt].copy_(torch.from_numpy(info["post_hp1"]))
+                tier_buf[h, pt].copy_(torch.from_numpy(info["seed_tier"]))
+                pair_buf[h, pt].copy_(torch.from_numpy(info["pair_id"]))
                 done_np = info["done"]
                 if np.any(done_np):
                     done_idx = np.nonzero(done_np)[0]
                     for ei in done_idx:
-                        w = int(info["won"][ei])
-                        fl = int(info["floor"][ei])
-                        pr = int(cur_pairs[h][ei])
-                        iter_ep_cnt += 1
-                        iter_ep_wins += w
-                        iter_ep_floors += fl
-                        if 0 <= pr < COOP_NUM_CHAR_PAIRS:
-                            iter_pair_eps[pr] += 1
-                            iter_pair_wins[pr] += w
+                        if int(info["seed_tier"][ei]) == 0:
+                            w = int(info["won"][ei])
+                            fl = int(info["floor"][ei])
+                            pr = int(info["pair_id"][ei])
+                            iter_ep_cnt += 1
+                            iter_ep_wins += w
+                            iter_ep_floors += fl
+                            if 0 <= pr < COOP_NUM_CHAR_PAIRS:
+                                iter_pair_eps[pr] += 1
+                                iter_pair_wins[pr] += w
                     cur_pairs[h] = envs[h].get_pair_indices().copy()
 
             boot_vw_parts: list[torch.Tensor] = []
@@ -799,19 +844,22 @@ def train_coop_ppo(args: argparse.Namespace) -> dict[str, Any]:
                             cend_buf[h, t].copy_(torch.from_numpy(info["combat_ended"]))
                             hp0_buf[h, t].copy_(torch.from_numpy(info["post_hp0"]))
                             hp1_buf[h, t].copy_(torch.from_numpy(info["post_hp1"]))
+                            tier_buf[h, t].copy_(torch.from_numpy(info["seed_tier"]))
+                            pair_buf[h, t].copy_(torch.from_numpy(info["pair_id"]))
                             done_np = info["done"]
                             if np.any(done_np):
                                 done_idx = np.nonzero(done_np)[0]
                                 for ei in done_idx:
-                                    w = int(info["won"][ei])
-                                    fl = int(info["floor"][ei])
-                                    pr = int(cur_pairs[h][ei])
-                                    iter_ep_cnt += 1
-                                    iter_ep_wins += w
-                                    iter_ep_floors += fl
-                                    if 0 <= pr < COOP_NUM_CHAR_PAIRS:
-                                        iter_pair_eps[pr] += 1
-                                        iter_pair_wins[pr] += w
+                                    if int(info["seed_tier"][ei]) == 0:
+                                        w = int(info["won"][ei])
+                                        fl = int(info["floor"][ei])
+                                        pr = int(info["pair_id"][ei])
+                                        iter_ep_cnt += 1
+                                        iter_ep_wins += w
+                                        iter_ep_floors += fl
+                                        if 0 <= pr < COOP_NUM_CHAR_PAIRS:
+                                            iter_pair_eps[pr] += 1
+                                            iter_pair_wins[pr] += w
                                 cur_pairs[h] = envs[h].get_pair_indices().copy()
 
                 for h in range(n_halves):
@@ -867,6 +915,8 @@ def train_coop_ppo(args: argparse.Namespace) -> dict[str, Any]:
             vc_tn = _to_tn(v_cbt_buf)
             h0_tn = _to_tn(hp0_buf)
             h1_tn = _to_tn(hp1_buf)
+            tier_tn = _to_tn(tier_buf)
+            pair_tn = _to_tn(pair_buf)
 
             gae = compute_semimdp_dual_gae(
                 is_macro=im_tn,
@@ -893,15 +943,70 @@ def train_coop_ppo(args: argparse.Namespace) -> dict[str, Any]:
             raw_adv = args.w_win * gae["adv_win"] + args.w_mile * gae["adv_mile"]
             mac_m = im_tn.ne(0)
             cbt_m = ~mac_m
-            adv_mac = normalize_masked_global(raw_adv, mac_m, world, device)
-            adv_cbt = normalize_masked_global(raw_adv, cbt_m, world, device)
-            adv_tn = torch.where(mac_m, adv_mac, adv_cbt)
+            if getattr(args, "per_pair_adv_norm", False):
+                # Vectorized 84-bucket (21 pairs x 2 fresh/hard x 2 combat/macro) global DDP norm in ONE all_reduce!
+                adv_f64 = raw_adv.reshape(-1).to(dtype=torch.float64)
+                p_idx = pair_tn.reshape(-1).to(dtype=torch.int64).clamp(0, COOP_NUM_CHAR_PAIRS - 1)
+                h_idx = tier_tn.reshape(-1).ne(0).to(dtype=torch.int64)
+                m_idx = mac_m.reshape(-1).to(dtype=torch.int64)
+                b_idx = p_idx * 4 + h_idx * 2 + m_idx  # in [0..83]
+                n_buckets = COOP_NUM_CHAR_PAIRS * 4
+                stats = torch.zeros((n_buckets, 3), dtype=torch.float64)
+                stats[:, 0].scatter_add_(0, b_idx, torch.ones_like(adv_f64))
+                stats[:, 1].scatter_add_(0, b_idx, adv_f64)
+                stats[:, 2].scatter_add_(0, b_idx, adv_f64 * adv_f64)
+                if world > 1 and dist.is_initialized():
+                    stats_dev = stats.to(device=device)
+                    dist.all_reduce(stats_dev, op=dist.ReduceOp.SUM)
+                    stats = stats_dev.cpu()
+                # Hierarchical fallback: (pair, hard, macro) -> (hard, macro) -> (macro)
+                s_p = stats.view(COOP_NUM_CHAR_PAIRS, 2, 2, 3)
+                s_hm = s_p.sum(dim=0)        # (2, 2, 3)
+                s_m = s_hm.sum(dim=0)        # (2, 3)
+                cnt_p = s_p[..., 0]
+                cnt_hm = s_hm[..., 0].unsqueeze(0).expand_as(cnt_p)
+                use_p = cnt_p >= 64.0
+                use_hm = (~use_p) & (cnt_hm >= 64.0)
+                eff = torch.where(
+                    use_p.unsqueeze(-1),
+                    s_p,
+                    torch.where(
+                        use_hm.unsqueeze(-1),
+                        s_hm.unsqueeze(0).expand_as(s_p),
+                        s_m.unsqueeze(0).unsqueeze(0).expand_as(s_p),
+                    ),
+                ).reshape(n_buckets, 3)
+                eff_cnt = eff[:, 0].clamp_min(1.0)
+                eff_mean = eff[:, 1] / eff_cnt
+                eff_var = (eff[:, 2] / eff_cnt - eff_mean * eff_mean).clamp_min(0.0)
+                eff_std = torch.sqrt(eff_var).clamp_min(1e-6)
+                adv_tn = ((adv_f64 - eff_mean[b_idx]) / eff_std[b_idx]).to(dtype=torch.float32).view_as(raw_adv)
+            elif args.hard_seed_prob > 0.0:
+                # 4-bucket (fresh/hard x combat/macro) global DDP normalization
+                fresh_m = tier_tn.eq(0)
+                hard_m = ~fresh_m
+                adv_tn = torch.empty_like(raw_adv)
+                for src_m in (fresh_m, hard_m):
+                    for mode_m in (mac_m, cbt_m):
+                        bm = src_m & mode_m
+                        normed = normalize_masked_global(raw_adv, bm, world, device)
+                        adv_tn = torch.where(bm, normed, adv_tn)
+            else:
+                adv_mac = normalize_masked_global(raw_adv, mac_m, world, device)
+                adv_cbt = normalize_masked_global(raw_adv, cbt_m, world, device)
+                adv_tn = torch.where(mac_m, adv_mac, adv_cbt)
 
-            # Explained variance of V_win for health diagnostics
-            ret_w_f = gae["ret_win"].reshape(-1)
-            v_w_f = vw_tn.reshape(-1)
+            # Explained variance of V_win strictly on Fresh steps for unbiased Critic calibration telemetry
+            fresh_mask_flat = tier_tn.reshape(-1).eq(0)
+            if int(fresh_mask_flat.sum().item()) >= 32:
+                ret_w_f = gae["ret_win"].reshape(-1)[fresh_mask_flat]
+                v_w_f = vw_tn.reshape(-1)[fresh_mask_flat]
+            else:
+                ret_w_f = gae["ret_win"].reshape(-1)
+                v_w_f = vw_tn.reshape(-1)
             var_y = float(ret_w_f.var().item())
             ev_win = (1.0 - float((ret_w_f - v_w_f).var().item()) / var_y) if var_y > 1e-8 else 0.0
+            hs_step_frac = float(tier_tn.ne(0).float().mean().item())
 
             hp0_tgt, hp0_mask = compute_combat_end_hp_targets(im_tn, dn_tn, ce_tn, h0_tn)
             hp1_tgt, hp1_mask = compute_combat_end_hp_targets(im_tn, dn_tn, ce_tn, h1_tn)
@@ -927,6 +1032,7 @@ def train_coop_ppo(args: argparse.Namespace) -> dict[str, Any]:
             flat_hp_tgt = _tn_to_flat_gpu(hp_tgt_tn)
             flat_hp_mask = _tn_to_flat_gpu(hp_mask_tn)
             flat_is_mac = _tn_to_flat_gpu(im_tn).ne(0)
+            flat_is_fresh = _tn_to_flat_gpu(tier_tn).eq(0).float()
 
             # --- 3. GPU-Pegged PPO Optimization (with DDP model.no_sync() on non-final grad_accum chunks!) ---
             model.train()
@@ -972,6 +1078,7 @@ def train_coop_ppo(args: argparse.Namespace) -> dict[str, Any]:
                         mb_hpt = flat_hp_tgt.index_select(0, idx)
                         mb_hpm = flat_hp_mask.index_select(0, idx)
                         mb_mac = flat_is_mac.index_select(0, idx)
+                        mb_fresh = flat_is_fresh.index_select(0, idx)
 
                         if args.priv_drop_prob > 0.0:
                             has_priv = (torch.rand((idx.numel(),), device=device) >= args.priv_drop_prob).float()
@@ -1007,19 +1114,28 @@ def train_coop_ppo(args: argparse.Namespace) -> dict[str, Any]:
                             ent_coef = torch.where(mb_mac, ent_m_eff, ent_c_eff)
                             ent_loss = (ent * ent_coef).mean()
 
-                            vf_win_loss = F.binary_cross_entropy_with_logits(vw_l.float(), mb_rw.clamp(0.0, 1.0))
-                            vf_mile_loss = twohot_ce_loss(vm_l.float(), mb_rm, cfg.mile_min, cfg.mile_max, cfg.mile_bins).mean()
+                            # Critic Protection: mask ALL value & aux HP losses strictly to Fresh (tier == 0) steps!
+                            c_denom = mb_fresh.sum().clamp_min(1.0)
+                            vf_win_per = F.binary_cross_entropy_with_logits(vw_l.float(), mb_rw.clamp(0.0, 1.0), reduction="none")
+                            vf_win_loss = (vf_win_per * mb_fresh).sum() / c_denom + 0.0 * vw_l.sum()
+                            vf_mile_per = twohot_ce_loss(vm_l.float(), mb_rm, cfg.mile_min, cfg.mile_max, cfg.mile_bins)
+                            vf_mile_loss = (vf_mile_per * mb_fresh).sum() / c_denom + 0.0 * vm_l.sum()
                             vf_cbt_per = twohot_ce_loss(vc_l.float(), mb_rc, cfg.combat_min, cfg.combat_max, cfg.combat_bins)
-                            vf_cbt_loss = (vf_cbt_per * mb_cm).sum() / mb_cm.sum().clamp_min(1.0) + 0.0 * vc_l.sum()
+                            cbt_m_eff = mb_cm * mb_fresh
+                            vf_cbt_loss = (vf_cbt_per * cbt_m_eff).sum() / cbt_m_eff.sum().clamp_min(1.0) + 0.0 * vc_l.sum()
                             vf_loss = args.vf_win_coef * vf_win_loss + args.vf_mile_coef * vf_mile_loss + 0.25 * vf_cbt_loss
 
-                            aux_denom = mb_hpm.sum().clamp_min(1.0)
+                            hp_m_eff = mb_hpm * mb_fresh.unsqueeze(-1)
+                            aux_denom = hp_m_eff.sum().clamp_min(1.0)
                             aux_loss = (
-                                F.binary_cross_entropy_with_logits(aux_hp_l.float(), mb_hpt, reduction="none") * mb_hpm
-                            ).sum() / aux_denom
+                                F.binary_cross_entropy_with_logits(aux_hp_l.float(), mb_hpt, reduction="none") * hp_m_eff
+                            ).sum() / aux_denom + 0.0 * aux_hp_l.sum()
 
                             chunk_weight = float(idx.numel()) / float(idx_full.numel())
-                            loss = (pg_loss + vf_loss + args.aux_hp_coef * aux_loss - ent_loss) * chunk_weight
+                            if is_critic_warmup:
+                                loss = (vf_loss + args.aux_hp_coef * aux_loss + 0.0 * logits.sum()) * chunk_weight
+                            else:
+                                loss = (pg_loss + vf_loss + args.aux_hp_coef * aux_loss - ent_loss) * chunk_weight
                             loss.backward()
 
                         mb_pg_acc += float(pg_loss.item()) * chunk_weight
@@ -1029,7 +1145,15 @@ def train_coop_ppo(args: argparse.Namespace) -> dict[str, Any]:
                         mb_kl_acc += float(approx_kl.item()) * chunk_weight
                         mb_clip_acc += float(clipfrac.item()) * chunk_weight
 
-                    if is_ddp and adapter_stage:
+                    if is_critic_warmup:
+                        for p in raw_model.parameters():
+                            if id(p) not in critic_param_set:
+                                p.grad = None
+                        nn.utils.clip_grad_norm_(
+                            [p for p in raw_model.parameters() if id(p) in critic_param_set],
+                            args.max_grad_norm,
+                        )
+                    elif is_ddp and adapter_stage:
                         for p in raw_model.parameters():
                             if id(p) not in adapter_param_set:
                                 p.grad = None
@@ -1040,7 +1164,8 @@ def train_coop_ppo(args: argparse.Namespace) -> dict[str, Any]:
                     else:
                         nn.utils.clip_grad_norm_(model.parameters(), args.max_grad_norm)
                     optimizer.step()
-                    update_ema(ema_model, raw_model, decay=args.ema_decay)
+                    if not is_critic_warmup:
+                        update_ema(ema_model, raw_model, decay=args.ema_decay)
 
                     tot_pg += mb_pg_acc
                     tot_vf += mb_vf_acc
@@ -1055,6 +1180,24 @@ def train_coop_ppo(args: argparse.Namespace) -> dict[str, Any]:
             avg_fl = float(sum(recent_floors)) / max(1, len(recent_floors)) if recent_floors else 0.0
             sps = float(B * world) / max(1e-6, t_roll + t_opt)
             peak_gb = (torch.cuda.max_memory_allocated(device) / (1024**3)) if device.type == "cuda" else 0.0
+
+            bppo_agg = {"probe_pool": 0, "bnd_pool": 0, "fresh_wins": 0, "fresh_losses": 0, "probe_wins": 0, "probe_losses": 0, "bnd_wins": 0, "bnd_losses": 0}
+            for e in envs:
+                st = e.get_bppo_stats()
+                for k_st in bppo_agg:
+                    bppo_agg[k_st] += st[k_st]
+            if is_ddp:
+                bvec = torch.tensor(
+                    [bppo_agg[k] for k in ("probe_pool", "bnd_pool", "fresh_wins", "fresh_losses", "probe_wins", "probe_losses", "bnd_wins", "bnd_losses")],
+                    dtype=torch.int64,
+                    device=device,
+                )
+                dist.all_reduce(bvec, op=dist.ReduceOp.SUM)
+                bl = bvec.cpu().tolist()
+                for i_k, k_st in enumerate(("probe_pool", "bnd_pool", "fresh_wins", "fresh_losses", "probe_wins", "probe_losses", "bnd_wins", "bnd_losses")):
+                    bppo_agg[k_st] = int(bl[i_k])
+            hs_bnd_tot = bppo_agg["bnd_wins"] + bppo_agg["bnd_losses"]
+            hs_bnd_wr = float(bppo_agg["bnd_wins"]) / float(hs_bnd_tot) if hs_bnd_tot > 0 else 0.0
 
             last_metrics = {
                 "iter": it + 1,
@@ -1075,14 +1218,26 @@ def train_coop_ppo(args: argparse.Namespace) -> dict[str, Any]:
                 "avg_floor": avg_fl,
                 "episodes": len(recent_wins),
                 "adapter_stage": int(adapter_stage),
+                "critic_warmup": int(is_critic_warmup),
+                "hs_prob": hs_prob_now,
+                "hs_step_frac": hs_step_frac,
+                "hs_probe_pool": bppo_agg["probe_pool"],
+                "hs_bnd_pool": bppo_agg["bnd_pool"],
+                "hs_bnd_wr": hs_bnd_wr,
             }
 
             if rank == 0 and ((it + 1) % args.log_every == 0 or it + 1 == args.iters):
+                hs_suffix = (
+                    f" hs={hs_step_frac * 100:4.1f}%({hs_prob_now:.2f}) prb={bppo_agg['probe_pool']} bnd={bppo_agg['bnd_pool']}({hs_bnd_wr * 100:4.1f}%)"
+                    if args.hard_seed_prob > 0.0
+                    else ""
+                )
+                cw_tag = " [CW]" if is_critic_warmup else ""
                 print(
                     f"[iter {it + 1:4d}/{args.iters}] sps={sps:7.0f} (r={t_roll:4.1f}s o={t_opt:4.1f}s {peak_gb:4.1f}G) "
                     f"lr={lr_now:.2e} pg={last_metrics['pg_loss']:+.4f} vf={last_metrics['vf_loss']:.4f} "
                     f"aux={last_metrics['aux_loss']:.4f} ent={last_metrics['ent']:.3f} kl={last_metrics['kl']:.4f} "
-                    f"clip={last_metrics['clip']:.3f} ev={ev_win:+.3f} tr_wr={wr * 100:5.1f}% fl={avg_fl:4.1f}",
+                    f"clip={last_metrics['clip']:.3f} ev={ev_win:+.3f} tr_wr={wr * 100:5.1f}% fl={avg_fl:4.1f}{hs_suffix}{cw_tag}",
                     flush=True,
                 )
 

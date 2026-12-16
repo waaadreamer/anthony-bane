@@ -103,6 +103,51 @@ STS2_API void coop_env_get_pair_indices(const sts2::CoopVecEnv* env, uint8_t* ou
     std::memcpy(out_pairs, env->pair_indices.data(), static_cast<size_t>(env->num_envs));
 }
 
+STS2_API void coop_env_set_bppo_config(
+    sts2::CoopVecEnv* env,
+    float hard_seed_prob,
+    int32_t probe_retries,
+    int32_t boundary_retries,
+    float boundary_pick_prob)
+{
+    if (!env) return;
+    env->set_bppo_config(hard_seed_prob, probe_retries, boundary_retries, boundary_pick_prob);
+}
+
+STS2_API void coop_env_set_pair_weights(sts2::CoopVecEnv* env, const float* weights_21) {
+    if (!env) return;
+    env->set_pair_weights(weights_21);
+}
+
+STS2_API void coop_env_get_last_step_meta(
+    const sts2::CoopVecEnv* env,
+    uint8_t* out_tiers,
+    uint8_t* out_pairs)
+{
+    if (!env) return;
+    if (out_tiers) std::memcpy(out_tiers, env->last_step_tier.data(), static_cast<size_t>(env->num_envs));
+    if (out_pairs) std::memcpy(out_pairs, env->last_step_pair.data(), static_cast<size_t>(env->num_envs));
+}
+
+STS2_API void coop_env_get_bppo_stats(const sts2::CoopVecEnv* env, int64_t* out_8) {
+    // [0]=probe_pool_total, [1]=bnd_pool_total, [2]=fresh_w, [3]=fresh_l,
+    // [4]=probe_w, [5]=probe_l, [6]=bnd_w, [7]=bnd_l
+    if (!env || !out_8) return;
+    int64_t p_tot = 0, b_tot = 0;
+    for (int p = 0; p < sts2::kNumCoopCharPairs; ++p) {
+        p_tot += static_cast<int64_t>(env->probe_seeds[p].size());
+        b_tot += static_cast<int64_t>(env->boundary_seeds[p].size());
+    }
+    out_8[0] = p_tot;
+    out_8[1] = b_tot;
+    out_8[2] = static_cast<int64_t>(env->hs_fresh_wins);
+    out_8[3] = static_cast<int64_t>(env->hs_fresh_losses);
+    out_8[4] = static_cast<int64_t>(env->hs_probe_wins);
+    out_8[5] = static_cast<int64_t>(env->hs_probe_losses);
+    out_8[6] = static_cast<int64_t>(env->hs_bnd_wins);
+    out_8[7] = static_cast<int64_t>(env->hs_bnd_losses);
+}
+
 // ============================================================================
 // Zero-Skew Live 2P Combat Observation Encoder (called by coop_live_server.py)
 // Constructs an exact CoopRunState from a live Host snapshot and delegates to

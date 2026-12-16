@@ -448,6 +448,61 @@ def test_ppo_2p_smoke_train() -> None:
         )
 
 
+def test_bppo_pool_and_training(lib_path: str | None = None) -> None:
+    """Verify per-pair Probe->Boundary pool, pair weights, critic warmup, Critic Protection, and 42-bucket norm."""
+    from sts2.env.coop_vec_env import COOP_NUM_CHAR_PAIRS, CoopVecEnv
+    from sts2.train.ppo_2p import build_argparser, train_coop_ppo
+
+    ev = CoopVecEnv(num_envs=16, seed=777, ascension=10, fixed_pair_idx=-1, include_priv=True, lib_path=lib_path)
+    if not ev._has_bppo_api:
+        ev.close()
+        return
+    try:
+        ev.set_bppo_config(hard_seed_prob=0.5, probe_retries=2, boundary_retries=6, boundary_pick_prob=0.65)
+        w = [3.0 if p == 11 else 1.0 for p in range(COOP_NUM_CHAR_PAIRS)]
+        ev.set_pair_weights(w)
+        obs = ev.reset()
+        rng = np.random.default_rng(123)
+        saw_hard = False
+        for _ in range(250):
+            cm = obs["cand_mask"]
+            acts = np.array([int(rng.choice(np.nonzero(cm[i])[0])) for i in range(16)], dtype=np.int64)
+            obs, info = ev.step(acts)
+            assert "seed_tier" in info and "pair_id" in info
+            if np.any(info["seed_tier"] > 0):
+                saw_hard = True
+        st = ev.get_bppo_stats()
+        assert st["fresh_losses"] > 0, f"Expected fresh losses, got {st}"
+        assert st["probe_pool"] > 0 or st["probe_losses"] > 0 or st["probe_wins"] > 0, f"Expected probe activity, got {st}"
+        assert saw_hard or st["probe_pool"] > 0
+    finally:
+        ev.close()
+
+    # Smoke-test ppo_2p with critic_warmup + hard_seed_prob + pair_weights + per_pair_adv_norm!
+    if lib_path is None:
+        args = build_argparser().parse_args([
+            "--preset", "coop_tiny",
+            "--device", "cpu",
+            "--num-envs", "4",
+            "--rollout-steps", "8",
+            "--minibatch-size", "16",
+            "--epochs", "1",
+            "--iters", "3",
+            "--warmup-iters", "1",
+            "--cooldown-iters", "1",
+            "--critic-warmup-iters", "1",
+            "--hard-seed-prob", "0.45",
+            "--pair-weights", ",".join(["2.0"] + ["1.0"] * 20),
+            "--per-pair-adv-norm",
+            "--w-mile", "0.0",
+            "--macro-pg-weight", "1.5",
+            "--eval-every", "0",
+            "--log-every", "1",
+        ])
+        m = train_coop_ppo(args)
+        assert np.isfinite(m["vf_loss"]) and np.isfinite(m["pg_loss"]), f"Non-finite B-PPO loss: {m}"
+
+
 if __name__ == "__main__":
     test_vec_env_and_all_21_pairs()
     test_exact_p0_p1_permutation_equivariance()
@@ -455,4 +510,5 @@ if __name__ == "__main__":
     test_live_server_protocol()
     test_sdpa_qk_augmentation_and_grad_ckpt()
     test_ppo_2p_smoke_train()
-    print("ALL 6/6 CO-OP 2P PYTHON STACK TESTS PASSED!")
+    test_bppo_pool_and_training()
+    print("ALL 7/7 CO-OP 2P PYTHON STACK TESTS PASSED!")

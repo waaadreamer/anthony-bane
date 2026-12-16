@@ -124,7 +124,10 @@ class CoopVecEnv:
         self.post_hp1 = np.zeros((N,), dtype=np.float32)
         self.floor = np.zeros((N,), dtype=np.uint8)
         self.act = np.zeros((N,), dtype=np.uint8)
+        self.last_step_tier = np.zeros((N,), dtype=np.uint8)
+        self.last_step_pair = np.zeros((N,), dtype=np.uint8)
         self._pair_buf = np.zeros((N,), dtype=np.uint8)
+        self._bppo_stats_buf = np.zeros((8,), dtype=np.int64)
 
     def _bind(self) -> None:
         c_f = ctypes.POINTER(ctypes.c_float)
@@ -153,6 +156,18 @@ class CoopVecEnv:
         self._lib.coop_env_step.restype = None
         self._lib.coop_env_get_pair_indices.argtypes = [ctypes.c_void_p, c_u8]
         self._lib.coop_env_get_pair_indices.restype = None
+        self._has_bppo_api = hasattr(self._lib, "coop_env_set_bppo_config")
+        if self._has_bppo_api:
+            self._lib.coop_env_set_bppo_config.argtypes = [
+                ctypes.c_void_p, ctypes.c_float, ctypes.c_int32, ctypes.c_int32, ctypes.c_float
+            ]
+            self._lib.coop_env_set_bppo_config.restype = None
+            self._lib.coop_env_set_pair_weights.argtypes = [ctypes.c_void_p, c_f]
+            self._lib.coop_env_set_pair_weights.restype = None
+            self._lib.coop_env_get_last_step_meta.argtypes = [ctypes.c_void_p, c_u8, c_u8]
+            self._lib.coop_env_get_last_step_meta.restype = None
+            self._lib.coop_env_get_bppo_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int64)]
+            self._lib.coop_env_get_bppo_stats.restype = None
 
     def _obs_cargs(self) -> list[Any]:
         return [
@@ -219,6 +234,15 @@ class CoopVecEnv:
             *self._obs_cargs(),
             ctypes.c_int32(1 if auto_reset else 0),
         )
+        if self._has_bppo_api:
+            self._lib.coop_env_get_last_step_meta(
+                self._handle,
+                _ptr(self.last_step_tier, ctypes.c_uint8),
+                _ptr(self.last_step_pair, ctypes.c_uint8),
+            )
+        else:
+            self.last_step_tier.fill(0)
+            self._lib.coop_env_get_pair_indices(self._handle, _ptr(self.last_step_pair, ctypes.c_uint8))
         info = {
             "rew_win": self.rew_win,
             "rew_mile": self.rew_mile,
@@ -230,8 +254,61 @@ class CoopVecEnv:
             "post_hp1": self.post_hp1,
             "floor": self.floor,
             "act": self.act,
+            "seed_tier": self.last_step_tier,
+            "pair_id": self.last_step_pair,
         }
         return self.obs_dict(), info
+
+    def set_bppo_config(
+        self,
+        hard_seed_prob: float,
+        probe_retries: int = 2,
+        boundary_retries: int = 6,
+        boundary_pick_prob: float = 0.65,
+    ) -> None:
+        if not self._has_bppo_api:
+            raise RuntimeError("libsts2_coop_env.so missing coop_env_set_bppo_config; rebuild lib.")
+        self._lib.coop_env_set_bppo_config(
+            self._handle,
+            ctypes.c_float(hard_seed_prob),
+            ctypes.c_int32(probe_retries),
+            ctypes.c_int32(boundary_retries),
+            ctypes.c_float(boundary_pick_prob),
+        )
+
+    def set_pair_weights(self, weights: np.ndarray | list[float] | None) -> None:
+        if not self._has_bppo_api:
+            if weights is not None:
+                raise RuntimeError("libsts2_coop_env.so missing coop_env_set_pair_weights; rebuild lib.")
+            return
+        if weights is None:
+            self._lib.coop_env_set_pair_weights(self._handle, None)
+            return
+        arr = np.ascontiguousarray(weights, dtype=np.float32)
+        if arr.shape != (COOP_NUM_CHAR_PAIRS,):
+            raise ValueError(f"Expected pair weights shape ({COOP_NUM_CHAR_PAIRS},), got {arr.shape}")
+        self._lib.coop_env_set_pair_weights(self._handle, _ptr(arr, ctypes.c_float))
+
+    def get_bppo_stats(self) -> dict[str, int]:
+        if not self._has_bppo_api:
+            return {
+                "probe_pool": 0, "bnd_pool": 0,
+                "fresh_wins": 0, "fresh_losses": 0,
+                "probe_wins": 0, "probe_losses": 0,
+                "bnd_wins": 0, "bnd_losses": 0,
+            }
+        self._lib.coop_env_get_bppo_stats(self._handle, _ptr(self._bppo_stats_buf, ctypes.c_int64))
+        b = self._bppo_stats_buf
+        return {
+            "probe_pool": int(b[0]),
+            "bnd_pool": int(b[1]),
+            "fresh_wins": int(b[2]),
+            "fresh_losses": int(b[3]),
+            "probe_wins": int(b[4]),
+            "probe_losses": int(b[5]),
+            "bnd_wins": int(b[6]),
+            "bnd_losses": int(b[7]),
+        }
 
     def get_pair_indices(self) -> np.ndarray:
         self._lib.coop_env_get_pair_indices(self._handle, _ptr(self._pair_buf, ctypes.c_uint8))

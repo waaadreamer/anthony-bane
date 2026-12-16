@@ -40,6 +40,17 @@ MIN_LR_FRAC="${MIN_LR_FRAC:-0.1}"
 ENT_COMBAT="${ENT_COMBAT:-0.0015}"
 ENT_MACRO="${ENT_MACRO:-0.004}"
 ENT_MIN_SCALE="${ENT_MIN_SCALE:-0.25}"
+W_MILE="${W_MILE:-0.25}"
+MACRO_PG_WEIGHT="${MACRO_PG_WEIGHT:-1.25}"
+CLIP_COEF="${CLIP_COEF:-0.15}"
+VF_WIN_COEF="${VF_WIN_COEF:-0.5}"
+VF_MILE_COEF="${VF_MILE_COEF:-0.5}"
+CRITIC_WARMUP_ITERS="${CRITIC_WARMUP_ITERS:-0}"
+HARD_SEED_PROB="${HARD_SEED_PROB:-0.0}"
+HARD_SEED_PROBE_RETRIES="${HARD_SEED_PROBE_RETRIES:-2}"
+HARD_SEED_BOUNDARY_RETRIES="${HARD_SEED_BOUNDARY_RETRIES:-6}"
+PAIR_WEIGHTS="${PAIR_WEIGHTS:-}"
+PER_PAIR_ADV_NORM="${PER_PAIR_ADV_NORM:-0}"
 EVAL_EVERY="${EVAL_EVERY:-25}"
 SAVE_EVERY="${SAVE_EVERY:-25}"
 ARCHIVE_EVERY="${ARCHIVE_EVERY:-100}"
@@ -66,6 +77,20 @@ elif [[ -n "${INIT_1P_CKPT}" ]]; then
   INIT_ARGS=(--init-1p-ckpt "${INIT_1P_CKPT}")
 fi
 
+BPPO_ARGS=()
+if [[ "${CRITIC_WARMUP_ITERS}" != "0" ]]; then
+  BPPO_ARGS+=(--critic-warmup-iters "${CRITIC_WARMUP_ITERS}")
+fi
+if [[ "${HARD_SEED_PROB}" != "0.0" && "${HARD_SEED_PROB}" != "0" ]]; then
+  BPPO_ARGS+=(--hard-seed-prob "${HARD_SEED_PROB}" --hard-seed-probe-retries "${HARD_SEED_PROBE_RETRIES}" --hard-seed-boundary-retries "${HARD_SEED_BOUNDARY_RETRIES}")
+fi
+if [[ -n "${PAIR_WEIGHTS}" ]]; then
+  BPPO_ARGS+=(--pair-weights "${PAIR_WEIGHTS}")
+fi
+if [[ "${PER_PAIR_ADV_NORM}" == "1" ]]; then
+  BPPO_ARGS+=(--per-pair-adv-norm)
+fi
+
 exec "${TORCHRUN}" \
   --nnodes="${NNODES}" \
   --node_rank="${NODE_RANK}" \
@@ -75,6 +100,7 @@ exec "${TORCHRUN}" \
   -m sts2.train.ppo_2p \
   --preset coop_135m \
   "${INIT_ARGS[@]}" \
+  "${BPPO_ARGS[@]}" \
   --resume auto \
   --ascension 10 \
   --fixed-pair -1 \
@@ -95,14 +121,14 @@ exec "${TORCHRUN}" \
   --min-lr-frac "${MIN_LR_FRAC}" \
   --use-muon \
   --w-win 1.0 \
-  --w-mile 0.25 \
-  --macro-pg-weight 1.25 \
-  --clip-coef 0.15 \
+  --w-mile "${W_MILE}" \
+  --macro-pg-weight "${MACRO_PG_WEIGHT}" \
+  --clip-coef "${CLIP_COEF}" \
   --ent-combat "${ENT_COMBAT}" \
   --ent-macro "${ENT_MACRO}" \
   --ent-min-scale "${ENT_MIN_SCALE}" \
-  --vf-win-coef 0.5 \
-  --vf-mile-coef 0.5 \
+  --vf-win-coef "${VF_WIN_COEF}" \
+  --vf-mile-coef "${VF_MILE_COEF}" \
   --aux-hp-coef 0.25 \
   --priv-drop-prob 0.5 \
   --ema-decay 0.998 \
