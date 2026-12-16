@@ -12,7 +12,7 @@ End-to-end **Entity Transformer RL + Pure CPU INT8 PIMC-DAG-MCTS + Tactical Blun
 | Release | Mode | Model | Headline Win Rate (A10) | Assets |
 | :--- | :--- | :--- | :--- | :--- |
 | [`v4.2-coop-2p-v3-bppo-soup-140m-a10`](https://github.com/waaadreamer/anthony-bane/releases/tag/v4.2-coop-2p-v3-bppo-soup-140m-a10) | **2-Player Co-op** (21 pairs) | 140M `STSN-2P` (`main`) | **93.94%** *(5,376 runs)* | CPU INT8 `.bin` (`173 MB`) + `.pt` |
-| [`v4.1-v115-soup-135m-a10`](https://github.com/waaadreamer/anthony-bane/releases/tag/v4.1-v115-soup-135m-a10) | **1-Player** (All 6 chars) | 135M Unified (`main`) | **89.38%** Off / **90.43%** Med *(3,072 paired)* | CPU INT8 `.bin` (`169 MB`) + `.pt` |
+| [`v4.1-v115-soup-135m-a10`](https://github.com/waaadreamer/anthony-bane/releases/tag/v4.1-v115-soup-135m-a10) | **1-Player** (All 6 chars) | 135M Unified (`main`) | **88.89%** Off → **90.28%** High *(24,576 paired)* | CPU INT8 `.bin` (`169 MB`) + `.pt` |
 | [`v3.2-legacy-1p-sota-6char-a10`](https://github.com/waaadreamer/anthony-bane/releases/tag/v3.2-legacy-1p-sota-6char-a10) | **Legacy 1P Archive** (Per-char) | 6× 19M `STSN v25` | 73.8%–91.6% per-char | 6× `.bin` (`53 MB` each) |
 
 ---
@@ -23,27 +23,27 @@ Unified model: `all_6char_a10_e2e_v40_stsn26.bin` (`139.8M` params, pre-quantize
 
 ### In-Game Think Tiers (`Off` / `Low` / `Medium` / `High` + Tactical Blunder Guards)
 
-All four tiers evaluated head-to-head on the **exact same 3,072 paired runs (`512` runs/character × 6 characters)**, pure public observation (Strict No-S/L):
+All four tiers evaluated head-to-head on the **exact same 24,576 paired runs per tier (`4,096` runs/character × 6 characters = `98,304` total games, `95% CI ±0.38 pp`)**, pure public observation (Strict No-S/L):
 
 | Character | **Off (No-Think)** *(0-ply)* | **Low** *(12w×16 `eot1` + Guards)* | **Medium** *(12w×16 / Boss 16→32 + Guards)* | **High** *(12w×16→24 / Boss 24→48 + Guards)* |
 | :--- | ---: | ---: | ---: | ---: |
-| **The Defect** | 91.80% | 93.16% | **93.75%** | **93.75%** |
-| **The Regent** | 91.60% | 91.99% | **92.19%** | **92.19%** |
-| **The Silent** | 90.43% | 91.99% | 91.80% | **92.19%** |
-| **The Necrobinder** | 91.21% | 90.04% | **91.80%** | 91.60% |
-| **Ironclad** | 85.35% | **88.28%** | 87.89% | 88.09% |
-| **The Fool** | 83.01% | 84.77% | **85.16%** | 84.38% |
-| **6-Char Macro Avg** *(3,072 runs)* | **88.90%** *(2,731/3,072)* | **90.04%** *(+1.14 pp)* | **90.43%** *(+1.53 pp)* | **90.36%** *(+1.46 pp)* |
-| **5 Standard Chars Avg** *(excl. Fool)* | 90.08% | 91.09% | 91.48% | **91.56%** |
-| **Tactical Blunders / 1k decs** | 23.87 | **13.20** *(-45%)* | **13.32** *(-44%)* | **13.26** *(-44%)* |
-| **Compute (NN evals / run)** | 867 *(1×)* | 20.0K *(laptop-friendly)* | 37.9K *(balanced)* | 51.8K *(max budget)* |
+| **The Defect** | 92.70% | 93.16% | 93.19% | **93.51%** |
+| **The Regent** | 92.21% | 93.29% | 93.31% | **93.41%** |
+| **The Silent** | 90.67% | 91.33% | 91.58% | **91.65%** |
+| **The Necrobinder** | 89.23% | 90.67% | 90.84% | **90.89%** |
+| **Ironclad** | 87.89% | 89.70% | **90.16%** | 90.09% |
+| **The Fool** | 80.62% | **83.03%** | 82.40% | 82.10% |
+| **6-Char Macro Avg** *(24,576 runs/tier)* | **88.89%** *(21,845/24,576)* | **90.20%** *(+1.31 pp)* | **90.25%** *(+1.36 pp)* | **90.28%** *(+1.39 pp)* |
+| **5 Standard Chars Avg** *(excl. Fool)* | 90.54% | 91.63% | 91.82% | **91.91%** |
+| **Tactical Blunders / 1k decs** | 23.74 | **13.19** *(-44%)* | **13.22** *(-44%)* | **13.21** *(-44%)* |
+| **Compute (NN evals / run)** | 864 *(1×)* | 19.8K *(laptop-friendly)* | 37.7K *(balanced)* | 51.4K *(max budget)* |
 
-> **Full-scale 0-ply unbiased benchmark (`24,576` runs = `4,096/char`)**: **89.38%** 6-char macro avg (`5 standard chars: 91.02%`) — Regent `92.85%`, Defect `92.58%`, Silent `91.43%`, Necrobinder `89.21%`, Ironclad `89.04%`, Fool `81.15%`.
+*(Paired McNemar vs Off: Low `p = 2.3e-14`, Medium `p = 5.7e-15`, High `p = 1.9e-15`.)*
 
 ### Pure CPU INT8 Speed & Tactical Guards
 - **No GPU Required**: Pure C++20 INT8 inference (`AVX2+FMA`, auto-enables **AVX-VNNI / AVX-512 VNNI** on modern Intel/AMD CPUs) with bit-exact 128-bit `SharedPublicEvalCache` shared across HUD, MCTS root, and MCTS leaves (`14%–34%` cache hit rate, `max_diff = 0.00e+00`).
 - **Typical Latency (16 CPU threads)**: `Off` ~`3 ms/dec` (`~11 ms/turn`); `Low / Medium / High` **`~7.3–7.9 ms/dec`** (`p50 ~5.5 ms`, `~27–29 ms/turn`, `~49–58 ms` on searched turns).
-- **Zero-FP Tactical Blunder Guards (`Guards 1..12`)**: Synced 1:1 between offline search and Live MOD (`live_sync_c_api.cpp`), cutting combat blunders by **44%–45%** (missed lethal, potion wasted on lethal, Zero-Death survival, Orichalcum/Defend waste, Pen Nib=9, Sovereign Blade before Forge, Battle Trance draw lock, junk-card discard choice, and adjacent pair-order swaps).
+- **Zero-FP Tactical Blunder Guards (`Guards 1..12`)**: Synced 1:1 between offline search and Live MOD (`live_sync_c_api.cpp`), cutting combat blunders by **44%** (missed lethal, potion wasted on lethal, Zero-Death survival, Orichalcum/Defend waste, Pen Nib=9, Sovereign Blade before Forge, Battle Trance draw lock, junk-card discard choice, and adjacent pair-order swaps).
 
 ---
 

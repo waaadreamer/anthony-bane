@@ -2,7 +2,7 @@
 
 Standalone hexa-character Windows Steam MOD (`.NET 9` + Godot HUD + read-only Harmony hooks + static-linked C++20 `sts2_mcts.dll`) supporting **all 6 STS2 `v0.115.0` characters** (**Ironclad**, **The Silent**, **The Fool**, **The Necrobinder**, **The Regent**, **The Defect**) from a single pre-quantized INT8 `.bin` model (`169 MB`, pure CPU, no GPU required).
 
-- **Win Rate (A10, Strict No-S/L, 3,072 paired runs)**: `Off` **88.90%** *(24,576-run unbiased: 89.38%)* · `Low` **90.04%** · `Medium` **90.43%** · `High` **90.36%** *(5 standard chars: 91.56%)*, with Zero-FP tactical blunder guards cutting combat blunders by **44%–45%**.
+- **Win Rate (A10, Strict No-S/L, `24,576` paired runs/tier = `4,096/char`)**: `Off` **88.89%** · `Low` **90.20%** · `Medium` **90.25%** · `High` **90.28%** *(5 standard chars: **91.91%**, all five > 90%)*, with Zero-FP tactical blunder guards cutting combat blunders by **44%**.
 - **Pure CPU INT8 Latency (16 threads)**: `Off` ~`3 ms/dec`; `Low / Medium / High` **`~7.3–7.9 ms/dec`** (`p50 ~5.5 ms`), with bit-exact 128-bit `SharedPublicEvalCache` across HUD + MCTS root + MCTS leaves. Auto-enables **AVX-VNNI / AVX-512 VNNI** when supported by the local CPU.
 
 ---
