@@ -1,43 +1,73 @@
-# Anthony's Bane — Slay the Spire 2 RL + Hybrid Search AI (v4.1 135M + MCTS v12.2)
+# Anthony's Bane — Slay the Spire 2 RL + Hybrid Search AI (1P & 2P Co-op)
 
-End-to-end **135M Unified 6-Character Entity Transformer** + **Pure CPU INT8 PIMC-DAG-MCTS v12.2** + **Zero-FP Tactical Guards** + **Live Windows Steam MOD** for **Slay the Spire 2 (`v0.115.0`, Ascension 10, Strict No-S/L)** covering all 6 characters (**Ironclad**, **The Silent**, **The Fool**, **The Necrobinder**, **The Regent**, **The Defect**) in **one single 171 MB INT8 model**.
+End-to-end **Entity Transformer RL + Pure CPU INT8 PIMC-DAG-MCTS + Tactical Blunder Guards + Windows Steam MOD** for **Slay the Spire 2 (`v0.115.0`, Ascension 10, Strict No-S/L)** covering:
 
-> **Legacy v3.1 / v3.2 per-character small models** have been archived on branch [`archive/v3-per-char-models`](https://github.com/waaadreamer/anthony-bane/tree/archive/v3-per-char-models).
-
----
-
-## Performance Summary (Ascension 10, Strict No-S/L)
-
-Single unified checkpoint: `all_6char_a10_e2e_v40_stsn26.bin` (exported from `emb_soup_v41_s8final_a055.pt`, `139.8M` params, STSN v26 pre-quantized INT8, `171 MB`, release tag [`v4.1-v115-soup-135m-a10`](https://github.com/waaadreamer/anthony-bane/releases/tag/v4.1-v115-soup-135m-a10)).
-
-| Character | **135M 0-Ply Pure Policy** *(24,576 runs, 4,096/char)* | Legacy `MCTS 8×16` *(6,144 runs, 1,024/char)* | **+ `MCTS v12.2` + Tactical Guards** *(Profile 0, pure public CPU INT8)* |
-| :--- | ---: | ---: | ---: |
-| **The Regent** | 92.85% *(3803/4096)* | 93.07% | **95.31%** *(122/128)* |
-| **The Defect** | 92.58% *(3792/4096)* | 92.97% | **94.53%** *(121/128)* |
-| **The Silent** | 91.43% *(3745/4096)* | 92.19% | **93.75%** *(120/128)* |
-| **The Necrobinder** | 89.21% *(3654/4096)* | 91.02% | **92.97%** *(119/128)* |
-| **Ironclad** | 89.04% *(3647/4096)* | 89.55% | **91.67%** *(352/384)* / 91.41% *(117/128)* |
-| **The Fool** | 81.15% *(3324/4096)* | 82.03% | **89.06%** *(114/128)* |
-| **6-Char Macro Avg** | **89.38%** *(5 main chars: 91.02%)* | **90.14%** | **92.84%** *(+0.13 pp vs unguarded P0 `92.71%`)* |
-
-### What Search (`MCTS v12.2`) + Tactical Guards Add
-- **Hybrid Horizon PIMC-DAG-MCTS** (`12w × 16→24` on Hallways/Elites with 1-turn horizon `eot1` preventing clairvoyance; `12w × 24→48` on Bosses with unlimited horizon `beot0`; Zobrist transposition DAG, loop fast-forwarding, adaptive contested extension, lossless visit-lock early-stop, `select_mode=7` anti-noise hysteresis, secondary `aux_hp` tie-break, and carry-over relic priming).
-- **100% Bit-Exact Shared Reuse (`max_diff = 0.00e+00`)**: 128-bit public observation `SharedPublicEvalCache` shared across C# HUD eval, MCTS root, and MCTS leaves (`15.5%` hit rate in normal play, **`34.2%`** hit rate on full-search/Boss fights) + same-turn deterministic subtree `reroot` (including manual user overrides).
-- **Zero-FP Tactical Blunder Guards** (synced 1:1 between offline `search_c_api.cpp` and live `live_sync_c_api.cpp`, with potion-safe root renormalization):
-  - `N5a` potion wasted on 0-potion lethal **-100%** · `R3f` discard good card over junk **-89.6%** · `N3` Weak on non-attacker **-84.0%** · `R3a` adjacent card pair-order blunder **-83.2%** · `R3g` Power on lethal turn **-69.3%** · `N1b` missed lethal **-67.0%** · `N10` overkill Poison/Doom **-57.6%** · `R3b` Sovereign Blade before Forge **-57.1%** · `B2` wasted playable card on End Turn **-52.7%** · `B1` zero-value Defend/Skill waste **-38.4%** · `N4a` Battle Trance draw lock **-29.7%** · `N6` Pen Nib=9 waste **-29.7%**.
-
-### Pure CPU INT8 Inference Speed (No GPU Required)
-Measured on 16 CPU threads (`-O3`, AVX2+FMA; Windows build auto-enables **AVX-VNNI** / **AVX-512 VNNI** for an extra `1.5×–3×` speedup on Intel 12th–14th gen / AMD Zen 4+):
-
-| Mode (In-Game Toggle) | Budget | Avg / Decision | Median (`p50`) | `p95` | Avg / Turn |
-| :--- | :--- | ---: | ---: | ---: | ---: |
-| **思考:关** *(Think:Off / Pure Policy)* | 0-ply INT8 | ~3.0 ms | ~2.9 ms | ~3.5 ms | ~11 ms |
-| **思考:开** *(Think:On / MCTS v12.2)* | `12w × (16→24)` / Boss `12w × (24→48)` | **4.8 ms** | **2.9 ms** | **3.6 ms** | **17.8 ms** |
-| **Full-Search / Boss Turns** *(100% searched)* | `12w × (16→48)` + `34.2%` cache hit | **9.2 ms** | **0.3 ms** | **31.8 ms** | **34.3 ms** |
+- **1-Player (All 6 Characters)**: One unified **135M (`171 MB` INT8)** model running natively on CPU (no GPU required) with 4 in-game Think tiers (`Off` / `Low` / `Medium` / `High`) and tactical blunder guards.
+- **2-Player Co-op (All 21 Character Pairs)**: One unified **140M (`173 MB` INT8)** centralized co-op model achieving **`93.94%`** A10 win rate across all 21 pairs — supports both real 2P P2P co-op and **Solo + Local AI Teammate** natively on CPU.
 
 ---
 
-## One-Line Steam MOD Install (Windows)
+## Pretrained Releases
+
+| Release | Mode | Model | Headline Win Rate (A10) | Assets |
+| :--- | :--- | :--- | :--- | :--- |
+| [`v4.2-coop-2p-v3-bppo-soup-140m-a10`](https://github.com/waaadreamer/anthony-bane/releases/tag/v4.2-coop-2p-v3-bppo-soup-140m-a10) | **2-Player Co-op** (21 pairs) | 140M `STSN-2P` (`main`) | **93.94%** *(5,376 runs)* | CPU INT8 `.bin` (`173 MB`) + `.pt` |
+| [`v4.1-v115-soup-135m-a10`](https://github.com/waaadreamer/anthony-bane/releases/tag/v4.1-v115-soup-135m-a10) | **1-Player** (All 6 chars) | 135M Unified (`main`) | **89.38%** Off / **90.43%** Med *(3,072 paired)* | CPU INT8 `.bin` (`169 MB`) + `.pt` |
+| [`v3.2-legacy-1p-sota-6char-a10`](https://github.com/waaadreamer/anthony-bane/releases/tag/v3.2-legacy-1p-sota-6char-a10) | **Legacy 1P Archive** (Per-char) | 6× 19M `STSN v25` | 73.8%–91.6% per-char | 6× `.bin` (`53 MB` each) |
+
+---
+
+## 1-Player Performance (STS2 `v0.115.0`, Ascension 10, Strict No-S/L)
+
+Unified model: `all_6char_a10_e2e_v40_stsn26.bin` (`139.8M` params, pre-quantized INT8, `169 MB`).
+
+### In-Game Think Tiers (`Off` / `Low` / `Medium` / `High` + Tactical Blunder Guards)
+
+All four tiers evaluated head-to-head on the **exact same 3,072 paired runs (`512` runs/character × 6 characters)**, pure public observation (Strict No-S/L):
+
+| Character | **Off (No-Think)** *(0-ply)* | **Low** *(12w×16 `eot1` + Guards)* | **Medium** *(12w×16 / Boss 16→32 + Guards)* | **High** *(12w×16→24 / Boss 24→48 + Guards)* |
+| :--- | ---: | ---: | ---: | ---: |
+| **The Defect** | 91.80% | 93.16% | **93.75%** | **93.75%** |
+| **The Regent** | 91.60% | 91.99% | **92.19%** | **92.19%** |
+| **The Silent** | 90.43% | 91.99% | 91.80% | **92.19%** |
+| **The Necrobinder** | 91.21% | 90.04% | **91.80%** | 91.60% |
+| **Ironclad** | 85.35% | **88.28%** | 87.89% | 88.09% |
+| **The Fool** | 83.01% | 84.77% | **85.16%** | 84.38% |
+| **6-Char Macro Avg** *(3,072 runs)* | **88.90%** *(2,731/3,072)* | **90.04%** *(+1.14 pp)* | **90.43%** *(+1.53 pp)* | **90.36%** *(+1.46 pp)* |
+| **5 Standard Chars Avg** *(excl. Fool)* | 90.08% | 91.09% | 91.48% | **91.56%** |
+| **Tactical Blunders / 1k decs** | 23.87 | **13.20** *(-45%)* | **13.32** *(-44%)* | **13.26** *(-44%)* |
+| **Compute (NN evals / run)** | 867 *(1×)* | 20.0K *(laptop-friendly)* | 37.9K *(balanced)* | 51.8K *(max budget)* |
+
+> **Full-scale 0-ply unbiased benchmark (`24,576` runs = `4,096/char`)**: **89.38%** 6-char macro avg (`5 standard chars: 91.02%`) — Regent `92.85%`, Defect `92.58%`, Silent `91.43%`, Necrobinder `89.21%`, Ironclad `89.04%`, Fool `81.15%`.
+
+### Pure CPU INT8 Speed & Tactical Guards
+- **No GPU Required**: Pure C++20 INT8 inference (`AVX2+FMA`, auto-enables **AVX-VNNI / AVX-512 VNNI** on modern Intel/AMD CPUs) with bit-exact 128-bit `SharedPublicEvalCache` shared across HUD, MCTS root, and MCTS leaves (`14%–34%` cache hit rate, `max_diff = 0.00e+00`).
+- **Typical Latency (16 CPU threads)**: `Off` ~`3 ms/dec` (`~11 ms/turn`); `Low / Medium / High` **`~7.3–7.9 ms/dec`** (`p50 ~5.5 ms`, `~27–29 ms/turn`, `~49–58 ms` on searched turns).
+- **Zero-FP Tactical Blunder Guards (`Guards 1..12`)**: Synced 1:1 between offline search and Live MOD (`live_sync_c_api.cpp`), cutting combat blunders by **44%–45%** (missed lethal, potion wasted on lethal, Zero-Death survival, Orichalcum/Defend waste, Pen Nib=9, Sovereign Blade before Forge, Battle Trance draw lock, junk-card discard choice, and adjacent pair-order swaps).
+
+---
+
+## 2-Player Co-op Performance (STS2 `v0.115.0`, Ascension 10, 43-Floor)
+
+Unified model: `coop_2p_a10_v3_43f_bppo_sota_140m_stsn27.bin` (`173 MB` CPU INT8, exported from `coop_2p_a10_v3_43f_bppo_sota_140m_ema.pt`, `140.4M` params, release [`v4.2-coop-2p-v3-bppo-soup-140m-a10`](https://github.com/waaadreamer/anthony-bane/releases/tag/v4.2-coop-2p-v3-bppo-soup-140m-a10)).
+
+Evaluated on **5,376 stratified runs (`256` runs × all `21` character pairs, true 43-floor multiplayer map, `seed=2100001`)**:
+- **21-Pair Macro Win Rate**: **`93.94%`** (`5,050 / 5,376`) · **Avg Floor**: **`42.52 / 43`** · **Act 2+**: **`99.0%`** · **Act 3**: **`98.0%`** · **Pair Range**: **`80.9% – 98.8%`** (14/21 pairs `≥ 94.9%`).
+
+| Pair | A10 WR *(n=256)* | Pair | A10 WR *(n=256)* | Pair | A10 WR *(n=256)* |
+| :--- | ---: | :--- | ---: | :--- | ---: |
+| `Silent + Silent` | **98.8%** | `Ironclad + Defect` | **96.1%** | `Fool + Necrobinder` | **92.6%** |
+| `Ironclad + Regent` | **98.4%** | `Ironclad + Ironclad` | **95.7%** | `Fool + Regent` | **91.0%** |
+| `Necrobinder + Regent` | **98.4%** | `Ironclad + Silent` | **95.7%** | `Defect + Defect` | **90.2%** |
+| `Necrobinder + Defect` | **97.7%** | `Silent + Defect` | **95.7%** | `Fool + Defect` | **88.3%** |
+| `Ironclad + Necrobinder` | **97.3%** | `Silent + Regent` | **95.7%** | `Ironclad + Fool` | **87.5%** |
+| `Silent + Necrobinder` | **97.3%** | `Regent + Defect` | **94.9%** | `Silent + Fool` | **87.1%** |
+| `Necrobinder + Necrobinder` | **96.9%** | | | `Fool + Fool` | **80.9%** |
+| `Regent + Regent` | **96.5%** | | | | |
+
+---
+
+## One-Line Steam MOD Install (Windows, 1-Player)
 
 ### Option A — One-Sentence Prompt for AI Coding Agents (Claude Code / Codex / Antigravity / Cursor)
 
@@ -47,11 +77,11 @@ Measured on 16 CPU threads (`-O3`, AVX2+FMA; Windows build auto-enables **AVX-VN
 
 ### Option B — Manual PowerShell Command
 
-Prerequisites: WinLibs MinGW-w64 `g++` (`winget install BrechtSanders.WinLibs.POSIX.UCRT`), `.NET 9 SDK`, Python 3 (stdlib only, no PyTorch needed), and the unified STSN v26 `.bin` weight from [GitHub Releases](https://github.com/waaadreamer/anthony-bane/releases).
+Prerequisites: WinLibs MinGW-w64 `g++` (`winget install BrechtSanders.WinLibs.POSIX.UCRT`), `.NET 9 SDK`, Python 3 (stdlib only, no PyTorch needed), and `all_6char_a10_e2e_v40_stsn26.bin` from [GitHub Releases](https://github.com/waaadreamer/anthony-bane/releases/tag/v4.1-v115-soup-135m-a10).
 
 ```powershell
 git clone https://github.com/waaadreamer/anthony-bane.git && cd anthony-bane
-# Download unified 135M INT8 .bin from GitHub Releases into checkpoints\all_6char_a10_e2e_v40_stsn26.bin, then:
+# Download all_6char_a10_e2e_v40_stsn26.bin into checkpoints\, then:
 python mod\deploy\deploy_mod.py `
     --unified-bin checkpoints\all_6char_a10_e2e_v40_stsn26.bin `
     --game-dir "D:\Program Files (x86)\Steam\steamapps\common\Slay the Spire 2\data_sts2_windows_x86_64" `
@@ -59,9 +89,12 @@ python mod\deploy\deploy_mod.py `
 ```
 
 ### In-Game Controls
-- **`思考:开` / `思考:关` (Hotkey `F9`)**: Toggle MCTS v12.2 (`12w × 16→24 / Boss 24→48`, default ON) vs Pure Policy (`0-ply`).
+- **Think Tier (`F9`)**: Cycle **`思考:关 (Off)`** → **`Low`** → **`Medium`** → **`High`** (default `High`; laptops can use `Low` or `Medium`).
 - **`F7`**: Toggle in-scene visual card/target/map highlights · **`F8`**: Show/hide HUD · **`F10`**: Force refresh.
 - **Auto-Play Bar**: `不接管 (Off)` / `仅接管战斗 (Combat)` / `全局接管 (Global)` / `连打 (Loop)`.
+
+### 2-Player Co-op & Solo + AI Teammate (Native CPU INT8)
+Download `coop_2p_a10_v3_43f_bppo_sota_140m_stsn27.bin` (`173 MB`) from release [`v4.2-coop-2p-v3-bppo-soup-140m-a10`](https://github.com/waaadreamer/anthony-bane/releases/tag/v4.2-coop-2p-v3-bppo-soup-140m-a10) and place it in your `mods\Sts2CombatAI\` folder — the MOD auto-loads `coop_2p*.bin` for both 2-player Steam P2P co-op and Solo + local AI teammate mode (no Python or GPU needed).
 
 ---
 
@@ -69,79 +102,51 @@ python mod\deploy\deploy_mod.py `
 
 ```text
 .
-├── Makefile                           # Build C++20 libs (env / search / infer / live) & run all unit tests
+├── Makefile                           # Build C++20 libs (env / search / infer / live) & run unit tests
 ├── cpp/
 │   ├── include/sts2/
 │   │   ├── core/                      # State structs, card/relic/monster/power IDs, RNG
 │   │   ├── sim/                       # Full 6-char STS2 v0.115.0 combat & macro simulator
-│   │   ├── obs/                       # Unified E2E v4 observation encoder & action candidate generator
-│   │   ├── env/                       # Vectorized full-run & combat-practice RL environment
+│   │   ├── obs/                       # Unified E2E v4 observation encoder & action candidates
+│   │   ├── env/                       # Vectorized full-run & B-PPO hard-seed RL environment
 │   │   ├── infer/                     # Standalone C++20 STSN v25/v26 FP32 & AVX2/VNNI INT8 engine
-│   │   └── search/
-│   │       ├── determinize.hpp        #   Strict No-S/L PIMC determinization
-│   │       ├── lethal_solver.hpp      #   Meta-preserving 1-turn deterministic lethal primitives
-│   │       ├── combat_tactics_common.hpp # Shared EOT summary, dominance & carry-over relic scoring
-│   │       ├── mcts_v4_opt.hpp        #   Zero-FP tactical blunder guards (Guards 1..12) & Zero-Death
-│   │       ├── mcts_tree.hpp          #   Batched PIMC-DAG-MCTS (Zobrist TT, loop-FF, subtree reuse)
-│   │       └── blunder_audit.hpp      #   19-category C++ tactical blunder auditor
+│   │   └── search/                    # PIMC-DAG-MCTS, LethalSolver, Zero-FP Guards 1..12, Blunder Audit
 │   ├── src/                           # C APIs: env_c_api.cpp, search_c_api.cpp, infer_c_api.cpp
 │   └── tests/                         # 13 C++ unit test binaries + bench_cpu_int8_mcts.cpp
 ├── python/sts2/
 │   ├── env/                           # ctypes bindings for vectorized env & batched search
-│   ├── model/                         # 135M E2Ev3EntityTransformer, layers, STSN v26 INT8 exporter
-│   ├── train/                         # DDP PPO, B-PPO, distill_v4, Muon, adaptive scheduler, CUDA Graph accel
+│   ├── model/                         # 135M E2Ev3EntityTransformer, STSN v26 INT8 exporter
+│   ├── train/                         # DDP PPO, B-PPO, distill_v4, Muon, CUDA Graph accel
 │   └── eval/                          # Deterministic eval & batched GPU MCTS evaluator
-├── scripts/
-│   ├── launch_v4_stage1_ddp.sh .. stage8_v115_event_cal_ddp.sh  # Full 135M Stage 1–8 training recipes
-│   ├── select_best_v4_6char.py        # Unbiased 6-char 24,576-episode checkpoint selector
-│   ├── bench_mcts_v4.py               # Paired 6-char MCTS benchmark & blunder audit runner
-│   ├── run_cert_32gpu_768.py          # 32-GPU 1:1 paired 768-run Profile-0 certification harness
-│   └── run_fast_gpu_audit.py          # Rapid 6-char tactical blunder audit runner
-├── tests/                             # Python E2E, schema, v4 stack, and STSN v25/v26 INT8 parity tests
+├── scripts/                           # DDP training recipes, selection, and paired MCTS certification
+├── tests/                             # Python E2E, schema, v4 stack, and STSN INT8 parity tests
 └── mod/                               # Windows Steam MOD (C# .NET 9 + Godot HUD + native C++20 DLL)
 ```
 
 ---
 
-## Reproducing Build, Tests, Benchmark & Training
+## Reproducing Build, Tests & Benchmark
 
-### 1. Build C++20 Libraries & Run All Tests
 ```bash
-# Build libsts2_env, libsts2_search, libsts2_infer, libsts2_mcts_live
-make -j16 all
-
-# Run all 13 C++ mechanics, MCTS v12.2, and Live MOD bit-exact cache tests
-make -j16 test
+# Build all C++20 libraries & run all 13 C++ unit test suites
+make -j16 all && make -j16 test
 
 # Run Python integration & STSN v25/v26 INT8 bit-parity tests
 PYTHONPATH=python pytest tests/test_native_infer.py tests/test_v4_stack.py
-```
 
-### 2. Benchmark Pure CPU INT8 Live Latency
-```bash
+# Benchmark pure CPU INT8 live latency (profile: 2=Low, 1=Medium, 0=High)
 make build/bench_cpu_int8_mcts
-STS2_GEMM_THREADS=16 ./build/bench_cpu_int8_mcts checkpoints/all_6char_a10_e2e_v40_stsn26.bin 12 16 0
-```
+STS2_GEMM_THREADS=16 ./build/bench_cpu_int8_mcts checkpoints/all_6char_a10_e2e_v40_stsn26.bin 12 16 0 1
 
-### 3. Evaluate MCTS v12.2 & Tactical Blunder Audit (GPU)
-```bash
-# Single character paired eval + 19-category blunder audit
-PYTHONPATH=python python3 scripts/bench_mcts_v4.py \
-    --ckpt checkpoints/all_6char_a10_e2e_v41_v115_soup_135m_ema.pt \
-    --char defect --arm v12_p0 --n-envs 64 --wave-start 0 --wave-count 2 \
-    --out-json logs/defect_v12_p0.json --audit-json logs/defect_v12_p0_audit.json
-
-# Export a PyTorch .pt checkpoint (EMA) to pre-quantized STSN v26 INT8 .bin
+# Export a PyTorch EMA checkpoint to pre-quantized STSN v26 INT8 .bin
 PYTHONPATH=python python3 python/sts2/model/export_bin.py \
     --ckpt checkpoints/all_6char_a10_e2e_v41_v115_soup_135m_ema.pt \
     --out checkpoints/all_6char_a10_e2e_v40_stsn26.bin --int8
 ```
 
-### 4. Reproducing the 135M Unified Model (Stages 1–8)
-All multi-node `torchrun` DDP scripts are preserved cleanly under `scripts/launch_v4_stage1_ddp.sh` through `scripts/launch_v4_stage8_v115_event_cal_ddp.sh` (multi-teacher distillation → 6-char PPO → self-MCTS distillation → multi-round B-PPO on STS2 v0.115.0 → event-curriculum calibration & model soup selection via `scripts/select_best_v4_6char.py`).
-
 ---
 
 ## Notes
 - Proprietary game assemblies (`sts2.dll`, `0Harmony.dll`, `GodotSharp.dll`) and large checkpoints (`*.pt`, `*.bin`) are excluded via `.gitignore`.
+- Legacy v3.1 / v3.2 per-character small-model code is archived on branch [`archive/v3-per-char-models`](https://github.com/waaadreamer/anthony-bane/tree/archive/v3-per-char-models).
 - See [mod/README.md](mod/README.md) for Windows MOD architecture and deployment details.
