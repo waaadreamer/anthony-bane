@@ -20,6 +20,10 @@ public sealed class CoopConfig
     public int InferencePort { get; set; } = 28766;
     public string InferenceBackend { get; set; } = "auto"; // "auto" (prefer native C++ INT8), "native", or "tcp"
     public int PollIntervalMs { get; set; } = 120;
+    // Solo + AI Teammate mode preferences (persisted in coop_config.json)
+    public bool AiFollowHost { get; set; } = true;         // true = follow Host votes on Map/SharedEvent/Treasure; false = AI autonomous
+    public int AiPaceMs { get; set; } = 450;               // ms delay between AI teammate plays (120=Fast, 450=Normal, 800=Slow)
+    public string AiCharacter { get; set; } = "RANDOM";    // "RANDOM" or character entry key (IRONCLAD/SILENT/DEFECT/REGENT/NECROBINDER/FOOL)
 
     public static CoopConfig Load(string modDir)
     {

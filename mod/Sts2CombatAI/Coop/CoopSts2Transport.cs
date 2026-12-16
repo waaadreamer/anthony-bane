@@ -194,7 +194,7 @@ public static class CoopSts2Transport
         ulong targetPeer = 0;
         foreach (ulong pid in peers)
         {
-            if (pid == hostSvc.NetId) continue;
+            if (pid == hostSvc.NetId || VirtualAiPeer.IsBotId(pid)) continue;
             if (PeerHasCoopMod(hostSvc, pid))
             {
                 targetPeer = pid;

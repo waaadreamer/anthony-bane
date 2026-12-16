@@ -65,6 +65,41 @@ public static class CoopCoordinator
         _lastTickMs = 0;
     }
 
+    public static void ToggleAiFollowHost()
+    {
+        _cfg.AiFollowHost = !_cfg.AiFollowHost;
+        _cfg.Save(_modDir);
+    }
+
+    public static void CycleAiPace()
+    {
+        _cfg.AiPaceMs = _cfg.AiPaceMs switch
+        {
+            <= 200 => 450,
+            <= 600 => 800,
+            _ => 120,
+        };
+        _cfg.Save(_modDir);
+    }
+
+    public static void SetAiCharacter(string key)
+    {
+        _cfg.AiCharacter = string.IsNullOrWhiteSpace(key) ? "RANDOM" : key.Trim().ToUpperInvariant();
+        _cfg.Save(_modDir);
+    }
+
+    public static string GetAiVoteBadgeText() =>
+        _cfg.AiFollowHost
+            ? E2Ev3Loc.T("投票:跟随房主", "Vote:Follow")
+            : E2Ev3Loc.T("投票:AI自主", "Vote:Auto AI");
+
+    public static string GetAiPaceBadgeText() => _cfg.AiPaceMs switch
+    {
+        <= 200 => E2Ev3Loc.T("节奏:极速", "Pace:Fast"),
+        <= 600 => E2Ev3Loc.T("节奏:正常", "Pace:Norm"),
+        _ => E2Ev3Loc.T("节奏:慢速", "Pace:Slow"),
+    };
+
     public static string GetRoleBadgeText()
     {
         string roleWord = IsHostRole ? E2Ev3Loc.T("房主", "Host") : E2Ev3Loc.T("房客", "Guest");
@@ -110,6 +145,10 @@ public static class CoopCoordinator
         if (!_cfg.Enabled) return;
         // Flush STS2 P2P outbound queue on every call (60 FPS from AdvisorOverlay) for ~1-frame latency!
         CoopSts2Transport.FlushOnMainThread();
+
+        // Drive local AI Teammate smoothly every frame when BotNetId is in the active 2P run!
+        if (VirtualAiPeer.IsBotInActiveRun)
+            AiTeammateDriver.Tick();
 
         long nowMs = Environment.TickCount64;
         // P0 FIX: Fast 0-alloc combat state change check on Host every frame!
@@ -270,14 +309,19 @@ public static class CoopCoordinator
 
         if (IsHostRole)
         {
-            string g = IsHostGuestConnected
-                ? E2Ev3Loc.T(isSts2 ? "房客已连" : "房客已连(TCP)", isSts2 ? "Guest OK" : "Guest OK(TCP)")
-                : (isSts2
-                    ? E2Ev3Loc.T("待房客同步", "Wait Guest")
-                    : E2Ev3Loc.T($"待房客 {GetLocalLanIpHint()}:{_cfg.Port}", $"Wait Guest {GetLocalLanIpHint()}:{_cfg.Port}"));
+            bool isAiMate = VirtualAiPeer.IsBotInRun(rs);
+            string g = isAiMate
+                ? E2Ev3Loc.T($"AI队友({mateName})就绪", $"AI({mateName}) Ready")
+                : IsHostGuestConnected
+                    ? E2Ev3Loc.T(isSts2 ? "房客已连" : "房客已连(TCP)", isSts2 ? "Guest OK" : "Guest OK(TCP)")
+                    : (isSts2
+                        ? E2Ev3Loc.T("待房客同步", "Wait Guest")
+                        : E2Ev3Loc.T($"待房客 {GetLocalLanIpHint()}:{_cfg.Port}", $"Wait Guest {GetLocalLanIpHint()}:{_cfg.Port}"));
             var dec = _hostServer?.LatestDecision;
             if (dec == null)
-                return E2Ev3Loc.T($"房主({myName}) · {g} | 等待战斗回合", $"Host({myName}) · {g} | Waiting turn");
+                return isAiMate
+                    ? E2Ev3Loc.T($"你({myName}) + {g} | {GetAiVoteBadgeText()}", $"You({myName}) + {g} | {GetAiVoteBadgeText()}")
+                    : E2Ev3Loc.T($"房主({myName}) · {g} | 等待战斗回合", $"Host({myName}) · {g} | Waiting turn");
             if (dec.ActionKind == "error")
             {
                 if (!CoopNativeCore.IsLoaded && (_cfg.InferenceBackend ?? "auto").Trim().ToLowerInvariant() != "tcp")
@@ -492,6 +536,8 @@ public static class CoopCoordinator
 
     static bool ResolveIsHost(IRunState rs)
     {
+        // Local AI Teammate mode is ALWAYS hosted on this machine (even if user previously picked guest role)
+        if (VirtualAiPeer.IsBotInRun(rs)) return true;
         string r = ConfiguredRole;
         if (r == "host") return true;
         if (r == "guest") return false;
@@ -516,5 +562,8 @@ public static class CoopCoordinator
         _hostServer = null;
         _guestClient?.Dispose();
         _guestClient = null;
+        VirtualAiPeer.ResetRunTracking();
+        AiTeammateChoiceResponder.Reset();
+        AiTeammateDriver.Reset();
     }
 }

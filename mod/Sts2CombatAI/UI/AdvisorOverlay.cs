@@ -51,6 +51,9 @@ public sealed class AdvisorOverlay
     Button? _autoCombatBtn;
     Button? _autoGlobalBtn;
     Button? _autoLoopBtn;
+    HBoxContainer? _aiMateBar;
+    Button? _aiVoteBtn;
+    Button? _aiPaceBtn;
     Label? _autoStatusLbl;
     Label? _statusLbl;
     readonly OptionRowUi[] _rows = new OptionRowUi[MaxRows];
@@ -222,6 +225,21 @@ public sealed class AdvisorOverlay
         _autoBar.AddChild(_autoGlobalBtn);
         _autoBar.AddChild(_autoLoopBtn);
         mainVbox.AddChild(_autoBar);
+
+        // --- Solo + AI Teammate Control Bar (Vote Mode: Follow Host / AI Auto + Play Pacing) ---
+        _aiMateBar = new HBoxContainer
+        {
+            MouseFilter = Control.MouseFilterEnum.Ignore,
+            Visible = false,
+        };
+        _aiMateBar.AddThemeConstantOverride("separation", 5);
+        _aiVoteBtn = CreatePillButton(E2Ev3Loc.T("投票:跟随房主", "Vote:Follow"), OnToggleAiFollowHost);
+        _aiPaceBtn = CreatePillButton(E2Ev3Loc.T("节奏:正常", "Pace:Norm"), OnCycleAiPace);
+        _aiVoteBtn.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+        _aiPaceBtn.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+        _aiMateBar.AddChild(_aiVoteBtn);
+        _aiMateBar.AddChild(_aiPaceBtn);
+        mainVbox.AddChild(_aiMateBar);
 
         // Fixed-position win-rate curve directly under the static header + mode bar (never shifts!)
         _winChart.Attach(mainVbox, _root);
@@ -418,6 +436,22 @@ public sealed class AdvisorOverlay
         RefreshButtonLabels();
     }
 
+    void OnToggleAiFollowHost()
+    {
+        Coop.CoopCoordinator.ToggleAiFollowHost();
+        _forceRefresh = true;
+        _lastPollMs = 0;
+        RefreshButtonLabels();
+    }
+
+    void OnCycleAiPace()
+    {
+        Coop.CoopCoordinator.CycleAiPace();
+        _forceRefresh = true;
+        _lastPollMs = 0;
+        RefreshButtonLabels();
+    }
+
     void OnToggleExpand()
     {
         _expanded = !_expanded;
@@ -480,7 +514,30 @@ public sealed class AdvisorOverlay
     void RefreshButtonLabels()
     {
         if (_hlBtn != null)
+        {
             _hlBtn.Text = _highlighter.Enabled ? E2Ev3Loc.T("高亮:开", "HL:On") : E2Ev3Loc.T("高亮:关", "HL:Off");
+            ApplyModePillStyle(_hlBtn, _highlighter.Enabled,
+                new Color(0.14f, 0.28f, 0.40f, 0.95f),
+                new Color(0.42f, 0.84f, 1.0f, 0.92f),
+                new Color(0.82f, 0.96f, 1.0f));
+        }
+        if (_aiVoteBtn != null && GodotObject.IsInstanceValid(_aiVoteBtn))
+        {
+            bool follow = Coop.CoopCoordinator.Config.AiFollowHost;
+            _aiVoteBtn.Text = Coop.CoopCoordinator.GetAiVoteBadgeText();
+            ApplyModePillStyle(_aiVoteBtn, true,
+                follow ? new Color(0.12f, 0.30f, 0.44f, 0.95f) : new Color(0.36f, 0.25f, 0.08f, 0.95f),
+                follow ? new Color(0.38f, 0.82f, 1.0f, 0.95f) : new Color(1.0f, 0.78f, 0.28f, 0.95f),
+                follow ? new Color(0.75f, 0.96f, 1.0f) : new Color(1.0f, 0.92f, 0.56f));
+        }
+        if (_aiPaceBtn != null && GodotObject.IsInstanceValid(_aiPaceBtn))
+        {
+            _aiPaceBtn.Text = Coop.CoopCoordinator.GetAiPaceBadgeText();
+            ApplyModePillStyle(_aiPaceBtn, false,
+                new Color(0.16f, 0.22f, 0.34f, 0.90f),
+                new Color(0.35f, 0.62f, 0.88f, 0.55f),
+                new Color(0.88f, 0.94f, 1.0f));
+        }
         if (_mctsBtn != null)
             _mctsBtn.Text = _mctsSims switch
             {
@@ -929,11 +986,13 @@ public sealed class AdvisorOverlay
 
             _highlighter.UpdateFrame();
             EnsureDefaultRightPosition();
+            bool isAiMate2p = Coop.VirtualAiPeer.IsBotInActiveRun;
             if (_autoBar != null && GodotObject.IsInstanceValid(_autoBar)) _autoBar.Visible = false;
+            if (_aiMateBar != null && GodotObject.IsInstanceValid(_aiMateBar)) _aiMateBar.Visible = isAiMate2p;
             if (_autoStatusLbl != null && GodotObject.IsInstanceValid(_autoStatusLbl)) _autoStatusLbl.Visible = false;
             if (_hlBtn != null && GodotObject.IsInstanceValid(_hlBtn)) _hlBtn.Visible = true;
             if (_mctsBtn != null && GodotObject.IsInstanceValid(_mctsBtn)) _mctsBtn.Visible = false;
-            if (_coopRoleBtn != null && GodotObject.IsInstanceValid(_coopRoleBtn)) _coopRoleBtn.Visible = true;
+            if (_coopRoleBtn != null && GodotObject.IsInstanceValid(_coopRoleBtn)) _coopRoleBtn.Visible = !isAiMate2p;
             if (_expandBtn != null && GodotObject.IsInstanceValid(_expandBtn)) _expandBtn.Visible = true;
             if (_panel != null && GodotObject.IsInstanceValid(_panel)) _panel.Visible = true;
 
@@ -947,9 +1006,11 @@ public sealed class AdvisorOverlay
 
             if (_titleLbl != null && GodotObject.IsInstanceValid(_titleLbl))
             {
-                _titleLbl.Text = Coop.CoopCoordinator.IsHostRole
-                    ? E2Ev3Loc.T($"双人AI · 房主(P{Coop.CoopCoordinator.LocalSlot})", $"2P AI · Host(P{Coop.CoopCoordinator.LocalSlot})")
-                    : E2Ev3Loc.T($"双人AI · 房客(P{Coop.CoopCoordinator.LocalSlot})", $"2P AI · Guest(P{Coop.CoopCoordinator.LocalSlot})");
+                _titleLbl.Text = isAiMate2p
+                    ? E2Ev3Loc.T("AI 联机 · 本地 2P", "AI Co-op · Local 2P")
+                    : Coop.CoopCoordinator.IsHostRole
+                        ? E2Ev3Loc.T($"双人AI · 房主(P{Coop.CoopCoordinator.LocalSlot})", $"2P AI · Host(P{Coop.CoopCoordinator.LocalSlot})")
+                        : E2Ev3Loc.T($"双人AI · 房客(P{Coop.CoopCoordinator.LocalSlot})", $"2P AI · Guest(P{Coop.CoopCoordinator.LocalSlot})");
             }
 
             string coopSummary = Coop.CoopCoordinator.GetStatusSummary();
@@ -1144,6 +1205,7 @@ public sealed class AdvisorOverlay
         try
         {
             // Restore 1P header buttons if returning from a 2P run
+            if (_aiMateBar != null && GodotObject.IsInstanceValid(_aiMateBar)) _aiMateBar.Visible = false;
             if (_hlBtn != null && GodotObject.IsInstanceValid(_hlBtn)) _hlBtn.Visible = true;
             if (_mctsBtn != null && GodotObject.IsInstanceValid(_mctsBtn)) _mctsBtn.Visible = true;
             if (_coopRoleBtn != null && GodotObject.IsInstanceValid(_coopRoleBtn)) _coopRoleBtn.Visible = false;

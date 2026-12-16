@@ -54,6 +54,8 @@ public static class ModEntry
             _harmony = new Harmony("com.sts2rl.combat_ai_v31");
             E2Ev3ScreenHooks.Install(_harmony);
             Coop.CoopSts2Transport.InstallHooks(_harmony);
+            Coop.VirtualAiPeer.InstallHooks(_harmony);
+            Coop.AiTeammateChoiceResponder.InstallHooks(_harmony);
             Coop.CoopCoordinator.Initialize(modDir);
 
             var post = typeof(ModEntry).GetMethod(nameof(OnNodeReady), BindingFlags.Static | BindingFlags.NonPublic)!;
