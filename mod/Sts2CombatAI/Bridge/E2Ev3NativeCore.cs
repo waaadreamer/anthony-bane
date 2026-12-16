@@ -208,7 +208,7 @@ public static unsafe partial class E2Ev3ModAdvisor
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    struct LiveCombatChoiceSync
+    internal struct LiveCombatChoiceSync
     {
         public int mode, pending_draw, pending_str, pending_exhaust, pending_rupture_str, pending_enemy_idx, pending_curse_rank, num_candidates;
         public fixed byte candidates[48];
@@ -525,7 +525,7 @@ public static unsafe partial class E2Ev3ModAdvisor
         ["POTION_COURIER"] = 51, ["PUNCH_OFF"] = 52, ["WATERFALL_OF_OBVIOUS_SECRETS"] = 53,
         ["THE_FUTURE_OF_POTIONS"] = 54, ["BATTLEWORN_DUMMY"] = 55, ["CRYSTAL_SPHERE"] = 56,
         ["FAKE_MERCHANT"] = 57, ["THE_LANTERN_KEY"] = 58, ["WAR_HISTORIAN_REPY"] = 59,
-        ["THERMAE_NONUPEIPE"] = 60, ["COLORFUL_PHILOSOPHERS"] = 62,
+        ["THERMAE_NONUPEIPE"] = 60, ["SCROLL_BOXES"] = 61, ["COLORFUL_PHILOSOPHERS"] = 62,
         ["NEOW"] = 100, ["OROBAS"] = 101, ["PAEL"] = 102, ["TEZCATARA"] = 103,
         ["NONUPEIPE"] = 104, ["TANX"] = 105, ["VAKUU"] = 106, ["DARV"] = 107,
     };
@@ -2088,7 +2088,7 @@ public static unsafe partial class E2Ev3ModAdvisor
         {
             if (rel.IsMelted) continue;
             string rn = rel.Id.Entry;
-            if (rn == "BREAD" && cs.RoundNumber > 1) dynMaxE += 1;
+            if (rn == "BREAD") dynMaxE += (cs.RoundNumber == 1 ? -2 : 1);
             else if (rn == "PAELS_FLESH" && cs.RoundNumber >= 3) dynMaxE += 1;
             else if (rn == "PUMPKIN_CANDLE" && !rel.IsUsedUp && rel.Status != MegaCrit.Sts2.Core.Entities.Relics.RelicStatus.Disabled && rel.DisplayAmount > 0) dynMaxE += 1;
         }

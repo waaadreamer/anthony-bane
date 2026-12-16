@@ -203,6 +203,42 @@ public static unsafe class CoopNativeCore
         public short wuppy_max_hp;
         public ushort hand_cef_used_mask;
         public fixed short hand_enchant_extra[10];
+        // v2 Sim-to-Real parity fields (exact 1:1 ABI match with coop_live_snap.hpp)
+        public float card_rare_offset;
+        public float unk_monster_odds;
+        public float unk_treasure_odds;
+        public float unk_shop_odds;
+        public float potion_drop_odds;
+        public ushort debt_gold_lost;
+        public fixed short nightmare_ids[3];
+        public fixed short exhaust_misc[64];
+        public fixed byte exhaust_ench_id[64];
+        public fixed byte exhaust_ench_amt[64];
+        public fixed byte nightmare_upg[3];
+        public byte nightmare_count;
+        public byte sadness_generated_combat;
+        public byte lullaby_paid;
+        public byte girya_lifts;
+        public byte joss_paper_ctr;
+        public byte pollinous_core_ctr;
+        public byte fake_happy_flower_ctr;
+        public byte fake_tea_set_ready;
+        public byte fur_coat_act;
+        public byte golden_compass_act;
+        public byte sword_of_stone_elites;
+        public byte pumpkin_candle_left;
+        public byte bone_tea_left;
+        public byte ember_tea_left;
+        public byte tea_discourtesy_left;
+        public byte paels_wing_sacrifices;
+        public byte glass_eye_left;
+        public byte paels_tooth_count;
+        public byte wongo_ticket_combats_left;
+        public byte toy_box_wax_count;
+        public byte toy_box_wax_melted;
+        public byte toy_box_combats_seen;
+        public byte event_combat_tag;
+        public fixed byte _pad_v2[2];
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -392,6 +428,29 @@ public static unsafe class CoopNativeCore
         int treasureRelicId1,
         byte* outFlat);
 
+    [DllImport(LibPath, CallingConvention = CallingConvention.Cdecl)]
+    static extern int coop_encode_live_combat_choice_flat(
+        LiveCoopCombatSnap* snap,
+        LiveCoopCombatExtra* ext,
+        int actorSlot,
+        E2Ev3ModAdvisor.LiveCombatChoiceSync* ch,
+        byte* outFlat);
+
+    [DllImport(LibPath, CallingConvention = CallingConvention.Cdecl)]
+    static extern int coop_net_eval_live_combat_choice(
+        IntPtr handle,
+        LiveCoopCombatSnap* snap,
+        LiveCoopCombatExtra* ext,
+        int actorSlot,
+        E2Ev3ModAdvisor.LiveCombatChoiceSync* ch,
+        out int outBestAct,
+        out int outNumCands,
+        [Out] int[] outCandActs64,
+        [Out] float[] outCandProbs64,
+        [Out] float[] outCandLogits64,
+        out float outVWin,
+        int useMt);
+
     static readonly object _lock = new();
     static IntPtr _netHandle = IntPtr.Zero;
     static string _loadedPath = "";
@@ -426,6 +485,18 @@ public static unsafe class CoopNativeCore
             DisconnectGpuServerLocked();
             try
             {
+                coop_live_snap_sizes(out int pSz, out int eSz, out int cSz);
+                if (pSz != sizeof(LiveCoopPlayerSnap) || eSz != sizeof(LiveCoopEnemySnap) || cSz != sizeof(LiveCoopCombatSnap))
+                {
+                    Console.Error.WriteLine($"[Sts2CombatAI.Coop] GPU ABI mismatch! C++=({pSz},{eSz},{cSz}) vs C#=({sizeof(LiveCoopPlayerSnap)},{sizeof(LiveCoopEnemySnap)},{sizeof(LiveCoopCombatSnap)})");
+                    return false;
+                }
+                coop_live_ext_sizes(out int pExtSz, out int eExtSz, out int cExtSz, out int crSz, out int mapEvalSz);
+                if (pExtSz != sizeof(LiveCoopPlayerExtra) || eExtSz != sizeof(LiveCoopEnemyExtra) || cExtSz != sizeof(LiveCoopCombatExtra) || crSz != sizeof(LiveCoopCardRewardSnap) || mapEvalSz != sizeof(LiveCoopMapEvalSnap))
+                {
+                    Console.Error.WriteLine($"[Sts2CombatAI.Coop] GPU Ext ABI mismatch! C++=({pExtSz},{eExtSz},{cExtSz},{crSz},{mapEvalSz}) vs C#=({sizeof(LiveCoopPlayerExtra)},{sizeof(LiveCoopEnemyExtra)},{sizeof(LiveCoopCombatExtra)},{sizeof(LiveCoopCardRewardSnap)},{sizeof(LiveCoopMapEvalSnap)})");
+                    return false;
+                }
                 int flatSz = coop_obs_flat_size();
                 if (flatSz <= 0) return false;
                 var cli = new System.Net.Sockets.TcpClient { NoDelay = true };
@@ -845,6 +916,49 @@ public static unsafe class CoopNativeCore
             if (src.DiscardEnchAmts != null && i < src.DiscardEnchAmts.Length) dst.discard_ench_amt[i] = src.DiscardEnchAmts[i];
             if (src.DiscardMisc != null && i < src.DiscardMisc.Length) dst.discard_misc[i] = src.DiscardMisc[i];
         }
+        int nex = src.ExhaustCardIds != null ? Math.Min(64, src.ExhaustCardIds.Length) : 0;
+        for (int i = 0; i < nex; i++)
+        {
+            if (src.ExhaustMisc != null && i < src.ExhaustMisc.Length) dst.exhaust_misc[i] = src.ExhaustMisc[i];
+            if (src.ExhaustEnchIds != null && i < src.ExhaustEnchIds.Length) dst.exhaust_ench_id[i] = src.ExhaustEnchIds[i];
+            if (src.ExhaustEnchAmts != null && i < src.ExhaustEnchAmts.Length) dst.exhaust_ench_amt[i] = src.ExhaustEnchAmts[i];
+        }
+        // v2 Sim-to-Real parity fields
+        dst.card_rare_offset = src.CardRareOffset;
+        dst.unk_monster_odds = src.UnkMonsterOdds;
+        dst.unk_treasure_odds = src.UnkTreasureOdds;
+        dst.unk_shop_odds = src.UnkShopOdds;
+        dst.potion_drop_odds = src.PotionDropOdds;
+        dst.debt_gold_lost = src.DebtGoldLost;
+        int nmc = src.NightmareIds != null ? Math.Min(3, src.NightmareIds.Length) : 0;
+        dst.nightmare_count = (byte)nmc;
+        for (int i = 0; i < nmc; i++)
+        {
+            dst.nightmare_ids[i] = (short)src.NightmareIds![i];
+            dst.nightmare_upg[i] = (byte)((src.NightmareUpgraded != null && i < src.NightmareUpgraded.Length && src.NightmareUpgraded[i]) ? 1 : 0);
+        }
+        dst.sadness_generated_combat = src.SadnessGeneratedCombat;
+        dst.lullaby_paid = (byte)(src.LullabyPaid ? 1 : 0);
+        dst.girya_lifts = src.GiryaLifts;
+        dst.joss_paper_ctr = src.JossPaperCtr;
+        dst.pollinous_core_ctr = src.PollinousCoreCtr;
+        dst.fake_happy_flower_ctr = src.FakeHappyFlowerCtr;
+        dst.fake_tea_set_ready = (byte)(src.FakeTeaSetReady ? 1 : 0);
+        dst.fur_coat_act = src.FurCoatAct;
+        dst.golden_compass_act = src.GoldenCompassAct;
+        dst.sword_of_stone_elites = src.SwordOfStoneElites;
+        dst.pumpkin_candle_left = src.PumpkinCandleLeft;
+        dst.bone_tea_left = src.BoneTeaLeft;
+        dst.ember_tea_left = src.EmberTeaLeft;
+        dst.tea_discourtesy_left = src.TeaDiscourtesyLeft;
+        dst.paels_wing_sacrifices = src.PaelsWingSacrifices;
+        dst.glass_eye_left = src.GlassEyeLeft;
+        dst.paels_tooth_count = src.PaelsToothCount;
+        dst.wongo_ticket_combats_left = src.WongoTicketCombatsLeft;
+        dst.toy_box_wax_count = src.ToyBoxWaxCount;
+        dst.toy_box_wax_melted = src.ToyBoxWaxMelted;
+        dst.toy_box_combats_seen = src.ToyBoxCombatsSeen;
+        dst.event_combat_tag = src.EventCombatTag;
     }
 
     static void FillEnemyExtra(ref LiveCoopEnemyExtra dst, CoopEnemySnap src)
@@ -865,6 +979,122 @@ public static unsafe class CoopNativeCore
             dst.oblivion_by_slot[s] = (src.OblivionBySlot != null && s < src.OblivionBySlot.Length) ? src.OblivionBySlot[s] : (byte)0;
             dst.sic_em_by_slot[s] = (src.SicEmBySlot != null && s < src.SicEmBySlot.Length) ? src.SicEmBySlot[s] : (byte)0;
             dst.sandpit_by_slot[s] = (src.SandpitBySlot != null && s < src.SandpitBySlot.Length) ? src.SandpitBySlot[s] : (byte)0;
+        }
+    }
+
+    static void BuildCombatSnapAndExtra(CoopHostSnapshot snap, out LiveCoopCombatSnap cs, out LiveCoopCombatExtra ext)
+    {
+        cs = default;
+        ext = default;
+        cs.ascension = (byte)Math.Clamp(snap.Ascension, 0, 20);
+        cs.act = (byte)Math.Clamp(snap.Act, 1, 3);
+        cs.floor = (byte)Math.Clamp(snap.Floor, 0, 60);
+        cs.turn = (byte)Math.Clamp(snap.Turn, 1, 255);
+        cs.room_type = (byte)Math.Clamp(snap.RoomType, 0, 2);
+        cs.biome = (byte)Math.Clamp(snap.Biome, 0, 3);
+        if (snap.ActBossIdx != null && snap.ActBossIdx.Length > 0) cs.act_boss_idx[0] = (byte)Math.Clamp(snap.ActBossIdx[0], 0, 255);
+        if (snap.ActBossIdx != null && snap.ActBossIdx.Length > 1) cs.act_boss_idx[1] = (byte)Math.Clamp(snap.ActBossIdx[1], 0, 255);
+
+        ext.total_cards_exhausted_combat = (ushort)Math.Clamp(snap.TotalCardsExhaustedCombat, 0, 65000);
+        ext.slow_cards_played_since_enemy = (ushort)Math.Clamp(snap.SlowCardsPlayedSinceEnemy, 0, 65000);
+        FillMapSnap(ref ext.map, snap.Map);
+
+        if (snap.Players != null)
+        {
+            if (snap.Players.Length > 0) { FillPlayer(ref cs.player0, snap.Players[0]); FillPlayerExtra(ref ext.player0, snap.Players[0], snap.ElitesKilled); }
+            if (snap.Players.Length > 1) { FillPlayer(ref cs.player1, snap.Players[1]); FillPlayerExtra(ref ext.player1, snap.Players[1], snap.ElitesKilled); }
+        }
+
+        int ne = snap.Enemies != null ? Math.Min(6, snap.Enemies.Length) : 0;
+        cs.num_enemies = (byte)ne;
+        if (ne > 0) { FillEnemy(ref cs.enemy0, snap.Enemies![0]); FillEnemyExtra(ref ext.enemy0, snap.Enemies![0]); }
+        if (ne > 1) { FillEnemy(ref cs.enemy1, snap.Enemies![1]); FillEnemyExtra(ref ext.enemy1, snap.Enemies![1]); }
+        if (ne > 2) { FillEnemy(ref cs.enemy2, snap.Enemies![2]); FillEnemyExtra(ref ext.enemy2, snap.Enemies![2]); }
+        if (ne > 3) { FillEnemy(ref cs.enemy3, snap.Enemies![3]); FillEnemyExtra(ref ext.enemy3, snap.Enemies![3]); }
+        if (ne > 4) { FillEnemy(ref cs.enemy4, snap.Enemies![4]); FillEnemyExtra(ref ext.enemy4, snap.Enemies![4]); }
+        if (ne > 5) { FillEnemy(ref cs.enemy5, snap.Enemies![5]); FillEnemyExtra(ref ext.enemy5, snap.Enemies![5]); }
+    }
+
+    internal static bool EvalLiveCombatChoice(
+        CoopHostSnapshot snap,
+        int actorSlot,
+        ref E2Ev3ModAdvisor.LiveCombatChoiceSync ch,
+        out int bestAct,
+        out int numCands,
+        int[] candActs64,
+        float[] candProbs64,
+        float[] candLogits64,
+        out float vWin)
+    {
+        bestAct = -1;
+        numCands = 0;
+        vWin = -1f;
+        if (!IsLoaded || snap == null) return false;
+
+        BuildCombatSnapAndExtra(snap, out var cs, out var ext);
+        int slot = actorSlot & 1;
+        int stride = slot * 512;
+
+        lock (_lock)
+        {
+            if (_gpuStream != null && _gpuReqBuf != null)
+            {
+                int* rawJids = stackalloc int[MaxCoopCands];
+                float* rawLgs = stackalloc float[MaxCoopCands];
+                int rawNc = 0;
+                float vw = 0.5f;
+                bool gpuOk = false;
+                fixed (byte* reqPtr = _gpuReqBuf)
+                fixed (E2Ev3ModAdvisor.LiveCombatChoiceSync* chPtr = &ch)
+                {
+                    if (coop_encode_live_combat_choice_flat(&cs, &ext, slot, chPtr, reqPtr + 4) != 0 &&
+                        EvalFlatOnGpuLocked(out rawNc, rawJids, rawLgs, out vw, out _, out _, out _, out _))
+                    {
+                        gpuOk = true;
+                    }
+                }
+                if (gpuOk && rawNc > 0)
+                {
+                    int n = 0;
+                    float maxLg = -1e30f;
+                    for (int i = 0; i < rawNc && n < 64; i++)
+                    {
+                        int jid = rawJids[i];
+                        if (jid < stride || jid >= stride + 512) continue;
+                        candActs64[n] = jid - stride;
+                        candLogits64[n] = rawLgs[i];
+                        if (rawLgs[i] > maxLg) maxLg = rawLgs[i];
+                        n++;
+                    }
+                    if (n > 0)
+                    {
+                        double sumE = 0.0;
+                        int bAct = candActs64[0];
+                        float bLg = -1e30f;
+                        for (int i = 0; i < n; i++)
+                        {
+                            double e = Math.Exp(candLogits64[i] - maxLg);
+                            candProbs64[i] = (float)e;
+                            sumE += e;
+                            if (candLogits64[i] > bLg) { bLg = candLogits64[i]; bAct = candActs64[i]; }
+                        }
+                        float inv = sumE > 0.0 ? (float)(1.0 / sumE) : 1f / n;
+                        for (int i = 0; i < n; i++) candProbs64[i] *= inv;
+                        bestAct = bAct;
+                        numCands = n;
+                        vWin = vw;
+                        return true;
+                    }
+                }
+            }
+            if (_netHandle == IntPtr.Zero) return false;
+            fixed (E2Ev3ModAdvisor.LiveCombatChoiceSync* chPtr = &ch)
+            {
+                int ok = coop_net_eval_live_combat_choice(
+                    _netHandle, &cs, &ext, slot, chPtr,
+                    out bestAct, out numCands, candActs64, candProbs64, candLogits64, out vWin, useMt: 1);
+                return ok != 0 && numCands > 0;
+            }
         }
     }
 
@@ -908,35 +1138,7 @@ public static unsafe class CoopNativeCore
             };
         }
 
-        LiveCoopCombatSnap cs = default;
-        LiveCoopCombatExtra ext = default;
-        cs.ascension = (byte)Math.Clamp(snap.Ascension, 0, 20);
-        cs.act = (byte)Math.Clamp(snap.Act, 1, 3);
-        cs.floor = (byte)Math.Clamp(snap.Floor, 0, 60);
-        cs.turn = (byte)Math.Clamp(snap.Turn, 1, 255);
-        cs.room_type = (byte)Math.Clamp(snap.RoomType, 0, 2);
-        cs.biome = (byte)Math.Clamp(snap.Biome, 0, 3);
-        if (snap.ActBossIdx != null && snap.ActBossIdx.Length > 0) cs.act_boss_idx[0] = (byte)Math.Clamp(snap.ActBossIdx[0], 0, 255);
-        if (snap.ActBossIdx != null && snap.ActBossIdx.Length > 1) cs.act_boss_idx[1] = (byte)Math.Clamp(snap.ActBossIdx[1], 0, 255);
-
-        ext.total_cards_exhausted_combat = (ushort)Math.Clamp(snap.TotalCardsExhaustedCombat, 0, 65000);
-        ext.slow_cards_played_since_enemy = (ushort)Math.Clamp(snap.SlowCardsPlayedSinceEnemy, 0, 65000);
-        FillMapSnap(ref ext.map, snap.Map);
-
-        if (snap.Players != null)
-        {
-            if (snap.Players.Length > 0) { FillPlayer(ref cs.player0, snap.Players[0]); FillPlayerExtra(ref ext.player0, snap.Players[0], snap.ElitesKilled); }
-            if (snap.Players.Length > 1) { FillPlayer(ref cs.player1, snap.Players[1]); FillPlayerExtra(ref ext.player1, snap.Players[1], snap.ElitesKilled); }
-        }
-
-        int ne = snap.Enemies != null ? Math.Min(6, snap.Enemies.Length) : 0;
-        cs.num_enemies = (byte)ne;
-        if (ne > 0) { FillEnemy(ref cs.enemy0, snap.Enemies![0]); FillEnemyExtra(ref ext.enemy0, snap.Enemies![0]); }
-        if (ne > 1) { FillEnemy(ref cs.enemy1, snap.Enemies![1]); FillEnemyExtra(ref ext.enemy1, snap.Enemies![1]); }
-        if (ne > 2) { FillEnemy(ref cs.enemy2, snap.Enemies![2]); FillEnemyExtra(ref ext.enemy2, snap.Enemies![2]); }
-        if (ne > 3) { FillEnemy(ref cs.enemy3, snap.Enemies![3]); FillEnemyExtra(ref ext.enemy3, snap.Enemies![3]); }
-        if (ne > 4) { FillEnemy(ref cs.enemy4, snap.Enemies![4]); FillEnemyExtra(ref ext.enemy4, snap.Enemies![4]); }
-        if (ne > 5) { FillEnemy(ref cs.enemy5, snap.Enemies![5]); FillEnemyExtra(ref ext.enemy5, snap.Enemies![5]); }
+        BuildCombatSnapAndExtra(snap, out var cs, out var ext);
 
         int* cJointIds = stackalloc int[MaxCoopCands];
         float* cLogits = stackalloc float[MaxCoopCands];

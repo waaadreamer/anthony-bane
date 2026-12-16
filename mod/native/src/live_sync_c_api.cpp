@@ -4031,8 +4031,12 @@ STS2_API int32_t coop_net_eval_live_run_pair(
         const int other = slot ^ 1;
         cr.p[other].phase = PHASE_EVENT;
         cr.p[other].cur_event_id = cr.p[slot].cur_event_id;
-        cr.p[other].num_event_opts = cr.p[slot].num_event_opts;
-        std::memcpy(cr.p[other].event_opts, cr.p[slot].event_opts, sizeof(cr.p[slot].event_opts));
+        // Preserve per-player event_opts when caller synced both P0 & P1 independently (exact 0.5*(p0+p1) averaging!);
+        // only fall back to memcpy if other player had no options synced.
+        if (cr.p[other].num_event_opts == 0) {
+            cr.p[other].num_event_opts = cr.p[slot].num_event_opts;
+            std::memcpy(cr.p[other].event_opts, cr.p[slot].event_opts, sizeof(cr.p[slot].event_opts));
+        }
     }
 
     if (cr.coop_phase == PHASE_TREASURE) {
@@ -4214,8 +4218,12 @@ STS2_API int32_t coop_encode_live_run_pair_flat(
         const int other = slot ^ 1;
         cr.p[other].phase = PHASE_EVENT;
         cr.p[other].cur_event_id = cr.p[slot].cur_event_id;
-        cr.p[other].num_event_opts = cr.p[slot].num_event_opts;
-        std::memcpy(cr.p[other].event_opts, cr.p[slot].event_opts, sizeof(cr.p[slot].event_opts));
+        // Preserve per-player event_opts when caller synced both P0 & P1 independently (exact 0.5*(p0+p1) averaging!);
+        // only fall back to memcpy if other player had no options synced.
+        if (cr.p[other].num_event_opts == 0) {
+            cr.p[other].num_event_opts = cr.p[slot].num_event_opts;
+            std::memcpy(cr.p[other].event_opts, cr.p[slot].event_opts, sizeof(cr.p[slot].event_opts));
+        }
     }
     if (cr.coop_phase == PHASE_TREASURE) {
         cr.treasure_relics[0] = (treasure_relic_id_0 > 0 && treasure_relic_id_0 <= static_cast<int32_t>(NUM_RELICS))
@@ -4227,6 +4235,111 @@ STS2_API int32_t coop_encode_live_run_pair_flat(
     }
     encode_coop_state_to_flat(cr, out);
     return 1;
+}
+
+// Helper: populate cr.p[0].combat.choice & choice_actor_slot for 2P in-combat modals (Hand/Pile/Discover/Tutor!)
+static inline void apply_live_combat_choice_to_coop(
+    CoopRunState& cr, int32_t actor_slot, const LiveCombatChoiceSync& ch) noexcept
+{
+    CombatState& cs = cr.p[0].combat;
+    cs.choice_actor_slot = static_cast<uint8_t>(actor_slot & 1);
+    auto& dst = cs.choice;
+    dst = ChoiceState{};
+    dst.mode = static_cast<uint8_t>(std::clamp<int32_t>(ch.mode, 0, NUM_CHOICE_MODES - 1));
+    dst.pending_draw = static_cast<uint8_t>(std::clamp<int32_t>(ch.pending_draw, 0, 255));
+    dst.pending_str = static_cast<uint8_t>(std::clamp<int32_t>(ch.pending_str, 0, 255));
+    dst.pending_exhaust = static_cast<uint8_t>(ch.pending_exhaust & 0xFF);
+    dst.pending_rupture_str = static_cast<int16_t>(ch.pending_rupture_str);
+    dst.pending_enemy_idx = static_cast<int8_t>(std::clamp<int32_t>(ch.pending_enemy_idx, -1, MAX_ENEMIES - 1));
+    dst.pending_curse_rank = static_cast<uint8_t>(std::clamp<int32_t>(ch.pending_curse_rank, 0, 10));
+    const int nc = std::clamp<int32_t>(ch.num_candidates, 0, std::min<int32_t>(48, MAX_CHOICE_CANDS));
+    dst.num_candidates = static_cast<uint8_t>(nc);
+    for (int i = 0; i < nc; ++i) dst.candidates[i] = ch.candidates[i];
+    for (int i = 0; i < 3; ++i) {
+        int32_t cid = ch.discover_ids[i];
+        dst.discover_ids[i] = (cid > 0 && cid <= NUM_CARDS) ? static_cast<CardId>(cid) : CardId::NONE;
+    }
+}
+
+STS2_API int32_t coop_encode_live_combat_choice_flat(
+    const LiveCoopCombatSnap* snap,
+    const LiveCoopCombatExtra* ext,
+    int32_t actor_slot,
+    const LiveCombatChoiceSync* ch,
+    CoopObsFlat* out)
+{
+    if (!snap || !ch || !out) return 0;
+    CoopRunState cr{};
+    build_coop_run_state_from_live_snap(*snap, cr);
+    if (ext) apply_live_coop_combat_extra(*snap, *ext, cr);
+    apply_live_combat_choice_to_coop(cr, actor_slot, *ch);
+    encode_coop_state_to_flat(cr, out);
+    return 1;
+}
+
+STS2_API int32_t coop_net_eval_live_combat_choice(
+    CoopNativeNetHandle* h,
+    const LiveCoopCombatSnap* snap,
+    const LiveCoopCombatExtra* ext,
+    int32_t actor_slot,
+    const LiveCombatChoiceSync* ch,
+    int32_t* out_best_act,
+    int32_t* out_num_cands,
+    int32_t* out_cand_acts,
+    float* out_cand_probs,
+    float* out_cand_logits,
+    float* out_v_win,
+    int32_t use_mt)
+{
+    if (!h || !h->net.loaded || !snap || !ch || !out_num_cands || !out_cand_acts || !out_cand_probs || !out_cand_logits)
+        return 0;
+    std::lock_guard<std::mutex> lk(h->eval_mtx);
+
+    const int slot = actor_slot & 1;
+    CoopRunState cr{};
+    build_coop_run_state_from_live_snap(*snap, cr);
+    if (ext) apply_live_coop_combat_extra(*snap, *ext, cr);
+    apply_live_combat_choice_to_coop(cr, slot, *ch);
+
+    int32_t raw_nc = 0;
+    int32_t raw_jids[COOP_MAX_CANDS];
+    float   raw_logits[COOP_MAX_CANDS];
+    float   vw = 0.5f, vm = 0.0f, vc = 0.0f;
+    if (!coop_eval_state_cached_locked(
+            h, cr, &raw_nc, raw_jids, raw_logits, &vw, &vm, &vc, nullptr, nullptr, use_mt)) {
+        return 0;
+    }
+
+    const int32_t stride = slot * COOP_ACT_PLAYER_STRIDE;
+    int32_t n = 0;
+    float max_lg = -1e30f;
+    for (int32_t i = 0; i < raw_nc && n < 64; ++i) {
+        const int32_t jid = raw_jids[i];
+        if (jid < stride || jid >= stride + COOP_ACT_PLAYER_STRIDE) continue;
+        out_cand_acts[n] = jid - stride;
+        out_cand_logits[n] = raw_logits[i];
+        if (raw_logits[i] > max_lg) max_lg = raw_logits[i];
+        n++;
+    }
+    double sum_e = 0.0;
+    int32_t best_act = (n > 0) ? out_cand_acts[0] : -1;
+    float best_lg = -1e30f;
+    for (int32_t i = 0; i < n; ++i) {
+        double e = std::exp(static_cast<double>(out_cand_logits[i] - max_lg));
+        out_cand_probs[i] = static_cast<float>(e);
+        sum_e += e;
+        if (out_cand_logits[i] > best_lg) {
+            best_lg = out_cand_logits[i];
+            best_act = out_cand_acts[i];
+        }
+    }
+    const float inv = (sum_e > 0.0) ? static_cast<float>(1.0 / sum_e) : (n > 0 ? 1.0f / n : 0.0f);
+    for (int32_t i = 0; i < n; ++i) out_cand_probs[i] *= inv;
+
+    *out_num_cands = n;
+    if (out_best_act) *out_best_act = best_act;
+    if (out_v_win) *out_v_win = vw;
+    return n > 0 ? 1 : 0;
 }
 
 } // extern "C"

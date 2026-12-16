@@ -621,50 +621,64 @@ public static unsafe partial class E2Ev3ModAdvisor
                 new List<RankedOption> { new(confirmLbl, 100f, 1.0f, EnvActId: 310, IsSkipOrDone: true) });
         }
 
-        LiveSyncState cb = default;
-        LiveSyncStateExt ext = default;
-        FillCombat(s, me, cs, ref cb, ref ext, _handList, _enemyList);
+        bool use2pChoice = s.Players.Count == 2 && Coop.CoopNativeCore.IsLoaded;
         var selSet = new HashSet<CardModel>(alreadySelected, ReferenceEqualityComparer.Instance);
         string srcPre = (ctx?.Source?.Id.Entry ?? "").ToUpperInvariant();
         string pkPre = (ctx?.PromptKey ?? prefs.Prompt?.LocEntryKey ?? "").ToUpperInvariant();
         bool isSculptingMulti = srcPre.Contains("SCULPTING_STRIKE") || pkPre.Contains("SCULPTING_STRIKE");
-        // Multi-select in-combat hand choices:
-        // - For SculptingStrike+ (v0.115.0), already-selected cards STAY in hand with CF_ETHEREAL (bit 1 = 2)!
-        // - For Discard/Exhaust multi-select (GamblingChip/GamblersBrew/Ashwater/Purity), remove already-selected cards!
-        if (selSet.Count > 0 && _handList.Any(c => selSet.Contains(c)))
+
+        if (use2pChoice)
         {
-            if (isSculptingMulti)
+            _handList.Clear();
+            var hCards2p = me.PlayerCombatState?.Hand?.Cards;
+            if (hCards2p != null)
             {
-                for (int h0 = 0; h0 < _handList.Count && h0 < 10; h0++)
-                {
-                    if (selSet.Contains(_handList[h0])) cb.hand_flags[h0] |= 2; // CF_ETHEREAL
-                }
-            }
-            else
-            {
-                var newHandList = new List<CardModel>(_handList.Count);
-                int w = 0;
-                for (int h0 = 0; h0 < _handList.Count && h0 < 10; h0++)
-                {
-                    if (selSet.Contains(_handList[h0])) continue;
-                    newHandList.Add(_handList[h0]);
-                    cb.hand_ids[w] = cb.hand_ids[h0];
-                    cb.hand_flags[w] = cb.hand_flags[h0];
-                    cb.hand_cost_override[w] = cb.hand_cost_override[h0];
-                    ext.hand_cost_delta[w] = ext.hand_cost_delta[h0];
-                    cb.hand_misc[w] = cb.hand_misc[h0];
-                    cb.hand_afflictions[w] = cb.hand_afflictions[h0];
-                    cb.hand_enchant[w] = cb.hand_enchant[h0];
-                    w++;
-                }
-                _handList.Clear();
-                _handList.AddRange(newHandList);
-                cb.hand_count = (byte)w;
+                for (int i = 0; i < hCards2p.Count && i < 10; i++) _handList.Add(hCards2p[i]);
             }
         }
-        LiveRunSyncState r = default;
-        FillRunBase(s, me, ref r, 0); // PHASE_COMBAT = 0
-        SyncLiveRun(_rsPtr, s, me, ref r, (IntPtr)(&cb), (IntPtr)(&ext), handCardsOverride: _handList);
+        else
+        {
+            LiveSyncState cb = default;
+            LiveSyncStateExt ext = default;
+            FillCombat(s, me, cs, ref cb, ref ext, _handList, _enemyList);
+            // Multi-select in-combat hand choices:
+            // - For SculptingStrike+ (v0.115.0), already-selected cards STAY in hand with CF_ETHEREAL (bit 1 = 2)!
+            // - For Discard/Exhaust multi-select (GamblingChip/GamblersBrew/Ashwater/Purity), remove already-selected cards!
+            if (selSet.Count > 0 && _handList.Any(c => selSet.Contains(c)))
+            {
+                if (isSculptingMulti)
+                {
+                    for (int h0 = 0; h0 < _handList.Count && h0 < 10; h0++)
+                    {
+                        if (selSet.Contains(_handList[h0])) cb.hand_flags[h0] |= 2; // CF_ETHEREAL
+                    }
+                }
+                else
+                {
+                    var newHandList = new List<CardModel>(_handList.Count);
+                    int w = 0;
+                    for (int h0 = 0; h0 < _handList.Count && h0 < 10; h0++)
+                    {
+                        if (selSet.Contains(_handList[h0])) continue;
+                        newHandList.Add(_handList[h0]);
+                        cb.hand_ids[w] = cb.hand_ids[h0];
+                        cb.hand_flags[w] = cb.hand_flags[h0];
+                        cb.hand_cost_override[w] = cb.hand_cost_override[h0];
+                        ext.hand_cost_delta[w] = ext.hand_cost_delta[h0];
+                        cb.hand_misc[w] = cb.hand_misc[h0];
+                        cb.hand_afflictions[w] = cb.hand_afflictions[h0];
+                        cb.hand_enchant[w] = cb.hand_enchant[h0];
+                        w++;
+                    }
+                    _handList.Clear();
+                    _handList.AddRange(newHandList);
+                    cb.hand_count = (byte)w;
+                }
+            }
+            LiveRunSyncState r = default;
+            FillRunBase(s, me, ref r, 0); // PHASE_COMBAT = 0
+            SyncLiveRun(_rsPtr, s, me, ref r, (IntPtr)(&cb), (IntPtr)(&ext), handCardsOverride: _handList);
+        }
 
         string src = (ctx?.Source?.Id.Entry ?? "").ToUpperInvariant();
         string pk = (ctx?.PromptKey ?? prefs.Prompt?.LocEntryKey ?? "").ToUpperInvariant();
@@ -807,24 +821,37 @@ public static unsafe partial class E2Ev3ModAdvisor
         if (canFinish && (mode == 5 || mode == 6 || mode == 28 || prefs.MaxSelect > 1 || prefs.MinSelect == 0))
             chs.candidates[nCand++] = 0xFF;
         chs.num_candidates = nCand;
-        EnsureRunStatePtr();
-        if (!SelectActiveNet(me, out _) || _net == IntPtr.Zero || _rsPtr == IntPtr.Zero)
-            return new AdviceResult(E2Ev3Loc.HandChoiceModeTag(mode), -1f, "", new List<RankedOption>());
-        e2e_v2_sync_live_choice(_rsPtr, ref chs);
-        e2e_v2_eval_run_state(_rsPtr, _net, out _, out _, out int nc, _candActs, _candSem, _candProbs, _candLogits, out float vWin, out _, out _);
-
-        int nEval = Math.Min(nc, 64);
-        byte[] keepGuard = new byte[Math.Max(1, nEval)];
+        int nc = 0;
+        float vWin = -1f;
         int guardPruned = 0;
-        if (nEval > 1)
+        byte[] keepGuard;
+        if (use2pChoice)
         {
-            try { guardPruned = e2e_v2_apply_choice_guard(_rsPtr, nEval, _candActs, keepGuard); }
-            catch { for (int i = 0; i < nEval; i++) keepGuard[i] = 1; }
+            if (!EvalCombatChoice2p(s, me, ref chs, out nc, out vWin, isSculptingMulti ? selSet : null))
+                return new AdviceResult(E2Ev3Loc.HandChoiceModeTag(mode), -1f, "", new List<RankedOption>());
+            keepGuard = new byte[Math.Max(1, Math.Min(nc, 64))];
+            for (int i = 0; i < keepGuard.Length; i++) keepGuard[i] = 1;
         }
-        else if (nEval == 1)
+        else
         {
-            keepGuard[0] = 1;
+            EnsureRunStatePtr();
+            if (!SelectActiveNet(me, out _) || _net == IntPtr.Zero || _rsPtr == IntPtr.Zero)
+                return new AdviceResult(E2Ev3Loc.HandChoiceModeTag(mode), -1f, "", new List<RankedOption>());
+            e2e_v2_sync_live_choice(_rsPtr, ref chs);
+            e2e_v2_eval_run_state(_rsPtr, _net, out _, out _, out nc, _candActs, _candSem, _candProbs, _candLogits, out vWin, out _, out _);
+            int nEvalG = Math.Min(nc, 64);
+            keepGuard = new byte[Math.Max(1, nEvalG)];
+            if (nEvalG > 1)
+            {
+                try { guardPruned = e2e_v2_apply_choice_guard(_rsPtr, nEvalG, _candActs, keepGuard); }
+                catch { for (int i = 0; i < nEvalG; i++) keepGuard[i] = 1; }
+            }
+            else if (nEvalG == 1)
+            {
+                keepGuard[0] = 1;
+            }
         }
+        int nEval = Math.Min(nc, 64);
 
         var ranked = new List<RankedOption>();
         for (int k = 0; k < nEval; k++)
@@ -856,14 +883,29 @@ public static unsafe partial class E2Ev3ModAdvisor
         IReadOnlyList<CardModel> cards, CardPile? pile,
         IEnumerable<CardModel> alreadySelected, CardSelectorPrefs prefs, ActiveSelectContext? ctx)
     {
-        SyncCombatIntoRun(s, me, cs);
+        bool use2pChoice = s.Players.Count == 2 && Coop.CoopNativeCore.IsLoaded;
+        if (!use2pChoice) SyncCombatIntoRun(s, me, cs);
         string src = (ctx?.Source?.Id.Entry ?? "").ToUpperInvariant();
         string pk = (ctx?.PromptKey ?? prefs.Prompt?.LocEntryKey ?? "").ToUpperInvariant();
         var pcs = me.PlayerCombatState!;
         var selSet = new HashSet<CardModel>(alreadySelected, ReferenceEqualityComparer.Instance);
         var avail = cards.Where(c => !selSet.Contains(c)).ToList();
 
-        bool isDraw = pile?.Type == PileType.Draw || src.Contains("DROPLET") || src.Contains("SECRET") ||
+        int tutorInFlight = 0;
+        if (s.Players.Count == 2)
+        {
+            foreach (var h in CombatManager.Instance.History.Entries)
+            {
+                if (h is MegaCrit.Sts2.Core.Combat.History.Entries.CardPlayStartedEntry cpsT &&
+                    cpsT.CardPlay.Card.Owner != me && cpsT.CardPlay.Card.Id.Entry == "TUTOR")
+                    tutorInFlight++;
+                else if (h is MegaCrit.Sts2.Core.Combat.History.Entries.CardPlayFinishedEntry cpfT &&
+                         cpfT.CardPlay.Card.Owner != me && cpfT.CardPlay.Card.Id.Entry == "TUTOR" && tutorInFlight > 0)
+                    tutorInFlight--;
+            }
+        }
+        bool isTutor = src.Contains("TUTOR") || pk.Contains("TUTOR") || (tutorInFlight > 0 && (pile == null || pile.Type == PileType.Draw));
+        bool isDraw = isTutor || pile?.Type == PileType.Draw || src.Contains("DROPLET") || src.Contains("SECRET") ||
                       src.Contains("SEEKER") || src.Contains("STRATAGEM") || src.Contains("KI_CHANT") ||
                       src.Contains("LOCKED_IN") || src.Contains("CLEANSE") || src.Contains("SEANCE") ||
                       src.Contains("CHARGE") || src.Contains("FOREGONE_CONCLUSION") ||
@@ -871,10 +913,14 @@ public static unsafe partial class E2Ev3ModAdvisor
         bool isLiquidMem = src.Contains("LIQUID_MEMORIES");
         // Exact C++ enum ChoiceMode (state.hpp):
         // 3=HEADBUTT_DISCARD, 7=LIQUID_MEMORIES, 9=DROPLET_PRECOG, 16=KICHANT, 17=LOCKED_IN,
-        // 19=GRAVEBLAST, 20=DREDGE, 21=CLEANSE, 22=SEANCE, 27=CHARGE, 32=FOREGONE_CONCLUSION
+        // 19=GRAVEBLAST, 20=DREDGE, 21=CLEANSE, 22=SEANCE, 27=CHARGE, 32=FOREGONE_CONCLUSION, 34=HOLOGRAM, 35=TUTOR
         int mode;
         int chargeUpg = 0;
-        if (isDraw)
+        if (isTutor)
+        {
+            mode = 35; // CHOICE_TUTOR (2P: ally selects 1 card from their draw pile -> hand)
+        }
+        else if (isDraw)
         {
             int chargeInFlight = 0, seanceInFlight = 0;
             foreach (var h in CombatManager.Instance.History.Entries)
@@ -946,11 +992,21 @@ public static unsafe partial class E2Ev3ModAdvisor
             }
         }
         chs.num_candidates = nCand;
-        EnsureRunStatePtr();
-        if (!SelectActiveNet(me, out _) || _net == IntPtr.Zero || _rsPtr == IntPtr.Zero)
-            return new AdviceResult(E2Ev3Loc.PileChoiceModeTag(mode), -1f, "", new List<RankedOption>());
-        e2e_v2_sync_live_choice(_rsPtr, ref chs);
-        e2e_v2_eval_run_state(_rsPtr, _net, out _, out _, out int nc, _candActs, _candSem, _candProbs, _candLogits, out float vWin, out _, out _);
+        int nc = 0;
+        float vWin = -1f;
+        if (use2pChoice)
+        {
+            if (!EvalCombatChoice2p(s, me, ref chs, out nc, out vWin))
+                return new AdviceResult(E2Ev3Loc.PileChoiceModeTag(mode), -1f, "", new List<RankedOption>());
+        }
+        else
+        {
+            EnsureRunStatePtr();
+            if (!SelectActiveNet(me, out _) || _net == IntPtr.Zero || _rsPtr == IntPtr.Zero)
+                return new AdviceResult(E2Ev3Loc.PileChoiceModeTag(mode), -1f, "", new List<RankedOption>());
+            e2e_v2_sync_live_choice(_rsPtr, ref chs);
+            e2e_v2_eval_run_state(_rsPtr, _net, out _, out _, out nc, _candActs, _candSem, _candProbs, _candLogits, out vWin, out _, out _);
+        }
 
         var ranked = new List<RankedOption>();
         for (int k = 0; k < Math.Min(nc, 64); k++)
@@ -975,10 +1031,14 @@ public static unsafe partial class E2Ev3ModAdvisor
         IReadOnlyList<CardModel> cards, IEnumerable<CardModel> alreadySelected,
         bool canSkip, ActiveSelectContext? ctx)
     {
-        EnsureRunStatePtr();
-        if (!SelectActiveNet(me, out _) || _net == IntPtr.Zero || _rsPtr == IntPtr.Zero)
-            return new AdviceResult(E2Ev3Loc.T("发现选牌", "Discover"), -1f, "", new List<RankedOption>());
-        SyncCombatIntoRun(s, me, cs);
+        bool use2pChoice = s.Players.Count == 2 && Coop.CoopNativeCore.IsLoaded;
+        if (!use2pChoice)
+        {
+            EnsureRunStatePtr();
+            if (!SelectActiveNet(me, out _) || _net == IntPtr.Zero || _rsPtr == IntPtr.Zero)
+                return new AdviceResult(E2Ev3Loc.T("发现选牌", "Discover"), -1f, "", new List<RankedOption>());
+            SyncCombatIntoRun(s, me, cs);
+        }
         string src = (ctx?.Source?.Id.Entry ?? "").ToUpperInvariant();
         string pk = (ctx?.PromptKey ?? "").ToUpperInvariant();
         var selSet = new HashSet<CardModel>(alreadySelected, ReferenceEqualityComparer.Instance);
@@ -1007,8 +1067,18 @@ public static unsafe partial class E2Ev3ModAdvisor
             chsK.num_candidates = 2;
             chsK.candidates[0] = 0;
             chsK.candidates[1] = 1;
-            e2e_v2_sync_live_choice(_rsPtr, ref chsK);
-            e2e_v2_eval_run_state(_rsPtr, _net, out _, out _, out int ncK, _candActs, _candSem, _candProbs, _candLogits, out float vWinK, out _, out _);
+            int ncK;
+            float vWinK;
+            if (use2pChoice)
+            {
+                if (!EvalCombatChoice2p(s, me, ref chsK, out ncK, out vWinK))
+                    return new AdviceResult(E2Ev3Loc.T("知识恶魔诅咒", "Knowledge Curse"), -1f, "", new List<RankedOption>());
+            }
+            else
+            {
+                e2e_v2_sync_live_choice(_rsPtr, ref chsK);
+                e2e_v2_eval_run_state(_rsPtr, _net, out _, out _, out ncK, _candActs, _candSem, _candProbs, _candLogits, out vWinK, out _, out _);
+            }
             var rankedK = new List<RankedOption>();
             var disintCard = avail.FirstOrDefault(c => c.Id.Entry == "DISINTEGRATION");
             var otherCard = avail.FirstOrDefault(c => c.Id.Entry != "DISINTEGRATION");
@@ -1063,8 +1133,16 @@ public static unsafe partial class E2Ev3ModAdvisor
             if (canSkip && nCandD < 48)
                 chs.candidates[nCandD++] = 0xFF;
             chs.num_candidates = nCandD;
-            e2e_v2_sync_live_choice(_rsPtr, ref chs);
-            e2e_v2_eval_run_state(_rsPtr, _net, out _, out _, out int nc, _candActs, _candSem, _candProbs, _candLogits, out vWinOut, out _, out _);
+            int nc;
+            if (use2pChoice)
+            {
+                if (!EvalCombatChoice2p(s, me, ref chs, out nc, out vWinOut)) nc = 0;
+            }
+            else
+            {
+                e2e_v2_sync_live_choice(_rsPtr, ref chs);
+                e2e_v2_eval_run_state(_rsPtr, _net, out _, out _, out nc, _candActs, _candSem, _candProbs, _candLogits, out vWinOut, out _, out _);
+            }
             for (int k = 0; k < Math.Min(nc, 64); k++)
             {
                 int act = _candActs[k];
@@ -1101,8 +1179,17 @@ public static unsafe partial class E2Ev3ModAdvisor
                         chs.candidates[1 + j] = (byte)(1 + j);
                     }
                     chs.num_candidates = 1 + cnt;
-                    e2e_v2_sync_live_choice(_rsPtr, ref chs);
-                    e2e_v2_eval_run_state(_rsPtr, _net, out _, out _, out int nc, _candActs, _candSem, _candProbs, _candLogits, out float vwB, out _, out _);
+                    int nc;
+                    float vwB;
+                    if (use2pChoice)
+                    {
+                        if (!EvalCombatChoice2p(s, me, ref chs, out nc, out vwB)) continue;
+                    }
+                    else
+                    {
+                        e2e_v2_sync_live_choice(_rsPtr, ref chs);
+                        e2e_v2_eval_run_state(_rsPtr, _net, out _, out _, out nc, _candActs, _candSem, _candProbs, _candLogits, out vwB, out _, out _);
+                    }
                     vWinOut = vwB;
                     float anchorL = 0f;
                     for (int k = 0; k < Math.Min(nc, 64); k++) if (_candActs[k] == 300) anchorL = _candLogits[k];
@@ -1144,40 +1231,8 @@ public static unsafe partial class E2Ev3ModAdvisor
         var ranked = new List<RankedOption>();
         float vWinOut = -1f;
 
-        // In 2P Co-op runs with STSN-2P loaded, score ALL card rewards natively with STSN-2P INT8
-        // (knows all 43 MultiplayerOnly cards + teammate character/deck/relics + 2P scaling!).
-        if (s.Players.Count == 2 && Coop.CoopNativeCore.IsLoaded && avail.Count > 0)
-        {
-            int actorSlot = (s.Players[1].NetId == me.NetId) ? 1 : 0;
-            var inputs = new Coop.CoopNativeCore.CardRewardOfferInput[avail.Count];
-            for (int j = 0; j < avail.Count; j++)
-            {
-                var cm = avail[j];
-                inputs[j] = new Coop.CoopNativeCore.CardRewardOfferInput(
-                    CardIdOf(cm), cm.IsUpgraded, EnchantIdOf(cm), EnchantAmtOf(cm), CardRarityByte(cm));
-            }
-            if (Coop.CoopNativeCore.EvalLiveCardReward(s, actorSlot, inputs, canSkip, canReroll, remainingPicks, out float vw2p, out var scored2p) &&
-                scored2p.Count > 0)
-            {
-                vWinOut = vw2p;
-                foreach (var it in scored2p)
-                {
-                    if (it.IsReroll)
-                        ranked.Add(new RankedOption(E2Ev3Loc.T("重随选牌", "Reroll Cards"), it.Logit, it.Prob, EnvActId: it.LocalActId, IsReroll: true));
-                    else if (it.IsSkip)
-                        ranked.Add(new RankedOption(skipLabelOverride ?? E2Ev3Loc.T("跳过", "Skip"), it.Logit, it.Prob, EnvActId: it.LocalActId, IsSkipOrDone: true));
-                    else if (it.OfferIdx >= 0 && it.OfferIdx < avail.Count)
-                        ranked.Add(new RankedOption(CardLabel(avail[it.OfferIdx]), it.Logit, it.Prob, Card: avail[it.OfferIdx], EnvActId: it.LocalActId));
-                }
-                if (ranked.Count > 0)
-                {
-                    ranked.Sort((a, b) => b.Score.CompareTo(a.Score));
-                    string top2p = string.Join(" > ", ranked.Take(Math.Max(1, remainingPicks)).Select(o => $"{o.Label}({o.Prob:P0})"));
-                    return new AdviceResult(tag, vWinOut, E2Ev3Loc.T($"推荐(选{remainingPicks}): {top2p} | 胜率={vWinOut:P1}", $"Pick {remainingPicks}: {top2p} | Win={vWinOut:P1}"), ranked);
-                }
-            }
-        }
-
+        // Route BOTH 1P and 2P through full SyncLiveRun + EvalMacroRunState(phase=3) so 2P Card Rewards
+        // receive 100% of LiveRunV31Extra, run odds, current_room_type, deck[].misc, and paels_wing_sacrifices!
         if (avail.Count <= 4)
         {
             LiveRunSyncState r = default;
@@ -1193,9 +1248,7 @@ public static unsafe partial class E2Ev3ModAdvisor
                 r.offer_card_rarity[j] = CardRarityByte(cm);
             }
             SyncLiveRun(_rsPtr, s, me, ref r, IntPtr.Zero, IntPtr.Zero, cardRewardCanReroll: canReroll ? 1 : 0);
-            if (!SelectActiveNet(me, out _) || _net == IntPtr.Zero || _rsPtr == IntPtr.Zero)
-                return new AdviceResult(tag, -1f, "", ranked);
-            e2e_v2_eval_run_state(_rsPtr, _net, out _, out _, out int nc, _candActs, _candSem, _candProbs, _candLogits, out vWinOut, out _, out _);
+            EvalMacroRunState(s, me, 3, out _, out int nc, out vWinOut);
             for (int k = 0; k < Math.Min(nc, 64); k++)
             {
                 int act = _candActs[k];
@@ -1206,6 +1259,7 @@ public static unsafe partial class E2Ev3ModAdvisor
                 else if (act == 123 && canSkip)
                     ranked.Add(new RankedOption(skipLabelOverride ?? E2Ev3Loc.T("跳过", "Skip"), _candLogits[k], _candProbs[k], EnvActId: act, IsSkipOrDone: true));
             }
+            if (!canSkip && ranked.Count > 0) NormalizeSoftmax(ranked);
         }
         else
         {
@@ -1227,9 +1281,8 @@ public static unsafe partial class E2Ev3ModAdvisor
                     rB.offer_card_rarity[j] = CardRarityByte(cm);
                 }
                 SyncLiveRun(_rsPtr, s, me, ref rB, IntPtr.Zero, IntPtr.Zero, cardRewardCanReroll: canReroll ? 1 : 0);
-                if (!SelectActiveNet(me, out _) || _net == IntPtr.Zero || _rsPtr == IntPtr.Zero)
-                    break;
-                e2e_v2_eval_run_state(_rsPtr, _net, out _, out _, out int ncB, _candActs, _candSem, _candProbs, _candLogits, out float vwB, out _, out _);
+                EvalMacroRunState(s, me, 3, out _, out int ncB, out float vwB);
+                if (ncB <= 0) break;
                 vWinOut = vwB;
                 float skipL = 0f;
                 for (int k = 0; k < Math.Min(ncB, 64); k++) if (_candActs[k] == 123) skipL = _candLogits[k];
@@ -1407,6 +1460,32 @@ public static unsafe partial class E2Ev3ModAdvisor
         return new AdviceResult(E2Ev3Loc.DeckSelectPurposeTag(purpose, r.deck_sel_remaining), vWin, $"{E2Ev3Loc.T("推荐", "Best")}: {topDesc} | {E2Ev3Loc.T("胜率", "Win")}={vWin:P1}", ranked);
     }
 
+    static bool EvalCombatChoice2p(
+        RunState s, Player me, ref LiveCombatChoiceSync chs,
+        out int nc, out float vWin,
+        HashSet<CardModel>? sculptingSelSet = null)
+    {
+        nc = 0;
+        vWin = -1f;
+        if (s.Players.Count != 2 || !Coop.CoopNativeCore.IsLoaded) return false;
+        if (!Coop.CoopStateExtractor.TryExtractSnapshot(0, null, out var coopSnap)) return false;
+        int actorSlot = (s.Players[1].NetId == me.NetId) ? 1 : 0;
+        if (sculptingSelSet != null && sculptingSelSet.Count > 0 &&
+            actorSlot < coopSnap.Players.Length && me.PlayerCombatState?.Hand?.Cards is { } hCards)
+        {
+            var pSnap = coopSnap.Players[actorSlot];
+            int nh = Math.Min(hCards.Count, pSnap.HandExtraFlags?.Length ?? 0);
+            for (int hi = 0; hi < nh; hi++)
+            {
+                if (sculptingSelSet.Contains(hCards[hi]))
+                    pSnap.HandExtraFlags![hi] |= 0x02; // CF_ETHEREAL
+            }
+        }
+        return Coop.CoopNativeCore.EvalLiveCombatChoice(
+            coopSnap, actorSlot, ref chs,
+            out _, out nc, _candActs, _candProbs, _candLogits, out vWin);
+    }
+
     static void EvalMacroRunState(
         RunState s, Player me, int phase,
         out int bestAct, out int nc, out float vWin,
@@ -1426,6 +1505,7 @@ public static unsafe partial class E2Ev3ModAdvisor
             // so marking ally done with treasure_taken_mask == 0 would mislead C++ into thinking the ally skipped!).
             int effRestDone = restDoneMask;
             int effTreasDone = 0;
+            IReadOnlyList<RestSiteOption>? allyRestOpts = null;
             if (phase == 5)
             {
                 if (ally.Creature == null || ally.Creature.CurrentHp <= 0) effRestDone |= (1 << allySlot);
@@ -1434,7 +1514,8 @@ public static unsafe partial class E2Ev3ModAdvisor
                     try
                     {
                         var rsSync = RunManager.Instance?.RestSiteSynchronizer;
-                        if (rsSync != null && rsSync.GetOptionsForPlayer(ally).Count == 0)
+                        allyRestOpts = rsSync?.GetOptionsForPlayer(ally);
+                        if (allyRestOpts != null && allyRestOpts.Count == 0)
                             effRestDone |= (1 << allySlot);
                     }
                     catch { }
@@ -1442,9 +1523,22 @@ public static unsafe partial class E2Ev3ModAdvisor
             }
 
             LiveRunSyncState rAlly = default;
-            int allyPhase = (phase == 1 || phase == 5 || phase == 7 || (phase == 6 && isSharedEvent)) ? phase : 1;
+            // Match C++ CoopRunEngine phase transition: simultaneous phases (1,5,7,shared event) keep both at `phase`;
+            // sequential phases (2,3,4,6,8,10) have P1 still at `phase` while P0 acts, and P0 at `PHASE_MAP (1)` while P1 acts!
+            bool allyStillInPhase = (phase == 1 || phase == 5 || phase == 7 || (phase == 6 && isSharedEvent)) ||
+                                    (actorSlot == 0 && (phase == 2 || phase == 3 || phase == 4 || phase == 6 || phase == 8 || phase == 10));
+            int allyPhase = allyStillInPhase ? phase : 1;
             FillRunBase(s, ally, ref rAlly, allyPhase);
-            SyncLiveRun(_rsPtrAlly, s, ally, ref rAlly, IntPtr.Zero, IntPtr.Zero);
+            int[]? allyGiveRelics = null;
+            if (phase == 5 && allyRestOpts != null && allyRestOpts.Count > 0)
+            {
+                ApplyRestUsedMask(ally, allyRestOpts, proceedEnabled: false, ref rAlly);
+            }
+            else if (phase == 6 && isSharedEvent && s.CurrentRoom is EventRoom evRoomShared)
+            {
+                FillEventOptions(s, ally, evRoomShared, isAncient: false, ref rAlly, out allyGiveRelics, out _, out _, out _);
+            }
+            SyncLiveRun(_rsPtrAlly, s, ally, ref rAlly, IntPtr.Zero, IntPtr.Zero, evGiveRelicIds: allyGiveRelics);
 
             IntPtr p0Ptr = actorSlot == 0 ? _rsPtr : _rsPtrAlly;
             IntPtr p1Ptr = actorSlot == 0 ? _rsPtrAlly : _rsPtr;

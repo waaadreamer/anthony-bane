@@ -1536,7 +1536,7 @@ public static unsafe partial class E2Ev3ModAdvisor
 
     static CoopActionCmdMsg? EvalGuestHandSelectOnHost(RunState s, Player guest, CoopGuestInfoMsg info, long stateSeq)
     {
-        if (_net == IntPtr.Zero) return null;
+        if (_net == IntPtr.Zero && !Coop.CoopNativeCore.IsLoaded) return null;
         var cs = (s.CurrentRoom as CombatRoom)?.CombatState ?? CombatManager.Instance?.DebugOnlyGetState();
         var gHand = guest.PlayerCombatState?.Hand?.Cards;
         if (cs == null || gHand == null || gHand.Count == 0) return null;
@@ -1596,7 +1596,7 @@ public static unsafe partial class E2Ev3ModAdvisor
 
     static CoopActionCmdMsg? EvalGuestCombatPileSelectOnHost(RunState s, Player guest, CoopGuestInfoMsg info, long stateSeq)
     {
-        if (_net == IntPtr.Zero) return null;
+        if (_net == IntPtr.Zero && !Coop.CoopNativeCore.IsLoaded) return null;
         var cs = (s.CurrentRoom as CombatRoom)?.CombatState ?? CombatManager.Instance?.DebugOnlyGetState();
         var offers = info.Offers ?? Array.Empty<CoopGuestOfferSnap>();
         if (cs == null || offers.Length == 0 || guest.PlayerCombatState == null) return null;
@@ -1656,12 +1656,13 @@ public static unsafe partial class E2Ev3ModAdvisor
 
     static CoopActionCmdMsg? EvalGuestCombatDiscoverOnHost(RunState s, Player guest, CoopGuestInfoMsg info, long stateSeq)
     {
-        if (_net == IntPtr.Zero) return null;
+        bool use2pChoice = s.Players.Count == 2 && Coop.CoopNativeCore.IsLoaded;
+        if (!use2pChoice && _net == IntPtr.Zero) return null;
         var cs = (s.CurrentRoom as CombatRoom)?.CombatState ?? CombatManager.Instance?.DebugOnlyGetState();
         var offers = info.Offers ?? Array.Empty<CoopGuestOfferSnap>();
         if (cs == null || offers.Length == 0) return null;
 
-        SyncCombatIntoRun(s, guest, cs);
+        if (!use2pChoice) SyncCombatIntoRun(s, guest, cs);
         var list = new List<(float score, CoopOptionSnap snap)>();
         float vWinOut = -1f;
 
@@ -1679,8 +1680,16 @@ public static unsafe partial class E2Ev3ModAdvisor
             int nCand = n;
             if (info.CanSkip) chs.candidates[nCand++] = 0xFF;
             chs.num_candidates = nCand;
-            e2e_v2_sync_live_choice(_rsPtr, ref chs);
-            e2e_v2_eval_run_state(_rsPtr, _net, out _, out _, out int nc, _candActs, _candSem, _candProbs, _candLogits, out vWinOut, out _, out _);
+            int nc;
+            if (use2pChoice)
+            {
+                if (!EvalCombatChoice2p(s, guest, ref chs, out nc, out vWinOut)) nc = 0;
+            }
+            else
+            {
+                e2e_v2_sync_live_choice(_rsPtr, ref chs);
+                e2e_v2_eval_run_state(_rsPtr, _net, out _, out _, out nc, _candActs, _candSem, _candProbs, _candLogits, out vWinOut, out _, out _);
+            }
             for (int k = 0; k < Math.Min(nc, 64); k++)
             {
                 int act = _candActs[k];
@@ -1735,8 +1744,17 @@ public static unsafe partial class E2Ev3ModAdvisor
                         chs.candidates[1 + j] = (byte)(1 + j);
                     }
                     chs.num_candidates = 1 + cnt;
-                    e2e_v2_sync_live_choice(_rsPtr, ref chs);
-                    e2e_v2_eval_run_state(_rsPtr, _net, out _, out _, out int nc, _candActs, _candSem, _candProbs, _candLogits, out float vwB, out _, out _);
+                    int nc;
+                    float vwB;
+                    if (use2pChoice)
+                    {
+                        if (!EvalCombatChoice2p(s, guest, ref chs, out nc, out vwB)) continue;
+                    }
+                    else
+                    {
+                        e2e_v2_sync_live_choice(_rsPtr, ref chs);
+                        e2e_v2_eval_run_state(_rsPtr, _net, out _, out _, out nc, _candActs, _candSem, _candProbs, _candLogits, out vwB, out _, out _);
+                    }
                     vWinOut = vwB;
                     float anchorL = 0f;
                     for (int k = 0; k < Math.Min(nc, 64); k++) if (_candActs[k] == 300) anchorL = _candLogits[k];

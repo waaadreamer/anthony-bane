@@ -1211,7 +1211,52 @@ public static unsafe partial class E2Ev3ModAdvisor
     // -------------------------------------------------------------------------
     // Rest Site Room
     // -------------------------------------------------------------------------
-    public static AdviceResult? EvaluateRestSite(RunState s, Player me, IReadOnlyList<RestSiteOption>? optionsOverride = null, bool hasLeaveOverride = false)
+    static void ApplyRestUsedMask(Player me, IReadOnlyList<RestSiteOption>? opts, bool proceedEnabled, ref LiveRunSyncState r)
+    {
+        if (opts == null || opts.Count == 0) return;
+        bool hasHeal = false, hasSmith = false, hasLift = false, hasDig = false, hasCook = false;
+        bool hasKindle = false, hasClone = false, hasHatch = false, hasRestore = false, hasMend = false;
+        foreach (var opt in opts)
+        {
+            if (!opt.IsEnabled) continue;
+            string nm = opt.GetType().Name.ToUpperInvariant();
+            if (nm.Contains("HEAL")) hasHeal = true;
+            else if (nm.Contains("SMITH")) hasSmith = true;
+            else if (nm.Contains("LIFT")) hasLift = true;
+            else if (nm.Contains("DIG")) hasDig = true;
+            else if (nm.Contains("COOK")) hasCook = true;
+            else if (nm.Contains("KINDLE")) hasKindle = true;
+            else if (nm.Contains("CLONE")) hasClone = true;
+            else if (nm.Contains("HATCH")) hasHatch = true;
+            else if (nm.Contains("RESTORE")) hasRestore = true;
+            else if (nm.Contains("MEND")) hasMend = true;
+        }
+        bool hasMiniatureTent = me.Relics.Any(rl => !rl.IsMelted && rl.Id.Entry == "MINIATURE_TENT");
+        // Only infer usedMask after an action was actually taken (proceedEnabled, or MiniatureTent after Heal/Smith vanished)!
+        // Previously checking `proceedEnabled || hasMiniatureTent` marked unowned relics (Girya/Shovel/etc.) as "used"
+        // BEFORE the player's first action, causing C++ to emit premature CSEM_REST_LEAVE (124)!
+        bool actionTaken = proceedEnabled || (hasMiniatureTent && (
+            (!hasHeal && !me.Relics.Any(rl => !rl.IsMelted && rl.Id.Entry == "COFFEE_DRIPPER")) ||
+            (!hasSmith && !me.Relics.Any(rl => !rl.IsMelted && rl.Id.Entry == "FUSION_HAMMER") && me.Deck.Cards.Any(c => c.IsUpgradable))
+        ));
+        if (!actionTaken) return;
+
+        int usedMask = 0;
+        if (!hasHeal) usedMask |= 1;
+        if (!hasSmith) usedMask |= 2;
+        if (!hasLift) usedMask |= 4;
+        if (!hasDig) usedMask |= 8;
+        if (!hasCook) usedMask |= 16;
+        if (!hasKindle) usedMask |= 32;
+        if (!hasClone) usedMask |= 64;
+        if (!hasHatch) usedMask |= 128;
+        if (!hasMend) r.rest_used_mask |= unchecked((int)0x80000000); // bit31 -> C++ 512 (zero collision with pumpkin_candle_left!)
+        if (!hasRestore) r.rest_used_mask |= 0x4000; // bit14 = Restore Wuppy used
+        if (proceedEnabled && usedMask == 0) usedMask = 32;
+        if (usedMask != 0) r.rest_used_mask = (r.rest_used_mask & ~0xFF) | (usedMask & 0xFF);
+    }
+
+    public static AdviceResult? EvaluateRestSite(RunState s, Player me, IReadOnlyList<RestSiteOption>? optionsOverride = null, bool hasLeaveOverride = false, int restDoneMaskOverride = 0)
     {
         LiveRunSyncState r = default;
         FillRunBase(s, me, ref r, 5);
@@ -1226,7 +1271,6 @@ public static unsafe partial class E2Ev3ModAdvisor
         if ((opts == null || opts.Count == 0) && !proceedEnabled)
             return null;
 
-        bool hasAny = opts != null && opts.Count > 0;
         if (opts != null)
         {
             foreach (var opt in opts)
@@ -1249,27 +1293,10 @@ public static unsafe partial class E2Ev3ModAdvisor
         if (proceedEnabled || !hasEnabledAction)
             actLabels[124] = (E2Ev3Loc.T("离开篝火", "Leave Rest Site"), null);
 
-        // MiniatureTent / post-action usedMask inference
-        bool hasMiniatureTent = me.Relics.Any(rl => !rl.IsMelted && rl.Id.Entry == "MINIATURE_TENT");
-        if (hasAny && (proceedEnabled || hasMiniatureTent))
-        {
-            int usedMask = 0;
-            if (!actLabels.ContainsKey(119)) usedMask |= 1;
-            if (!actLabels.ContainsKey(120)) usedMask |= 2;
-            if (!actLabels.ContainsKey(121)) usedMask |= 4;
-            if (!actLabels.ContainsKey(122)) usedMask |= 8;
-            if (!actLabels.ContainsKey(123)) usedMask |= 16;
-            if (!actLabels.ContainsKey(125)) usedMask |= 32;
-            if (!actLabels.ContainsKey(126)) usedMask |= 64;
-            if (!actLabels.ContainsKey(410)) usedMask |= 128;
-            if (!actLabels.ContainsKey(415)) r.rest_used_mask |= unchecked((int)0x80000000); // bit31 -> C++ 512 (zero collision with pumpkin_candle_left!)
-            if (!actLabels.ContainsKey(413)) r.rest_used_mask |= 0x4000; // bit14 = Restore Wuppy used
-            if (proceedEnabled && usedMask == 0) usedMask = 32;
-            if (usedMask != 0) r.rest_used_mask = (r.rest_used_mask & ~0xFF) | (usedMask & 0xFF);
-        }
+        ApplyRestUsedMask(me, opts, proceedEnabled, ref r);
 
         SyncLiveRun(_rsPtr, s, me, ref r, IntPtr.Zero, IntPtr.Zero);
-        EvalMacroRunState(s, me, 5, out _, out int nc, out float vWin);
+        EvalMacroRunState(s, me, 5, out _, out int nc, out float vWin, restDoneMask: restDoneMaskOverride);
 
         var ranked = new List<RankedOption>();
         for (int k = 0; k < Math.Min(nc, 64); k++)
@@ -1309,8 +1336,8 @@ public static unsafe partial class E2Ev3ModAdvisor
         if (nopt == 0) return new AdviceResult(E2Ev3Loc.T("事件", "Event"), -1f, E2Ev3Loc.T("等待事件选项", "Waiting for event options"), new List<RankedOption>());
 
         // COLORFUL_PHILOSOPHERS: legacy single-character v3.1 models avoid off-class traps by forcing own-class pool;
-        // v4.0+ unified 6-character models (HasUnifiedModel) evaluate all 3 offered character pools natively via cur_event_id=61!
-        if (!HasUnifiedModel && evEntry.Equals("COLORFUL_PHILOSOPHERS", StringComparison.OrdinalIgnoreCase))
+        // v4.0+ unified 6-character models AND STSN-2P evaluate all 3 offered character pools natively via cur_event_id=62!
+        if (!(HasUnifiedModel || Coop.CoopNativeCore.IsLoaded) && evEntry.Equals("COLORFUL_PHILOSOPHERS", StringComparison.OrdinalIgnoreCase))
         {
             string activeCharKey = (me.Character?.Id.Entry ?? "IRONCLAD").ToUpperInvariant();
             string evTitleCp = E2Ev3Loc.EventName(evRoom.CanonicalEvent);
@@ -1425,17 +1452,119 @@ public static unsafe partial class E2Ev3ModAdvisor
             string topCf = $"{rankedCf[0].Label} ({rankedCf[0].Prob:P0})";
             return new AdviceResult(evTagCf, vWinCf, $"{E2Ev3Loc.T("推荐", "Best")}: {topCf} | {E2Ev3Loc.T("胜率", "Win")}={vWinCf:P1}", rankedCf);
         }
+        FillEventOptions(s, me, evRoom, isAncient, ref r, out var evGiveRelics, out var optLabels, out var willKill, out optList);
+        nopt = optList.Count;
+        if (nopt == 0) return new AdviceResult(E2Ev3Loc.T("事件", "Event"), -1f, E2Ev3Loc.T("等待事件选项", "Waiting for event options"), new List<RankedOption>());
+
+        SyncLiveRun(_rsPtr, s, me, ref r, IntPtr.Zero, IntPtr.Zero, evGiveRelicIds: evGiveRelics);
+        if (r.cur_event_id == 54)
+        {
+            var nonNull = new List<int>();
+            for (int sl = 0; sl < Math.Min(5, me.PotionSlots.Count); sl++) if (me.PotionSlots[sl] != null) nonNull.Add(sl);
+            var fSlots = new int[3]; var fTypes = new int[3]; var used = new HashSet<int>();
+            int fCnt = Math.Min(nopt, 3);
+            for (int i = 0; i < fCnt; i++)
+            {
+                int matched = -1;
+                try
+                {
+                    if (optList[i].HoverTips != null)
+                        foreach (var tip in optList[i].HoverTips)
+                            if (tip is MegaCrit.Sts2.Core.HoverTips.HoverTip ht && ht.CanonicalModel is PotionModel pm)
+                            {
+                                for (int sl = 0; sl < Math.Min(5, me.PotionSlots.Count); sl++)
+                                    if (!used.Contains(sl) && me.PotionSlots[sl]?.Id.Entry == pm.Id.Entry) { matched = sl; break; }
+                                if (matched >= 0) break;
+                            }
+                }
+                catch { }
+                if (matched < 0) matched = i < nonNull.Count ? nonNull[i] : 0;
+                used.Add(matched);
+                fSlots[i] = matched;
+                string dUp = "";
+                try { dUp = FormatEnglishText(optList[i].Description).ToUpperInvariant(); } catch { }
+                int oi = dUp.IndexOf("OBTAIN", StringComparison.Ordinal);
+                string rhs = oi >= 0 ? dUp.Substring(oi) : dUp;
+                fTypes[i] = rhs.Contains("POWER") ? 3 : (rhs.Contains("SKILL") ? 2 : 1);
+            }
+            e2e_v2_set_future_pot_opts(_rsPtr, fSlots, fTypes, fCnt);
+        }
+
+        bool isSharedEv = false;
+        if (s.Players.Count == 2 && !isAncient)
+        {
+            try { isSharedEv = RunManager.Instance?.EventSynchronizer?.IsShared == true; } catch { }
+        }
+        EvalMacroRunState(s, me, isAncient ? 2 : 6, out _, out int nc, out float vWin, isSharedEvent: isSharedEv);
+        bool anySafeRanked = false;
+        for (int k = 0; k < Math.Min(nc, 64); k++)
+        {
+            int act = _candActs[k];
+            if (act >= 119 && act < 119 + nopt && !willKill[act - 119])
+            {
+                anySafeRanked = true;
+                break;
+            }
+        }
+        var ranked = new List<RankedOption>();
+        float safeProbSum = 0f;
+        for (int k = 0; k < Math.Min(nc, 64); k++)
+        {
+            int act = _candActs[k];
+            if (act >= 119 && act < 119 + nopt)
+            {
+                int idx = act - 119;
+                bool fatalDemote = anySafeRanked && willKill[idx];
+                float sc = fatalDemote ? -1e6f : _candLogits[k];
+                float pr = fatalDemote ? 0f : _candProbs[k];
+                if (!fatalDemote) safeProbSum += pr;
+                ranked.Add(new RankedOption(optLabels[idx], sc, pr, EnvActId: act, EventOption: optList[idx]));
+            }
+        }
+        if (anySafeRanked && safeProbSum > 1e-6f && safeProbSum < 0.999f)
+        {
+            for (int j = 0; j < ranked.Count; j++)
+            {
+                if (ranked[j].Prob > 0f)
+                    ranked[j] = ranked[j] with { Prob = ranked[j].Prob / safeProbSum };
+            }
+        }
+        ranked.Sort((a, b) => b.Score.CompareTo(a.Score));
+        string topDesc = ranked.Count > 0 ? $"{ranked[0].Label} ({ranked[0].Prob:P0})" : E2Ev3Loc.T("事件", "Event");
+        string evTitle = E2Ev3Loc.EventName(evRoom.CanonicalEvent);
+        string evTag = isAncient
+            ? (string.IsNullOrEmpty(evTitle) ? E2Ev3Loc.T("先古之民", "Ancient") : E2Ev3Loc.T($"先古之民: {evTitle}", $"Ancient: {evTitle}"))
+            : (string.IsNullOrEmpty(evTitle) ? E2Ev3Loc.T("事件", "Event") : E2Ev3Loc.T($"事件: {evTitle}", $"Event: {evTitle}"));
+        return new AdviceResult(evTag, vWin, $"{E2Ev3Loc.T("推荐", "Best")}: {topDesc} | {E2Ev3Loc.T("胜率", "Win")}={vWin:P1}", ranked);
+    }
+
+    static void FillEventOptions(
+        RunState s, Player me, EventRoom evRoom, bool isAncient, ref LiveRunSyncState r,
+        out int[] evGiveRelics, out string[] optLabels, out bool[] willKill, out List<EventOption> optList)
+    {
+        EventModel? localEv = null;
+        try { localEv = RunManager.Instance?.EventSynchronizer?.GetEventForPlayer(me); } catch { }
+        if (localEv == null && (s.Players.Count <= 1 || MegaCrit.Sts2.Core.Context.LocalContext.IsMe(me)))
+        {
+            try { localEv = RunManager.Instance?.EventSynchronizer?.GetEventForPlayer(me) ?? RunManager.Instance?.EventSynchronizer?.GetLocalEvent(); } catch { }
+            localEv ??= evRoom.LocalMutableEvent;
+        }
+        string evEntry = (evRoom.CanonicalEvent?.Id.Entry ?? "").ToUpperInvariant();
+        if (EventIds.TryGetValue(evEntry, out int evId)) r.cur_event_id = evId;
+
+        optList = (localEv?.CurrentOptions ?? Array.Empty<EventOption>()).Take(6).ToList();
+        int nopt = optList.Count;
         r.num_event_opts = nopt;
 
-        var evGiveRelics = new int[3];
+        evGiveRelics = new int[3];
         if (r.cur_event_id == 49 && localEv is RelicTrader rtEv &&
             RelicTraderOwnedField?.GetValue(rtEv) is IReadOnlyList<RelicModel> rtOwned)
         {
             for (int ri = 0; ri < 3 && ri < rtOwned.Count; ri++) evGiveRelics[ri] = RelicIdOf(rtOwned[ri]);
         }
 
-        var optLabels = new string[nopt];
-        var willKill = new bool[nopt];
+        optLabels = new string[nopt];
+        willKill = new bool[nopt];
         for (int i = 0; i < nopt; i++)
         {
             var ev = optList[i];
@@ -1464,6 +1593,12 @@ public static unsafe partial class E2Ev3ModAdvisor
             {
                 r.ev_relic_ids[i] = rid;
                 r.ev_effect_kind[i] = 2;
+                // Orobas SeaGlass: encode the rolled character pool ID into ev_param[i] BEFORE skipping Ancient parsing!
+                if (ev.Relic is MegaCrit.Sts2.Core.Models.Relics.SeaGlass sgRel && sgRel.CharacterId?.Entry is string sgChar)
+                {
+                    string uChar = sgChar.ToUpperInvariant();
+                    r.ev_param[i] = (byte)(uChar.Contains("SILENT") ? 1 : uChar.Contains("FOOL") ? 2 : uChar.Contains("NECRO") ? 3 : uChar.Contains("REGENT") ? 4 : uChar.Contains("DEFECT") ? 5 : 0);
+                }
                 if (isAncient) continue;
             }
 
@@ -2019,6 +2154,28 @@ public static unsafe partial class E2Ev3ModAdvisor
                         else if (vn.Contains("GOLD") || vn.Contains("COST")) r.ev_gold_delta[i] = (vn.Contains("COST") || vn.Contains("LOSS") || vn.Contains("PAY") || vn.Contains("SPEND")) ? -Math.Abs(val) : val;
                     }
                 }
+                if ((r.cur_event_id == 39 || r.cur_event_id == 43) && r.ev_effect_kind[i] == 14)
+                {
+                    int sacSlot = -1;
+                    if (ev.HoverTips != null)
+                    {
+                        foreach (var tip in ev.HoverTips)
+                        {
+                            if (tip is MegaCrit.Sts2.Core.HoverTips.HoverTip ht && ht.CanonicalModel is PotionModel pm)
+                            {
+                                for (int sl = 0; sl < Math.Min(10, me.PotionSlots.Count); sl++)
+                                    if (me.PotionSlots[sl]?.Id.Entry == pm.Id.Entry) { sacSlot = sl; break; }
+                                if (sacSlot >= 0) break;
+                            }
+                        }
+                    }
+                    if (sacSlot < 0)
+                    {
+                        for (int sl = 0; sl < Math.Min(10, me.PotionSlots.Count); sl++)
+                            if (me.PotionSlots[sl] != null) { sacSlot = sl; break; }
+                    }
+                    if (sacSlot >= 0) r.ev_ench_amt[i] = (byte)sacSlot;
+                }
                 if (willKill[i])
                 {
                     r.ev_hp_delta[i] = -Math.Max(999, me.Creature.CurrentHp);
@@ -2027,87 +2184,6 @@ public static unsafe partial class E2Ev3ModAdvisor
             }
             catch { }
         }
-
-        SyncLiveRun(_rsPtr, s, me, ref r, IntPtr.Zero, IntPtr.Zero, evGiveRelicIds: evGiveRelics);
-        if (r.cur_event_id == 54)
-        {
-            var nonNull = new List<int>();
-            for (int sl = 0; sl < Math.Min(5, me.PotionSlots.Count); sl++) if (me.PotionSlots[sl] != null) nonNull.Add(sl);
-            var fSlots = new int[3]; var fTypes = new int[3]; var used = new HashSet<int>();
-            int fCnt = Math.Min(nopt, 3);
-            for (int i = 0; i < fCnt; i++)
-            {
-                int matched = -1;
-                try
-                {
-                    if (optList[i].HoverTips != null)
-                        foreach (var tip in optList[i].HoverTips)
-                            if (tip is MegaCrit.Sts2.Core.HoverTips.HoverTip ht && ht.CanonicalModel is PotionModel pm)
-                            {
-                                for (int sl = 0; sl < Math.Min(5, me.PotionSlots.Count); sl++)
-                                    if (!used.Contains(sl) && me.PotionSlots[sl]?.Id.Entry == pm.Id.Entry) { matched = sl; break; }
-                                if (matched >= 0) break;
-                            }
-                }
-                catch { }
-                if (matched < 0) matched = i < nonNull.Count ? nonNull[i] : 0;
-                used.Add(matched);
-                fSlots[i] = matched;
-                string dUp = "";
-                try { dUp = FormatEnglishText(optList[i].Description).ToUpperInvariant(); } catch { }
-                int oi = dUp.IndexOf("OBTAIN", StringComparison.Ordinal);
-                string rhs = oi >= 0 ? dUp.Substring(oi) : dUp;
-                fTypes[i] = rhs.Contains("POWER") ? 3 : (rhs.Contains("SKILL") ? 2 : 1);
-            }
-            e2e_v2_set_future_pot_opts(_rsPtr, fSlots, fTypes, fCnt);
-        }
-
-        bool isSharedEv = false;
-        if (s.Players.Count == 2 && !isAncient)
-        {
-            try { isSharedEv = RunManager.Instance?.EventSynchronizer?.IsShared == true; } catch { }
-        }
-        EvalMacroRunState(s, me, isAncient ? 2 : 6, out _, out int nc, out float vWin, isSharedEvent: isSharedEv);
-        bool anySafeRanked = false;
-        for (int k = 0; k < Math.Min(nc, 64); k++)
-        {
-            int act = _candActs[k];
-            if (act >= 119 && act < 119 + nopt && !willKill[act - 119])
-            {
-                anySafeRanked = true;
-                break;
-            }
-        }
-        var ranked = new List<RankedOption>();
-        float safeProbSum = 0f;
-        for (int k = 0; k < Math.Min(nc, 64); k++)
-        {
-            int act = _candActs[k];
-            if (act >= 119 && act < 119 + nopt)
-            {
-                int idx = act - 119;
-                bool fatalDemote = anySafeRanked && willKill[idx];
-                float sc = fatalDemote ? -1e6f : _candLogits[k];
-                float pr = fatalDemote ? 0f : _candProbs[k];
-                if (!fatalDemote) safeProbSum += pr;
-                ranked.Add(new RankedOption(optLabels[idx], sc, pr, EnvActId: act, EventOption: optList[idx]));
-            }
-        }
-        if (anySafeRanked && safeProbSum > 1e-6f && safeProbSum < 0.999f)
-        {
-            for (int j = 0; j < ranked.Count; j++)
-            {
-                if (ranked[j].Prob > 0f)
-                    ranked[j] = ranked[j] with { Prob = ranked[j].Prob / safeProbSum };
-            }
-        }
-        ranked.Sort((a, b) => b.Score.CompareTo(a.Score));
-        string topDesc = ranked.Count > 0 ? $"{ranked[0].Label} ({ranked[0].Prob:P0})" : E2Ev3Loc.T("事件", "Event");
-        string evTitle = E2Ev3Loc.EventName(evRoom.CanonicalEvent);
-        string evTag = isAncient
-            ? (string.IsNullOrEmpty(evTitle) ? E2Ev3Loc.T("先古之民", "Ancient") : E2Ev3Loc.T($"先古之民: {evTitle}", $"Ancient: {evTitle}"))
-            : (string.IsNullOrEmpty(evTitle) ? E2Ev3Loc.T("事件", "Event") : E2Ev3Loc.T($"事件: {evTitle}", $"Event: {evTitle}"));
-        return new AdviceResult(evTag, vWin, $"{E2Ev3Loc.T("推荐", "Best")}: {topDesc} | {E2Ev3Loc.T("胜率", "Win")}={vWin:P1}", ranked);
     }
 
     // -------------------------------------------------------------------------

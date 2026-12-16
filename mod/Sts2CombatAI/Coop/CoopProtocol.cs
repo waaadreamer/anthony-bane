@@ -301,6 +301,40 @@ public sealed class CoopPlayerSnap
     public int WuppyMaxHp { get; set; }
     public ushort HandCefUsedMask { get; set; }
     public short[] HandEnchantExtra { get; set; } = Array.Empty<short>();
+    // v2 Sim-to-Real parity fields (run odds, relic counters, Sadness/Nightmare/Lullaby/Exhaust)
+    public float CardRareOffset { get; set; }
+    public float UnkMonsterOdds { get; set; }
+    public float UnkTreasureOdds { get; set; }
+    public float UnkShopOdds { get; set; }
+    public float PotionDropOdds { get; set; }
+    public ushort DebtGoldLost { get; set; }
+    public int[] NightmareIds { get; set; } = Array.Empty<int>();
+    public bool[] NightmareUpgraded { get; set; } = Array.Empty<bool>();
+    public short[] ExhaustMisc { get; set; } = Array.Empty<short>();
+    public byte[] ExhaustEnchIds { get; set; } = Array.Empty<byte>();
+    public byte[] ExhaustEnchAmts { get; set; } = Array.Empty<byte>();
+    public byte SadnessGeneratedCombat { get; set; }
+    public bool LullabyPaid { get; set; }
+    public byte GiryaLifts { get; set; }
+    public byte JossPaperCtr { get; set; }
+    public byte PollinousCoreCtr { get; set; }
+    public byte FakeHappyFlowerCtr { get; set; }
+    public bool FakeTeaSetReady { get; set; }
+    public byte FurCoatAct { get; set; } = 0xFF;
+    public byte GoldenCompassAct { get; set; } = 0xFF;
+    public byte SwordOfStoneElites { get; set; }
+    public byte PumpkinCandleLeft { get; set; }
+    public byte BoneTeaLeft { get; set; }
+    public byte EmberTeaLeft { get; set; }
+    public byte TeaDiscourtesyLeft { get; set; }
+    public byte PaelsWingSacrifices { get; set; }
+    public byte GlassEyeLeft { get; set; }
+    public byte PaelsToothCount { get; set; }
+    public byte WongoTicketCombatsLeft { get; set; }
+    public byte ToyBoxWaxCount { get; set; }
+    public byte ToyBoxWaxMelted { get; set; }
+    public byte ToyBoxCombatsSeen { get; set; }
+    public byte EventCombatTag { get; set; }
     public int[] RelicIds { get; set; } = Array.Empty<int>();
     public int[] PotionIds { get; set; } = Array.Empty<int>();
     public int[] PowerIds { get; set; } = Array.Empty<int>();

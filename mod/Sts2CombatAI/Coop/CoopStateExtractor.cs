@@ -25,6 +25,26 @@ public static class CoopStateExtractor
         typeof(MegaCrit.Sts2.Core.Models.Enchantments.Momentum).GetField("_extraDamage", BindingFlags.Instance | BindingFlags.NonPublic);
     static readonly FieldInfo? PaelsLegionCooldownField =
         typeof(MegaCrit.Sts2.Core.Models.Relics.PaelsLegion).GetField("_cooldown", BindingFlags.Instance | BindingFlags.NonPublic);
+    static readonly PropertyInfo? CardPlayFinishedWasEtherealProp =
+        typeof(MegaCrit.Sts2.Core.Combat.History.Entries.CardPlayFinishedEntry).GetProperty("WasEthereal", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+    static readonly FieldInfo? PowerInternalDataField =
+        typeof(PowerModel).GetField("_internalData", BindingFlags.Instance | BindingFlags.NonPublic);
+    static readonly FieldInfo? RuinedHelmetUsedField =
+        typeof(MegaCrit.Sts2.Core.Models.Relics.RuinedHelmet).GetField("_usedThisCombat", BindingFlags.Instance | BindingFlags.NonPublic);
+    static readonly FieldInfo? PermafrostUsedField =
+        typeof(MegaCrit.Sts2.Core.Models.Relics.Permafrost).GetField("_activatedThisCombat", BindingFlags.Instance | BindingFlags.NonPublic);
+    static readonly FieldInfo? CentennialUsedField =
+        typeof(MegaCrit.Sts2.Core.Models.Relics.CentennialPuzzle).GetField("_usedThisCombat", BindingFlags.Instance | BindingFlags.NonPublic);
+    static readonly FieldInfo? LavaLampDamagedField =
+        typeof(MegaCrit.Sts2.Core.Models.Relics.LavaLamp).GetField("_tookDamageThisCombat", BindingFlags.Instance | BindingFlags.NonPublic);
+    static readonly FieldInfo? PaelsTearsLeftoverField =
+        typeof(MegaCrit.Sts2.Core.Models.Relics.PaelsTears).GetField("_hadLeftoverEnergy", BindingFlags.Instance | BindingFlags.NonPublic);
+    static readonly FieldInfo? MusicBoxUsedField =
+        typeof(MegaCrit.Sts2.Core.Models.Relics.MusicBox).GetField("_hasUsed", BindingFlags.Instance | BindingFlags.NonPublic);
+    static readonly FieldInfo? PaelsEyeUsedField =
+        typeof(MegaCrit.Sts2.Core.Models.Relics.PaelsEye).GetField("_usedThisCombat", BindingFlags.Instance | BindingFlags.NonPublic);
+    static readonly FieldInfo? TeaDiscCombatsField =
+        typeof(MegaCrit.Sts2.Core.Models.Relics.TeaOfDiscourtesy).GetField("_combatsLeft", BindingFlags.Instance | BindingFlags.NonPublic);
 
     public static bool TryExtractSnapshot(
         long stateSeq,
@@ -115,7 +135,7 @@ public static class CoopStateExtractor
         var players = new CoopPlayerSnap[2];
         for (int s = 0; s < 2; s++)
         {
-            players[s] = ExtractPlayer(rs.Players[s], s, inCombat, cm, cs);
+            players[s] = ExtractPlayer(rs, rs.Players[s], s, inCombat, cm, cs);
         }
         snapshot.Players = players;
 
@@ -255,7 +275,7 @@ public static class CoopStateExtractor
     {
         var players = new CoopPlayerSnap[2];
         for (int s = 0; s < 2 && s < rs.Players.Count; s++)
-            players[s] = ExtractPlayer(rs.Players[s], s, inCombat: false, cm: null, cs: null);
+            players[s] = ExtractPlayer(rs, rs.Players[s], s, inCombat: false, cm: null, cs: null);
         return players;
     }
 
@@ -270,7 +290,7 @@ public static class CoopStateExtractor
         return "macro";
     }
 
-    static CoopPlayerSnap ExtractPlayer(Player p, int slot, bool inCombat, CombatManager? cm, CombatState? cs)
+    static CoopPlayerSnap ExtractPlayer(RunState rs, Player p, int slot, bool inCombat, CombatManager? cm, CombatState? cs)
     {
         var c = p.Creature;
         var pcs = p.PlayerCombatState;
@@ -299,7 +319,7 @@ public static class CoopStateExtractor
             {
                 if (rel.IsMelted) continue;
                 string rn = rel.Id?.Entry ?? "";
-                if (rn == "BREAD" && cs.RoundNumber > 1) dynMaxE += 1;
+                if (rn == "BREAD") dynMaxE += (cs.RoundNumber == 1 ? -2 : 1);
                 else if (rn == "PAELS_FLESH" && cs.RoundNumber >= 3) dynMaxE += 1;
                 else if (rn == "PUMPKIN_CANDLE" && !rel.IsUsedUp && rel.Status != MegaCrit.Sts2.Core.Entities.Relics.RelicStatus.Disabled && rel.DisplayAmount > 0) dynMaxE += 1;
             }
@@ -328,6 +348,29 @@ public static class CoopStateExtractor
             ReadyToEndTurn = cm != null && (cm.IsPlayerReadyToEndTurn(p) || (MegaCrit.Sts2.Core.Context.LocalContext.IsMe(p) && cm.PlayerActionsDisabled)),
         };
 
+        // v2 RunState odds & event_combat_tag
+        try
+        {
+            snap.CardRareOffset = (float)p.PlayerOdds.CardRarity.CurrentValue;
+            var unk = rs.Odds.UnknownMapPoint;
+            snap.UnkMonsterOdds = (float)unk.MonsterOdds;
+            snap.UnkTreasureOdds = (float)unk.TreasureOdds;
+            snap.UnkShopOdds = (float)unk.ShopOdds;
+            snap.PotionDropOdds = (float)p.PlayerOdds.PotionReward.CurrentValue;
+        }
+        catch { }
+        try
+        {
+            string encKey = "";
+            if (cs?.Encounter != null) encKey = (cs.Encounter.Id?.Entry ?? "").ToUpperInvariant();
+            else if (rs.CurrentRoom is CombatRoom crTag) encKey = (crTag.Encounter?.Id?.Entry ?? "").ToUpperInvariant();
+            else if (rs.CurrentRoom is EventRoom evRmTag) encKey = (evRmTag.CanonicalEvent?.Id?.Entry ?? "").ToUpperInvariant();
+            if (encKey.Contains("FAKE_MERCHANT")) snap.EventCombatTag = 6;
+            else if (encKey.Contains("MYSTERIOUS_KNIGHT")) snap.EventCombatTag = 7;
+            else if (encKey.Contains("BATTLEWORN_DUMMY")) snap.EventCombatTag = 4;
+        }
+        catch { }
+
         var playedThisTurn = new HashSet<CardModel>(ReferenceEqualityComparer.Instance);
         int totalCardsPlayedCombat = 0;
         if (inCombat && cs != null && cm?.History?.Entries != null)
@@ -338,10 +381,10 @@ public static class CoopStateExtractor
                 int firstSerT = 0, zeroAtkT = 0, orbsChan = 0, lightChan = 0, enSpentT = 0, statDrawT = 0;
                 int sGainT = 0, sSpendT = 0, cGenC = 0;
                 int ethC = 0, ostyAtkT = 0, nonInitDrawT = 0;
-                int wahT = 0, choT = 0, kiT = 0, blkT = 0, slyT = 0;
+                int wahT = 0, choT = 0, kiT = 0, blkT = 0, slyT = 0, sadGen = 0, melodyEpoch = 0;
                 byte ntf = 0;
                 bool exhT = false, lostHpT = false;
-                bool anyBlkC = false, anyPowC = false, anyCardC = false, exhSklC = false;
+                bool anyBlkC = false, anyPowC = false, anyCardC = false, exhSklC = false, anyEnemyDebuffByCardC = false;
                 var ostyRef = p.Osty;
                 foreach (var h in cm.History.Entries)
                 {
@@ -351,7 +394,7 @@ public static class CoopStateExtractor
                         totalCardsPlayedCombat++;
                         anyCardC = true;
                         if (cc.Type == CardType.Power) anyPowC = true;
-                        bool hasBlkVar = cc.DynamicVars != null && cc.DynamicVars.ContainsKey("Block");
+                        bool hasBlkVar = cc.DynamicVars != null && cc.DynamicVars.TryGetValue("Block", out var blkDv) && blkDv.BaseValue > 0;
                         if (hasBlkVar) anyBlkC = true;
                         if (cps.HappenedThisTurn(cs))
                         {
@@ -376,7 +419,9 @@ public static class CoopStateExtractor
                     }
                     else if (h is MegaCrit.Sts2.Core.Combat.History.Entries.CardPlayFinishedEntry cpf && cpf.CardPlay.Card.Owner == p)
                     {
-                        bool wasEth = cpf.CardPlay.Card.Keywords.Contains(CardKeyword.Ethereal);
+                        bool wasEth = CardPlayFinishedWasEtherealProp?.GetValue(cpf) is bool we
+                            ? we
+                            : cpf.CardPlay.Card.Keywords.Contains(CardKeyword.Ethereal);
                         if (wasEth) ethC++;
                     }
                     else if (h is MegaCrit.Sts2.Core.Combat.History.Entries.CardDrawnEntry cd && cd.Card.Owner == p)
@@ -416,25 +461,32 @@ public static class CoopStateExtractor
                         if (sme.Amount > 0) sGainT += sme.Amount;
                         else if (sme.Amount < 0) sSpendT += -sme.Amount;
                     }
-                    else if (h is MegaCrit.Sts2.Core.Combat.History.Entries.CardGeneratedEntry cg && cg.Creator == p)
+                    else if (h is MegaCrit.Sts2.Core.Combat.History.Entries.CardGeneratedEntry cg)
                     {
-                        cGenC++;
+                        if (cg.Creator == p) cGenC++;
+                        if (cg.Card.Id?.Entry == "SADNESS" && (cg.Creator == p || cg.Card.Owner == p)) sadGen++;
                     }
                     else if (h is MegaCrit.Sts2.Core.Combat.History.Entries.CreatureAttackedEntry cae && ostyRef != null && cae.Actor == ostyRef && cae.HappenedThisTurn(cs))
                     {
                         ostyAtkT++;
                         ntf |= 2;
                     }
-                    else if (h is MegaCrit.Sts2.Core.Combat.History.Entries.PowerReceivedEntry pr && pr.HappenedThisTurn(cs) &&
-                             pr.Power.Id?.Entry == "DOOM_POWER" && pr.Amount > 0 &&
-                             (pr.Applier == c || (ostyRef != null && pr.Applier == ostyRef)))
+                    else if (h is MegaCrit.Sts2.Core.Combat.History.Entries.PowerReceivedEntry pr)
                     {
-                        ntf |= 1;
+                        if (pr.HappenedThisTurn(cs) && pr.Power.Id?.Entry == "DOOM_POWER" && pr.Amount > 0 &&
+                            (pr.Applier == c || (ostyRef != null && pr.Applier == ostyRef)))
+                        {
+                            ntf |= 1;
+                        }
+                        if (pr.Applier == c && pr.Actor != c && pr.Power.Type == MegaCrit.Sts2.Core.Entities.Powers.PowerType.Debuff)
+                        {
+                            anyEnemyDebuffByCardC = true;
+                        }
                     }
                     else if (h.GetType().Name == "MelodiesLostEntry" && h.HappenedThisTurn(cs))
                     {
                         var actorProp = h.GetType().GetProperty("Actor", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
-                        if (actorProp != null && ReferenceEquals(actorProp.GetValue(h), c)) { wahT = 0; choT = 0; kiT = 0; }
+                        if (actorProp != null && ReferenceEquals(actorProp.GetValue(h), c)) { wahT = 0; choT = 0; kiT = 0; melodyEpoch++; }
                     }
                 }
                 snap.CardsPlayedTurn = cp;
@@ -468,6 +520,7 @@ public static class CoopStateExtractor
                 snap.WahStartedTurn = wahT;
                 snap.ChoStartedTurn = choT;
                 snap.KiStartedTurn = kiT;
+                snap.SadnessGeneratedCombat = (byte)Math.Clamp(sadGen, 0, 255);
                 ushort rflags = 0;
                 if (lostHpT) rflags |= (1 << 1);
                 if (tdc > 0) rflags |= (1 << 3);
@@ -476,18 +529,78 @@ public static class CoopStateExtractor
                 if (anyCardC) rflags |= (1 << 7);
                 byte rflags2 = 0;
                 if (exhSklC) rflags2 |= (1 << 0);
+                if (anyEnemyDebuffByCardC) rflags2 |= (1 << 1);
+                // Refine single-use / stateful combat relics directly from sts2.dll RelicModel.Status!
+                foreach (var rel in p.Relics)
+                {
+                    string rn = rel.Id?.Entry ?? "";
+                    bool dis = rel.IsMelted || rel.Status == MegaCrit.Sts2.Core.Entities.Relics.RelicStatus.Disabled || rel.IsUsedUp;
+                    if (rn == "VAMBRACE" && dis) rflags |= (1 << 4);
+                    else if (rn == "PERMAFROST" && (dis || (PermafrostUsedField?.GetValue(rel) is bool pfu && pfu))) rflags |= (1 << 5);
+                    else if (rn == "CENTENNIAL_PUZZLE" && (dis || (CentennialUsedField?.GetValue(rel) is bool cpu && cpu))) rflags |= (1 << 3);
+                    else if (rn == "THROWING_AXE" && dis) rflags |= (1 << 7);
+                    else if (rn == "RUINED_HELMET" && (dis || (RuinedHelmetUsedField?.GetValue(rel) is bool rhu && rhu))) rflags |= (1 << 2);
+                    else if (rn == "PUMPKIN_CANDLE" && !dis && rel.DisplayAmount > 0) rflags |= (1 << 11);
+                    else if (rn == "PAELS_TEARS" && (rel.Status == MegaCrit.Sts2.Core.Entities.Relics.RelicStatus.Active || (PaelsTearsLeftoverField?.GetValue(rel) is bool ptl && ptl))) rflags |= (1 << 8);
+                    else if (rn == "BURNING_STICKS" && dis) rflags2 |= (1 << 0);
+                    else if (rn == "UNSETTLING_LAMP" && dis) rflags2 |= (1 << 1);
+                    else if (rn == "LAVA_LAMP" && (dis || (LavaLampDamagedField?.GetValue(rel) is bool lld && lld))) rflags2 |= (1 << 4);
+                    else if (rn == "MUSIC_BOX" && (dis || ap > 0 || (MusicBoxUsedField?.GetValue(rel) is bool mbu && mbu))) rflags2 |= (1 << 5);
+                    else if (rn == "PAELS_EYE" && (dis || (PaelsEyeUsedField?.GetValue(rel) is bool peu && peu))) rflags2 |= (1 << 6);
+                    else if (rn == "PAELS_LEGION" && (dis || rel.Status != MegaCrit.Sts2.Core.Entities.Relics.RelicStatus.Active)) rflags2 |= (1 << 7);
+                }
                 snap.RelicFlags = rflags;
                 snap.RelicFlags2 = rflags2;
 
-                // Character power internals (Feral, Orbit, Monologue, VoidForm, PaleBlueDot, Encore, Ennui, Surrounded)
-                var powIntFld = typeof(PowerModel).GetField("_internalData", BindingFlags.Instance | BindingFlags.NonPublic);
+                // Character power internals (Feral, Orbit, Monologue, VoidForm, PaleBlueDot, Encore, Ennui, Surrounded, Lullaby, Nightmare)
+                var powIntFld = PowerInternalDataField;
                 byte orbCnt = 0, monoCnt = 0;
+                var nmIds = new List<int>(3);
+                var nmUpg = new List<bool>(3);
                 if (c?.Powers != null)
                 {
                     foreach (var pw in c.Powers)
                     {
                         string pe = pw.Id?.Entry ?? "";
-                        if (pe == "FERAL_POWER")
+                        if (pe == "NIGHTMARE_POWER" && nmIds.Count < 3)
+                        {
+                            try
+                            {
+                                object? ndata = powIntFld?.GetValue(pw);
+                                if (ndata != null)
+                                {
+                                    foreach (var f in ndata.GetType().GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))
+                                    {
+                                        if (f.GetValue(ndata) is CardModel nmCard)
+                                        {
+                                            int nmCid = LookupCardId(nmCard.Id?.Entry);
+                                            if (nmCid > 0) { nmIds.Add(nmCid); nmUpg.Add(nmCard.IsUpgraded); }
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            catch { }
+                        }
+                        else if (pw is MegaCrit.Sts2.Core.Models.Powers.LullabyPower lp)
+                        {
+                            bool lPaid = false;
+                            try
+                            {
+                                object? ldata = powIntFld?.GetValue(lp);
+                                var pcF = ldata?.GetType().GetField("paidCompletions", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+                                if (pcF?.GetValue(ldata) is HashSet<int> paidSet && paidSet.Contains(melodyEpoch))
+                                    lPaid = true;
+                            }
+                            catch { }
+                            if (!lPaid)
+                            {
+                                var lf = lp.GetType().GetField("_proccdThisTurn", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+                                if (lf?.GetValue(lp) is bool lb && lb) lPaid = true;
+                            }
+                            if (lPaid) snap.LullabyPaid = true;
+                        }
+                        else if (pe == "FERAL_POWER")
                         {
                             try
                             {
@@ -555,6 +668,11 @@ public static class CoopStateExtractor
                 }
                 snap.OrbitInstCnt = orbCnt;
                 snap.MonologueInstCnt = monoCnt;
+                if (nmIds.Count > 0)
+                {
+                    snap.NightmareIds = nmIds.ToArray();
+                    snap.NightmareUpgraded = nmUpg.ToArray();
+                }
             }
             catch { }
         }
@@ -656,9 +774,13 @@ public static class CoopStateExtractor
             snap.DiscardEnchIds = discEnchIds;
             snap.DiscardEnchAmts = discEnchAmts;
             snap.DiscardMisc = discMisc;
-            ExtractPile(pcs.ExhaustPile?.Cards, out var exhIds, out var exhUpg);
+            ExtractPileRich(pcs.ExhaustPile?.Cards, totalCardsPlayedCombat, playedThisTurn, roundNumP,
+                out var exhIds, out var exhUpg, out _, out var exhEnchIds, out var exhEnchAmts, out var exhMisc);
             snap.ExhaustCardIds = exhIds;
             snap.ExhaustUpgraded = exhUpg;
+            snap.ExhaustEnchIds = exhEnchIds;
+            snap.ExhaustEnchAmts = exhEnchAmts;
+            snap.ExhaustMisc = exhMisc;
 
             int maxBladeBonus = 0;
             int maxWitherDmg = 0;
@@ -731,10 +853,16 @@ public static class CoopStateExtractor
         snap.DeckEnchIds = deckEnchIds;
         snap.DeckEnchAmts = deckEnchAmts;
 
-        // Filter out melted relics and unknown (0) relic IDs, and extract combat relic counters!
+        // Filter out melted relics and unknown (0) relic IDs, and extract combat + v2 macro relic counters!
         var relIds = new List<int>(p.Relics.Count);
+        int waxCount = 0, waxMelted = 0;
         foreach (var rel in p.Relics)
         {
+            if (rel.IsWax)
+            {
+                waxCount++;
+                if (rel.IsMelted) waxMelted++;
+            }
             if (rel.IsMelted) continue;
             int rid = LookupRelicId(rel.Id?.Entry);
             if (rid > 0) relIds.Add(rid);
@@ -746,6 +874,8 @@ public static class CoopStateExtractor
             else if (re == "TUNING_FORK") snap.TuningForkCtr = Math.Clamp(rel.DisplayAmount, 0, 10);
             else if (re == "IRON_CLUB") snap.IronClubCtr = Math.Clamp(rel.DisplayAmount, 0, 4);
             else if (re == "KUSARIGAMA") snap.KusarigamaCtr = Math.Clamp(rel.DisplayAmount, 0, 3);
+            else if (re == "GIRYA") snap.GiryaLifts = (byte)Math.Clamp(rel.DisplayAmount, 0, 3);
+            else if (re == "JOSS_PAPER") snap.JossPaperCtr = (byte)Math.Clamp(rel.DisplayAmount, 0, 4);
             else if (re == "WING_BOOTS" || re == "WINGED_BOOTS") snap.WingedBootsCharges = Math.Clamp(rel.DisplayAmount, 0, 10);
             else if (rel is MegaCrit.Sts2.Core.Models.Relics.EmotionChip ec && ec.Status == MegaCrit.Sts2.Core.Entities.Relics.RelicStatus.Active)
                 snap.DefectTurnFlags |= 1;
@@ -767,7 +897,10 @@ public static class CoopStateExtractor
                 if (rgf?.GetValue(rg) is bool rgu && rgu) snap.RegentTurnFlags |= 2;
             }
             else if (re == "PUMPKIN_CANDLE" && !rel.IsUsedUp && rel.Status != MegaCrit.Sts2.Core.Entities.Relics.RelicStatus.Disabled && rel.DisplayAmount > 0)
+            {
                 snap.RelicFlags |= (1 << 11);
+                snap.PumpkinCandleLeft = (byte)Math.Clamp(rel.DisplayAmount, 0, 31);
+            }
             else if (re == "PAELS_LEGION" && PaelsLegionCooldownField?.GetValue(rel) is int plCd)
                 snap.PaelsLegionCd = Math.Clamp(plCd, 0, 2);
             else if (re == "WUPPY" && rel is MegaCrit.Sts2.Core.Models.Relics.Wuppy wRel)
@@ -775,7 +908,35 @@ public static class CoopStateExtractor
                 snap.WuppyHp = Math.Clamp(wRel.CurrentHp, 0, 30000);
                 snap.WuppyMaxHp = Math.Clamp(wRel.MaxHp, 0, 30000);
             }
+            else if (rel is MegaCrit.Sts2.Core.Models.Relics.BoneTea bt)
+                snap.BoneTeaLeft = (byte)Math.Clamp(bt.CombatsLeft, 0, 10);
+            else if (rel is MegaCrit.Sts2.Core.Models.Relics.EmberTea et)
+                snap.EmberTeaLeft = (byte)Math.Clamp(et.CombatsLeft, 0, 10);
+            else if (rel is MegaCrit.Sts2.Core.Models.Relics.TeaOfDiscourtesy td)
+                snap.TeaDiscourtesyLeft = (byte)Math.Clamp(TeaDiscCombatsField?.GetValue(td) is int tdcVal ? tdcVal : td.DisplayAmount, 0, 10);
+            else if (rel is MegaCrit.Sts2.Core.Models.Relics.FurCoat fc)
+                snap.FurCoatAct = (fc.FurCoatActIndex >= 0 && fc.FurCoatActIndex <= 2) ? (byte)(fc.FurCoatActIndex + 1) : (byte)0xFF;
+            else if (rel is MegaCrit.Sts2.Core.Models.Relics.GoldenCompass gc)
+                snap.GoldenCompassAct = (gc.GoldenPathAct >= 0 && gc.GoldenPathAct <= 2) ? (byte)(gc.GoldenPathAct + 1) : (byte)0xFF;
+            else if (rel is MegaCrit.Sts2.Core.Models.Relics.SwordOfStone sos)
+                snap.SwordOfStoneElites = (byte)Math.Clamp(sos.ElitesDefeated, 0, 10);
+            else if (rel is MegaCrit.Sts2.Core.Models.Relics.PaelsWing pwRel)
+                snap.PaelsWingSacrifices = (byte)Math.Clamp(pwRel.RewardsSacrificed, 0, 10);
+            else if (rel is MegaCrit.Sts2.Core.Models.Relics.PaelsTooth ptRel)
+                snap.PaelsToothCount = (byte)Math.Clamp(ptRel.DisplayAmount, 0, 10);
+            else if (rel is MegaCrit.Sts2.Core.Models.Relics.WongosMysteryTicket wtRel)
+                snap.WongoTicketCombatsLeft = (byte)(wtRel.GaveRelic ? 0 : Math.Clamp(5 - wtRel.CombatsFinished, 0, 10));
+            else if (rel is MegaCrit.Sts2.Core.Models.Relics.ToyBox tbRel)
+                snap.ToyBoxCombatsSeen = (byte)Math.Clamp(tbRel.CombatsSeen, 0, 30);
+            else if (rel is MegaCrit.Sts2.Core.Models.Relics.FakeVenerableTeaSet fts)
+                snap.FakeTeaSetReady = fts.GainEnergyInNextCombat;
+            else if (rel is MegaCrit.Sts2.Core.Models.Relics.PollinousCore pcRel)
+                snap.PollinousCoreCtr = (byte)Math.Clamp(pcRel.TurnsSeen, 0, 3);
+            else if (rel is MegaCrit.Sts2.Core.Models.Relics.FakeHappyFlower fhf)
+                snap.FakeHappyFlowerCtr = (byte)Math.Clamp(fhf.TurnsSeen, 0, 4);
         }
+        snap.ToyBoxWaxCount = (byte)Math.Clamp(waxCount, 0, 10);
+        snap.ToyBoxWaxMelted = (byte)Math.Clamp(waxMelted, 0, 10);
         try { snap.RemovalsUsed = Math.Clamp(p.ExtraFields.CardShopRemovalsUsed, 0, 255); } catch { }
         snap.RelicIds = relIds.ToArray();
 
@@ -856,30 +1017,70 @@ public static class CoopStateExtractor
                         }
                         else
                         {
-                            // Exact 1P parity: reverse player Colossus (0.5x), player Vulnerable (1.5x), enemy Weak (0.75x), and enemy Strength!
-                            double raw = ai.GetSingleDamage(cs.PlayerCreatures, cr);
-                            var refP = cs.PlayerCreatures.FirstOrDefault(pc => pc.IsAlive);
-                            if (refP?.Powers != null)
+                            // Exact 2P damage reversal: pick an alive player WITHOUT Covered/Intangible so raw isn't clamped to 0/1!
+                            Creature? refP = null;
+                            foreach (var pc in cs.PlayerCreatures)
                             {
-                                bool pCol = false, pVuln = false;
-                                foreach (var ppw in refP.Powers)
-                                {
-                                    if (ppw.Id?.Entry == "COLOSSUS_POWER" && ppw.Amount > 0) pCol = true;
-                                    else if (ppw.Id?.Entry == "VULNERABLE_POWER" && ppw.Amount > 0) pVuln = true;
-                                }
-                                if (pCol) raw /= 0.5;
-                                if (pVuln) raw /= 1.5;
+                                if (!pc.IsAlive) continue;
+                                bool hasZeroOrCap = pc.Powers != null && pc.Powers.Any(ppw =>
+                                    ppw.Amount > 0 && (ppw.Id?.Entry == "COVERED_POWER" || ppw.Id?.Entry == "INTANGIBLE_POWER"));
+                                if (!hasZeroOrCap) { refP = pc; break; }
+                                refP ??= pc;
                             }
-                            int eStr = 0, eWeak = 0;
+                            double raw = refP != null
+                                ? ai.GetSingleDamage(new[] { refP }, cr)
+                                : ai.GetSingleDamage(cs.PlayerCreatures, cr);
+                            int eStr = 0, eWeak = 0, eVuln = 0, eShrink = 0, eDebil = 0, eDoom = 0;
                             if (cr.Powers != null)
                             {
                                 foreach (var pw in cr.Powers)
                                 {
-                                    if (pw.Id?.Entry == "STRENGTH_POWER") eStr = pw.Amount;
-                                    else if (pw.Id?.Entry == "WEAK_POWER") eWeak = pw.Amount;
+                                    string pe = pw.Id?.Entry ?? "";
+                                    if (pe == "STRENGTH_POWER") eStr = pw.Amount;
+                                    else if (pe == "WEAK_POWER") eWeak = pw.Amount;
+                                    else if (pe == "VULNERABLE_POWER") eVuln = pw.Amount;
+                                    else if (pe == "SHRINK_POWER") eShrink = pw.Amount;
+                                    else if (pe == "DEBILITATE_POWER") eDebil = pw.Amount;
+                                    else if (pe == "DOOM_POWER") eDoom = pw.Amount;
                                 }
                             }
-                            if (eWeak > 0) raw /= 0.75;
+                            bool hasPaperKrane = false;
+                            if (refP != null)
+                            {
+                                bool pCol = false, pVuln = false, pDebil = false, pIntercept = false, pTank = false, pGuarded = false, pUndying = false;
+                                if (refP.Player?.Relics != null)
+                                {
+                                    foreach (var rl in refP.Player.Relics)
+                                    {
+                                        if (rl.IsMelted) continue;
+                                        string rne = rl.Id?.Entry ?? "";
+                                        if (rne == "PAPER_KRANE") hasPaperKrane = true;
+                                        else if (rne == "UNDYING_SIGIL") pUndying = true;
+                                    }
+                                }
+                                if (refP.Powers != null)
+                                {
+                                    foreach (var ppw in refP.Powers)
+                                    {
+                                        if (ppw.Amount <= 0) continue;
+                                        string ppe = ppw.Id?.Entry ?? "";
+                                        if (ppe == "COLOSSUS_POWER") pCol = true;
+                                        else if (ppe == "VULNERABLE_POWER") pVuln = true;
+                                        else if (ppe == "DEBILITATE_POWER") pDebil = true;
+                                        else if (ppe == "INTERCEPT_POWER") pIntercept = true;
+                                        else if (ppe == "TANK_POWER") pTank = true;
+                                        else if (ppe == "GUARDED_POWER") pGuarded = true;
+                                    }
+                                }
+                                if (pCol && eVuln > 0) raw /= 0.5;
+                                if (pVuln) raw /= (pDebil ? 2.0 : 1.5);
+                                if (pIntercept) raw /= 2.0;
+                                if (pTank) raw /= 1.5;
+                                if (pGuarded) raw /= 0.5;
+                                if (pUndying && eDoom > 0) raw /= 0.5;
+                            }
+                            if (eWeak > 0) raw /= (hasPaperKrane ? 0.6 : (eDebil > 0 ? 0.5 : 0.75));
+                            if (eShrink > 0) raw /= 0.7;
                             raw -= eStr;
                             baseDmg = Math.Clamp((int)Math.Round(raw), 0, 32000);
                         }

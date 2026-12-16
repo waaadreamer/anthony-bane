@@ -513,6 +513,42 @@ struct LiveCoopPlayerExtra {
     int16_t  wuppy_max_hp;                // Wuppy Max HP
     uint16_t hand_cef_used_mask;          // bit i = CEF_USED (Glam/Sown/Swift/Vigorous disabled)
     int16_t  hand_enchant_extra[10];      // Momentum accumulated ExtraDamage per hand slot
+    // v2 Sim-to-Real parity fields (eliminates ~25 zeroed globals_2p channels + Sadness/Nightmare/Lullaby/Exhaust!)
+    float    card_rare_offset;
+    float    unk_monster_odds;
+    float    unk_treasure_odds;
+    float    unk_shop_odds;
+    float    potion_drop_odds;
+    uint16_t debt_gold_lost;
+    int16_t  nightmare_ids[3];
+    int16_t  exhaust_misc[64];
+    uint8_t  exhaust_ench_id[64];
+    uint8_t  exhaust_ench_amt[64];
+    uint8_t  nightmare_upg[3];
+    uint8_t  nightmare_count;
+    uint8_t  sadness_generated_combat;
+    uint8_t  lullaby_paid;
+    uint8_t  girya_lifts;
+    uint8_t  joss_paper_ctr;
+    uint8_t  pollinous_core_ctr;
+    uint8_t  fake_happy_flower_ctr;
+    uint8_t  fake_tea_set_ready;
+    uint8_t  fur_coat_act;
+    uint8_t  golden_compass_act;
+    uint8_t  sword_of_stone_elites;
+    uint8_t  pumpkin_candle_left;
+    uint8_t  bone_tea_left;
+    uint8_t  ember_tea_left;
+    uint8_t  tea_discourtesy_left;
+    uint8_t  paels_wing_sacrifices;
+    uint8_t  glass_eye_left;
+    uint8_t  paels_tooth_count;
+    uint8_t  wongo_ticket_combats_left;
+    uint8_t  toy_box_wax_count;
+    uint8_t  toy_box_wax_melted;
+    uint8_t  toy_box_combats_seen;
+    uint8_t  event_combat_tag;
+    uint8_t  _pad_v2[2];
 };
 
 struct LiveCoopEnemyExtra {
@@ -624,6 +660,60 @@ static inline void apply_live_coop_combat_extra(const LiveCoopCombatSnap& base_s
         cp.wuppy_hp = std::max<int16_t>(0, pe.wuppy_hp);
         cp.wuppy_max_hp = std::max<int16_t>(0, pe.wuppy_max_hp);
 
+        // v2 Sim-to-Real parity fields (RunState odds/relic counters + Sadness/Nightmare/Lullaby/Tea/Exhaust!)
+        r.card_rare_offset = pe.card_rare_offset;
+        r.unk_monster_odds = pe.unk_monster_odds;
+        r.unk_treasure_odds = pe.unk_treasure_odds;
+        r.unk_shop_odds = pe.unk_shop_odds;
+        r.potion_drop_odds = pe.potion_drop_odds;
+        r.girya_lifts = std::min<uint8_t>(pe.girya_lifts, 3);
+        r.joss_paper_ctr = pe.joss_paper_ctr % 5;
+        cp.joss_paper_ctr = pe.joss_paper_ctr % 5;
+        r.pollinous_core_ctr = pe.pollinous_core_ctr % 4;
+        cp.pollinous_core_ctr = pe.pollinous_core_ctr % 4;
+        r.fake_happy_flower_ctr = pe.fake_happy_flower_ctr % 5;
+        cp.fake_happy_flower_ctr = pe.fake_happy_flower_ctr % 5;
+        r.fake_tea_set_ready = pe.fake_tea_set_ready ? 1 : 0;
+        cp.fake_tea_set_ready = pe.fake_tea_set_ready ? 1 : 0;
+        cp.coop_debt_gold_lost = pe.debt_gold_lost;
+        if (k == 0) cs.debt_gold_lost = pe.debt_gold_lost;
+        r.fur_coat_act = pe.fur_coat_act;
+        r.golden_compass_act = pe.golden_compass_act;
+        r.sword_of_stone_elites = pe.sword_of_stone_elites;
+        r.pumpkin_candle_left = pe.pumpkin_candle_left;
+        r.bone_tea_left = pe.bone_tea_left;
+        r.ember_tea_left = pe.ember_tea_left;
+        r.tea_discourtesy_left = pe.tea_discourtesy_left;
+        r.paels_wing_sacrifices = pe.paels_wing_sacrifices;
+        r.glass_eye_left = pe.glass_eye_left;
+        r.paels_tooth_count = pe.paels_tooth_count;
+        r.wongo_ticket_combats_left = pe.wongo_ticket_combats_left;
+        r.toy_box_wax_count = pe.toy_box_wax_count;
+        r.toy_box_wax_melted = pe.toy_box_wax_melted;
+        r.toy_box_combats_seen = pe.toy_box_combats_seen;
+        r.event_combat_tag = pe.event_combat_tag;
+        // Recompute event_relic_mask now that bone_tea/ember_tea/tea_discourtesy are populated!
+        cp.event_relic_mask = run_compute_event_relic_mask(r);
+
+        cp.sadness_generated_combat = pe.sadness_generated_combat;
+        if (pe.lullaby_paid) {
+            cp.fool_turn_flags |= FTF_LULLABY_PROCCD;
+            cp.lullaby_paid_mask |= static_cast<uint16_t>(1u << (cp.melody_reset_epoch & 15u));
+        }
+        cp.nightmare_count = 0;
+        const int nm_cnt = std::min<int>(pe.nightmare_count, 3);
+        for (int ni = 0; ni < nm_cnt; ++ni) {
+            if (pe.nightmare_ids[ni] > 0 && pe.nightmare_ids[ni] < static_cast<int16_t>(NUM_CARDS)) {
+                NightmareSlot& nms = cp.nightmare_slots[cp.nightmare_count++];
+                CardInstance nmc{};
+                nmc.id = static_cast<CardId>(pe.nightmare_ids[ni]);
+                if (pe.nightmare_upg[ni] != 0) nmc.flags |= CF_UPGRADED;
+                nmc.cost_override = -1;
+                nms.card = nmc;
+                nms.copies = 3;
+            }
+        }
+
         const int nh = std::min<int>(cp.hand.count, 10);
         for (int i = 0; i < nh; ++i) {
             CardInstance& ci = cp.hand.cards[i];
@@ -646,15 +736,15 @@ static inline void apply_live_coop_combat_extra(const LiveCoopCombatSnap& base_s
             if (xf & 0x08u) ci.flags |= CF_INNATE;
             if (xf & 0x10u) ci.flags |= CF_FREE_TURN;
             if (xf & 0x20u) ci.flags |= CF_FREE_COMBAT;
-            if (xf & 0x40u) ci.enchant_flags |= CEF_SLY_TURN;
-            if (xf & 0x80u) ci.enchant_flags |= CEF_SLY_COMBAT;
-            // Prevent double-subtracting attacks_played_turn/skills_played_turn or double-adding misc
-            // when hand_cost already reflected STS2 CostModifiers.Local!
-            if (ci.id == CardId::STOMP && ci.cost_override >= 0) {
-                ci.cost_override_base_cnt = cp.attacks_played_turn;
-            } else if (ci.id == CardId::PINPOINT && ci.cost_override >= 0) {
-                ci.cost_override_base_cnt = cp.skills_played_turn;
-            } else if ((ci.id == CardId::FRANTIC_ESCAPE || ci.id == CardId::UP_MY_SLEEVE) && ci.misc != 0) {
+            // Only mark dynamically granted Sly (HandTrick / MasterPlanner), NOT natural CMF_SLY cards!
+            const bool natural_sly = (get_card_meta(ci.id).meta_flags & CMF_SLY) != 0;
+            if (!natural_sly) {
+                if (xf & 0x40u) ci.enchant_flags |= CEF_SLY_TURN;
+                if (xf & 0x80u) ci.enchant_flags |= CEF_SLY_COMBAT;
+            }
+            // Note: FillCardCostAndFlags already outputs pre-discount permBase for STOMP/PINPOINT,
+            // so cost_override_base_cnt stays 0 (never overwrite with attacks/skills_played_turn!).
+            if ((ci.id == CardId::FRANTIC_ESCAPE || ci.id == CardId::UP_MY_SLEEVE) && ci.misc != 0) {
                 if (ci.cost_override == 0 && !(ci.flags & (CF_FREE_TURN | CF_FREE_COMBAT))) {
                     ci.flags |= CF_FREE_TURN;
                 }
@@ -662,7 +752,7 @@ static inline void apply_live_coop_combat_extra(const LiveCoopCombatSnap& base_s
             }
         }
 
-        // Lockstep draw/discard pile costs, enchants & misc
+        // Lockstep draw/discard/exhaust pile costs, enchants & misc
         const int ndr_src = std::min<int>(lp.draw_count, std::min<int>(64, MAX_PILE));
         int dst_dr = 0;
         for (int i = 0; i < ndr_src && dst_dr < cp.draw.count; ++i) {
@@ -682,6 +772,15 @@ static inline void apply_live_coop_combat_extra(const LiveCoopCombatSnap& base_s
             dc.enchant_id = pe.discard_ench_id[i];
             dc.enchant_amt = pe.discard_ench_amt[i];
             dc.misc = pe.discard_misc[i];
+        }
+        const int nex_src = std::min<int>(lp.exhaust_count, std::min<int>(64, MAX_PILE));
+        int dst_ex = 0;
+        for (int i = 0; i < nex_src && dst_ex < cp.exhaust.count; ++i) {
+            if (lp.exhaust_ids[i] <= 0 || lp.exhaust_ids[i] >= static_cast<int16_t>(NUM_CARDS)) continue;
+            CardInstance& ec = cp.exhaust.cards[dst_ex++];
+            ec.enchant_id = pe.exhaust_ench_id[i];
+            ec.enchant_amt = pe.exhaust_ench_amt[i];
+            ec.misc = pe.exhaust_misc[i];
         }
     }
 
